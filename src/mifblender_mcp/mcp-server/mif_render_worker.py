@@ -348,6 +348,10 @@ def _selftest():
 
 def main(argv=None):
     global STORAGE, WORK_ROOT, BLENDER
+    if argv is None:
+        argv = sys.argv[1:]
+        if "--" in argv:
+            argv = argv[argv.index("--") + 1:]
     ap = argparse.ArgumentParser(description="MifBlender remote Blender server (plain HTTP)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8793)

@@ -86,11 +86,37 @@ def client_present(client):
     return os.path.isdir(os.path.dirname(client_config_path(client)))
 
 
+def _package_source():
+    """The git or local source this package was installed from, or None for a PyPI install."""
+    try:
+        import importlib.metadata as md
+        dist = md.distribution(PACKAGE)
+        for f in dist.files or []:
+            if f.name == "direct_url.json":
+                data = json.loads(dist.read_text(f.name) or "{}")
+                url = data.get("url") or ""
+                if (data.get("vcs_info") or {}).get("vcs") == "git" and url:
+                    return "git+" + url
+                if "dir_info" in data and url.startswith("file://"):
+                    import urllib.parse
+                    path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+                    if re.match(r"^/[A-Za-z]:", path):
+                        path = path[1:]
+                    return path
+    except Exception:
+        pass
+    return None
+
+
 def server_command():
     """(command, args) a client starts. uvx's absolute path, because GUI clients often lack the user's PATH; pinned, so the
-    server cannot move ahead of the add-on this setup installs."""
+    server cannot move ahead of the add-on this setup installs. Installed from git or a folder, the client starts that same
+    source instead of PyPI."""
     uvx = shutil.which("uvx")
+    source = _package_source()
     if uvx:
+        if source:
+            return uvx.replace("\\", "/"), ["--from", source, PACKAGE]
         return uvx.replace("\\", "/"), ["%s@%s" % (PACKAGE, __version__)]
     return sys.executable.replace("\\", "/"), ["-m", "mifblender_mcp"]
 

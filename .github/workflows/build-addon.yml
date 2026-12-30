@@ -1,0 +1,40 @@
+name: build-addon
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build-addon-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the add-on zip
+        run: |
+          mkdir -p dist
+          PYTHONPATH=src python3 -c "from mifblender_mcp import __version__; from mifblender_mcp.setup_cli import build_addon_zip; build_addon_zip('dist/MifBlender-%s.zip' % __version__)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MifBlender-addon
+          path: dist/MifBlender-*.zip
+          if-no-files-found: error
+      - name: Publish the add-on zip to the version release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          VERSION=$(PYTHONPATH=src python3 -c "from mifblender_mcp import __version__; print(__version__)")
+          TAG="v${VERSION}"
+          ZIP="dist/MifBlender-${VERSION}.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --clobber
+          else
+            gh release create "$TAG" "$ZIP" --title "MifBlender ${TAG}" --notes "Add-on build from ${GITHUB_SHA}"
+          fi

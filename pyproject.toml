@@ -28,9 +28,9 @@ dependencies = ["mcp>=1.25.0,<3"]
 mifblender-mcp = "mifblender_mcp.__main__:main"
 
 [project.urls]
-Homepage = "https://github.com/mifsopo1/MifBlender"
-Issues = "https://github.com/mifsopo1/MifBlender/issues"
-Website = "https://mifshowcase.store/mifblender"
+Homepage = "https://github.com/ParkSnoopy/MifBlender"
+Issues = "https://github.com/ParkSnoopy/MifBlender/issues"
+Website = "https://github.com/ParkSnoopy/MifBlender"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mifblender_mcp"]
