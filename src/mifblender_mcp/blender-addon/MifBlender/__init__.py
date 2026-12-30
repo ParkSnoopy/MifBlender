@@ -201,9 +201,15 @@ class MifBlenderPreferences(AddonPreferences):
 
     port: IntProperty(
         name="Port",
-        description="TCP port on 127.0.0.1. The Unreal side of MifBridge uses 8791; "
+        description="TCP port on the bind address. The Unreal side of MifBridge uses 8791; "
                     "the unrelated third-party blender-mcp addon uses 9876",
         default=mif_server.DEFAULT_PORT, min=1024, max=65535,
+    )
+    bind_host: StringProperty(
+        name="Bind address",
+        description="IP address the socket listens on. 127.0.0.1 keeps it local; an interface IP exposes it "
+                    "on that network. Traffic is not encrypted, so keep Token set and use a trusted network",
+        default="127.0.0.1", update=_persist_on_change,
     )
     # THE TOKEN (1.4, token_store.py). Per-install, the default: a random token in a per-user file the MCP server reads
     # by itself. Custom: the Token field, which the MCP server must be given (MIF_BLENDER_TOKEN). None: no
@@ -347,6 +353,10 @@ class MifBlenderPreferences(AddonPreferences):
         layout = self.layout
         col = layout.column(align=True)
         col.prop(self, "port")
+        col.prop(self, "bind_host")
+        if (self.bind_host or "").strip() not in ("", "127.0.0.1", "localhost"):
+            layout.label(text="Socket exposed on %s without encryption; keep Token set." % self.bind_host.strip(),
+                         icon="ERROR")
         mode = effective_token_mode(self)
         col.prop(self, "token_mode")
         if mode == "CUSTOM":
@@ -487,7 +497,18 @@ def _migrate_token_mode(settings):
                                ("the old default 'dev'" if old == token_store.LEGACY_TOKEN else "your own token")}
 
 
-def start_server(port=None, token=None, job_timeout=None, verbose=None):
+def resolve_bind_host(host=None, settings=None):
+    """The address the socket binds: explicit, then the preference, then MIF_BLENDER_BIND, then 127.0.0.1."""
+    if host is not None:
+        return str(host).strip() or mif_server.HOST
+    if settings is not None:
+        chosen = str(getattr(settings, "bind_host", "") or "").strip()
+        if chosen:
+            return chosen
+    return (os.environ.get("MIF_BLENDER_BIND") or "").strip() or mif_server.HOST
+
+
+def start_server(port=None, token=None, job_timeout=None, verbose=None, host=None):
     """Start (or restart) the socket server. Safe to call twice."""
     global _server
     settings = prefs()
@@ -497,6 +518,7 @@ def start_server(port=None, token=None, job_timeout=None, verbose=None):
     TOKEN_STATE["source"] = source
     _server = mif_server.MifBlenderServer(
         port=port if port is not None else getattr(settings, "port", mif_server.DEFAULT_PORT),
+        host=resolve_bind_host(host, settings),
         token=tok, token_source=source,
         job_timeout=(job_timeout if job_timeout is not None
                      else getattr(settings, "job_timeout",
@@ -514,7 +536,7 @@ def stop_server():
     _server = None
 
 
-def serve_forever(port=None, token=None, job_timeout=None):
+def serve_forever(port=None, token=None, job_timeout=None, host=None):
     """Headless entry point:  blender -b --python-expr "import MifBlender; MifBlender.serve_forever()"
 
     BLOCKS. In background mode there is no event loop, so the drain timer never
@@ -524,7 +546,7 @@ def serve_forever(port=None, token=None, job_timeout=None):
     if not bpy.app.background:
         raise RuntimeError("serve_forever() is for `blender -b`. In the GUI the server "
                            "already runs on its own thread -- use start_server().")
-    start_server(port=port, token=token, job_timeout=job_timeout)
+    start_server(port=port, token=token, job_timeout=job_timeout, host=host)
 
 
 class MIFBLENDER_OT_start(Operator):

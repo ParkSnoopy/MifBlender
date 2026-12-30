@@ -336,8 +336,10 @@ def health_checks(refresh_slow=False):
     server = getattr(pkg, "_server", None) if pkg else None
     running = bool(server is not None and getattr(server, "running", False))
     port = getattr(server, "port", None) or (settings.port if settings else None)
+    host = getattr(server, "host", None) or (getattr(settings, "bind_host", "") if settings else "") or "127.0.0.1"
+    loopback = host in ("127.0.0.1", "localhost")
     rows.append({"id": "server", "status": "ok" if running else "fail",
-                 "text": ("Listening on :%s" % port) if running else "Server stopped",
+                 "text": ("Listening on %s:%s" % (host, port)) if running else "Server stopped",
                  "detail": ("pid %d, %d client(s)" % (os.getpid(), getattr(server, "_clients", 0))) if running
                  else "Start it here, or turn on auto-start in the preferences.", "fix": None if running else "start"})
     token = (server.token if running else (settings.token if settings else "")) or ""
@@ -346,7 +348,7 @@ def health_checks(refresh_slow=False):
         from . import TOKEN_STATE, token_store
         mig = TOKEN_STATE.get("migrated") or {}
         rows.append({"id": "token", "status": "warn" if TOKEN_STATE.get("error") else "ok",
-                     "text": "Per-install token · loopback only",
+                     "text": "Per-install token · " + ("loopback only" if loopback else "exposed on %s" % host),
                      "detail": (TOKEN_STATE["error"] if TOKEN_STATE.get("error") else
                                 "Kept in %s; the MifBridge MCP server reads it by itself.%s" % (
                                     token_store.token_path(),
@@ -354,17 +356,23 @@ def health_checks(refresh_slow=False):
                                     % mig["from"] if mig.get("mode") == "AUTO" and mig.get("from") else "")),
                      "fix": "prefs" if TOKEN_STATE.get("error") else None})
     elif not token:
-        rows.append({"id": "token", "status": "fail", "text": "No token: any local process can drive this",
+        rows.append({"id": "token", "status": "fail",
+                     "text": ("No token: any local process can drive this" if loopback
+                              else "No token: any network client can drive this"),
                      "detail": "Set a token in the add-on preferences and the same one on the MCP server.",
                      "fix": "prefs"})
     elif token == "dev":
-        rows.append({"id": "token", "status": "info", "text": "Default token · loopback only",
+        rows.append({"id": "token", "status": "info",
+                     "text": "Default token · " + ("loopback only" if loopback else "exposed on %s" % host),
                      "detail": "The token is MifBridge's shared default, 'dev': fine on a machine only you use. If other "
                                "people's code runs here, set your own in the preferences and the same one as "
                                "MIF_BLENDER_TOKEN on the MCP server.", "fix": "prefs"})
     else:
-        rows.append({"id": "token", "status": "ok", "text": "Own token · loopback only",
-                     "detail": "127.0.0.1 only, and every request must carry your token.", "fix": None})
+        rows.append({"id": "token", "status": "ok",
+                     "text": "Own token · " + ("loopback only" if loopback else "exposed on %s" % host),
+                     "detail": ("127.0.0.1 only, and every request must carry your token." if loopback else
+                                "Bound to %s without encryption; every request must carry your token." % host),
+                     "fix": None})
     from .ops_scene import run_python_help, run_python_state          # the one reader of the preference
     state = run_python_state()
     allow = state == "on"

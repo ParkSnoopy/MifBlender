@@ -52,6 +52,12 @@
       },
       {
         "rule": "invalid-type-form",
+        "startColumn": 15,
+        "endColumn": 5,
+        "lineCount": 6
+      },
+      {
+        "rule": "invalid-type-form",
         "startColumn": 16,
         "endColumn": 5,
         "lineCount": 9

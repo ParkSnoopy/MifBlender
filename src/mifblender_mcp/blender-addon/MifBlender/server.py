@@ -1318,13 +1318,13 @@ def _frame_token(body, max_chars):
 
 class MifBlenderServer:
     def __init__(self, port=DEFAULT_PORT, token=None, job_timeout=DEFAULT_JOB_TIMEOUT, token_source="argument",
-                 verbose=True):
+                 verbose=True, host=None):
         # NO DEFAULT TOKEN (1.5.6, audit A-15): the default was "dev", the token every client sent before 1.4, so a
         # server made without one answered anybody who knew the old default. The add-on always passes the resolved
         # token (start_server); "" stays the explicit, warned-about unauthenticated choice.
         if token is None:
             raise TypeError("MifBlenderServer needs token= (the resolved token, or \"\" for an unauthenticated server)")
-        self.host = HOST
+        self.host = str(host).strip() if host else HOST
         self.port = int(port)
         self.token = token or ""
         self.token_source = token_source      # argument | per-install | custom | none | default (...): ping says which
@@ -1417,8 +1417,11 @@ class MifBlenderServer:
         self._register()
         self._install_file_handlers()
         if not self.token:
-            self._log("WARNING: token is EMPTY -- any loopback process may drive "
-                      "this Blender. Set one in the addon preferences.")
+            scope = "loopback process" if self.host in ("127.0.0.1", "localhost") else "network client"
+            self._log("WARNING: token is EMPTY -- any %s may drive this Blender. Set one in the addon preferences." % scope)
+        if self.host not in ("127.0.0.1", "localhost"):
+            self._log("WARNING: listening on %s (not loopback): traffic is unencrypted. Keep Token set and use a trusted network."
+                      % self.host)
         self._log("listening on %s:%d (protocol v%d, pid %d)"
                   % (self.host, self.port, PROTOCOL_VERSION, os.getpid()))
 
@@ -1607,9 +1610,9 @@ class MifBlenderServer:
                 time.sleep(0.5)
 
     def _admit(self, client, addr):
-        """A new connection: loopback only, and under the caps (MAX_CLIENTS, MAX_PENDING_AUTH). True = counted in and
-        ready to serve; False = refused (answered with code busy where it can be) and closed."""
-        if addr[0] != "127.0.0.1":
+        """A new connection: loopback only when bound loopback, and under the caps (MAX_CLIENTS, MAX_PENDING_AUTH). True =
+        counted in and ready to serve; False = refused (answered with code busy where it can be) and closed."""
+        if self.host in ("127.0.0.1", "localhost") and addr[0] != "127.0.0.1":
             # Cannot normally happen (we bind loopback) -- belt only.
             try:
                 framing.send_json_message(
@@ -1866,7 +1869,7 @@ class MifBlenderServer:
 
     def _sentry_answer(self, client, addr, held):
         """Answer probes and in-flight retries. Hand new work back unread so it waits its turn."""
-        if addr[0] != "127.0.0.1":
+        if self.host in ("127.0.0.1", "localhost") and addr[0] != "127.0.0.1":
             return True
         request = self._peek_request(client)
         endpoint = (request.get("endpoint") or request.get("op") or request.get("type")) if isinstance(request, dict) else None

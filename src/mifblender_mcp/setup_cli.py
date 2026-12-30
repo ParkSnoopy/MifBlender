@@ -715,7 +715,7 @@ HEADLESS_EXPR = (
     "    print('MIFBLENDER_HEADLESS_ERROR ' + err, flush=True)\n"
     "    sys.exit(4)\n"
     "print('MIFBLENDER_HEADLESS_TOKENFILE ' + m.token_store.token_path(), flush=True)\n"
-    "ok = m.start_server(port=int(os.environ['MIFBLENDER_PORT']), token=tok, verbose=True)\n"   # blocks while it serves
+    "ok = m.start_server(port=int(os.environ['MIFBLENDER_PORT']), token=tok, verbose=True, host=os.environ.get('MIFBLENDER_HOST') or None)\n"   # blocks while it serves
     "sys.exit(0 if ok else 5)\n"
 )
 
@@ -735,6 +735,7 @@ def parse_headless_args(argv):
                                              "serving in the foreground until Ctrl-C.")
     ap.add_argument("--blender", metavar="PATH|VERSION|flatpak", help="the Blender to run; else the one found")
     ap.add_argument("--port", type=int, default=8792, help="the port the add-on listens on (default 8792)")
+    ap.add_argument("--host", help="IP address to bind (default 127.0.0.1; use a LAN IP or 0.0.0.0 to expose it)")
     ap.add_argument("--scripts-dir", help="a private scripts folder: the add-on is installed into it and Blender uses it "
                                           "(BLENDER_USER_SCRIPTS) instead of your own")
     ap.add_argument("--token-file", help="where the token is kept (MIF_BLENDER_TOKEN_FILE); give the MCP server the same")
@@ -781,6 +782,8 @@ def serve_headless(argv=None):
         return 2
     exe = chosen[0]
     env = dict(os.environ, MIFBLENDER_PORT=str(a.port))
+    if a.host:
+        env["MIFBLENDER_HOST"] = a.host
     token_path = os.path.abspath(os.path.expanduser(a.token_file)) if a.token_file else token_file_path()
     env["MIF_BLENDER_TOKEN_FILE"] = token_path
     scripts = None

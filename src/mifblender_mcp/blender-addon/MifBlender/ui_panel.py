@@ -426,7 +426,7 @@ class VIEW3D_PT_mifblender(Panel):
         server = getattr(pkg, "_server", None) if pkg else None
         running = bool(server is not None and server.running)
         row = self.layout.row(align=True)
-        row.label(text=(":%d" % server.port) if running else "stopped",
+        row.label(text=(("%s:%d" % (server.host, server.port)) if running else "stopped"),
                   icon_value=U.chip("ok" if running else "stopped"))
 
     def draw(self, context):
@@ -443,7 +443,7 @@ class VIEW3D_PT_mifblender(Panel):
         # ---- the hero: is it listening, and the start / stop that answers "then make it"
         hero = layout.row(align=True)
         hero.scale_y = 1.5
-        hero.label(text=("Listening on :%d" % server.port) if running else "Server stopped",
+        hero.label(text=(("Listening on %s:%d" % (server.host, server.port)) if running else "Server stopped"),
                    icon_value=U.chip("ok" if running else "stopped"))
         if running:
             hero.operator("mifblender.stop_server", text="", icon="PAUSE")
@@ -669,6 +669,8 @@ class VIEW3D_PT_mifblender(Panel):
         if body is not None and settings is not None:
             col = body.column(align=True)
             col.prop(settings, "port")
+            if hasattr(settings, "bind_host"):
+                col.prop(settings, "bind_host")
             col.prop(settings, "token")
             col.prop(settings, "job_timeout")
             body.prop(settings, "auto_start")
@@ -684,7 +686,7 @@ class VIEW3D_PT_mifblender(Panel):
                     hud.prop(settings, name)
             note = body.row()
             note.enabled = False
-            note.label(text="Port and token apply when the server restarts.")
+            note.label(text="Address, port and token apply when the server restarts.")
 
 
 CLASSES = (MIFBLENDER_OT_call_details, MIFBLENDER_OT_check_details, MIFBLENDER_OT_check_fix, MIFBLENDER_OT_recheck,
