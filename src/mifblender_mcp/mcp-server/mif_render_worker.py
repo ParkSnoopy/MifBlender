@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,18 @@ STORAGE = ""
 WORK_ROOT = ""
 BLENDER = "blender"
 STATE_LOCK = threading.Lock()
+
+
+class StorageUnavailable(OSError):
+    pass
+
+
+def _require_storage():
+    try:
+        if not stat.S_ISDIR(os.stat(STORAGE).st_mode):
+            raise NotADirectoryError(STORAGE)
+    except OSError as exc:
+        raise StorageUnavailable(str(exc)) from exc
 
 
 def _safe_name(name):
@@ -149,11 +162,15 @@ def _list_blends():
     for name in sorted(os.listdir(STORAGE)):
         folder = os.path.join(STORAGE, name)
         scene = os.path.join(folder, "scene.blend")
-        if not os.path.isfile(scene):
+        try:
+            info = os.stat(scene)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not stat.S_ISREG(info.st_mode):
             continue
         files = sum(len(fs) for _root, _dirs, fs in os.walk(folder))
-        rows.append({"blend": name, "bytes": os.path.getsize(scene), "files": files,
-                     "modified": int(os.path.getmtime(scene))})
+        rows.append({"blend": name, "bytes": info.st_size, "files": files,
+                     "modified": int(info.st_mtime)})
     return rows
 
 
@@ -173,6 +190,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _json(self, code, obj):
         self._send(code, "application/json", json.dumps(obj).encode("utf-8"))
 
+    def _storage_error(self, operation, exc):
+        print("mif_render_worker: %s failed: %s" % (operation, exc), file=sys.stderr, flush=True)
+        self._json(503, {"ok": False, "code": "storage_unavailable",
+                         "error": "worker storage is unavailable; check the worker's storage path and stderr"})
+
     def _name(self, path, prefix):
         if not path.startswith(prefix):
             return None
@@ -182,17 +204,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path == "/blends":
-            with STATE_LOCK:
-                rows = _list_blends()
+            try:
+                with STATE_LOCK:
+                    rows = _list_blends()
+            except OSError as exc:
+                return self._storage_error("list blends", exc)
             return self._json(200, {"ok": True, "blends": rows})
         name = self._name(path, "/blends/") if path.startswith("/blends/") else None
         if name is not None:
             scene = os.path.join(STORAGE, name, "scene.blend")
-            with STATE_LOCK:
-                if not os.path.isfile(scene):
-                    return self._json(404, {"ok": False, "error": "no stored blend named %r" % name})
-                with open(scene, "rb") as fh:
-                    data = fh.read()
+            data = None
+            try:
+                with STATE_LOCK:
+                    try:
+                        if stat.S_ISREG(os.stat(scene).st_mode):
+                            with open(scene, "rb") as fh:
+                                data = fh.read()
+                    except (FileNotFoundError, NotADirectoryError):
+                        _require_storage()
+            except OSError as exc:
+                return self._storage_error("download blend", exc)
+            if data is None:
+                return self._json(404, {"ok": False, "error": "no stored blend named %r" % name})
             sha = hashlib.sha256(data).hexdigest()
             return self._send(200, "application/octet-stream", data, {"X-Mif-Sha256": sha})
         self._json(404, {"ok": False, "error": "unknown path"})
@@ -222,6 +255,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(409, {"ok": False, "error": "%r already exists; use overwrite" % name})
         except ValueError as exc:
             return self._json(400, {"ok": False, "error": str(exc)})
+        except OSError as exc:
+            return self._storage_error("store blend", exc)
         except Exception as exc:  # noqa: BLE001 - one request must not end the worker
             return self._json(500, {"ok": False, "error": "internal error: %s" % exc})
         return self._json(200, out)
@@ -231,11 +266,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         name = self._name(parsed.path, "/blends/") if parsed.path.startswith("/blends/") else None
         if name is None:
             return self._json(400, {"ok": False, "error": "DELETE /blends/<name.blend>"})
-        with STATE_LOCK:
-            folder = os.path.join(STORAGE, name)
-            removed = os.path.isdir(folder)
-            if removed:
-                shutil.rmtree(folder)
+        try:
+            with STATE_LOCK:
+                _require_storage()
+                folder = os.path.join(STORAGE, name)
+                removed = os.path.isdir(folder)
+                if removed:
+                    shutil.rmtree(folder)
+        except OSError as exc:
+            return self._storage_error("delete blend", exc)
         return self._json(200, {"ok": True, "blend": name, "removed": removed})
 
     def do_POST(self):
@@ -253,9 +292,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         scene = (query.get("scene") or [None])[0]
         try:
             with STATE_LOCK:
+                _require_storage()
                 data = _render_stored(name, frame, scene)
         except FileNotFoundError:
             return self._json(404, {"ok": False, "error": "no stored blend named %r" % name})
+        except OSError as exc:
+            return self._storage_error("render blend", exc)
         except RuntimeError as exc:
             return self._json(500, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - one request must not end the worker
@@ -320,14 +362,30 @@ def _selftest():
         assert code == 409, (code, data)
         code, _h, data = call("GET", "/blends/s.blend")
         assert code == 200 and data == b"S1"
+        open(os.path.join(STORAGE, "not-a-bundle.blend"), "wb").close()
         code, _h, data = call("GET", "/blends")
         assert [r["blend"] for r in json.loads(data)["blends"]] == ["s.blend"]
+        code, _h, _d = call("GET", "/blends/not-a-bundle.blend")
+        assert code == 404
         code, _h, png = call("POST", "/render?blend=s.blend&frame=2&scene=Main")
         assert code == 200 and png.startswith(b"\x89PNG\r\n\x1a\n") and png.endswith(b"T1"), png
         code, _h, data = call("PUT", "/blends/s.blend?overwrite=1", body.replace(b"S1", b"S2"), hdr)
         assert code == 200 and json.loads(data)["overwritten"] is True
         code, _h, png = call("POST", "/render?blend=s.blend")
         assert code == 200 and b"S2" in png and b"T1" in png
+        offline = os.path.join(here, "offline-store")
+        os.rename(STORAGE, offline)
+        try:
+            for method, path in (("GET", "/blends"), ("GET", "/blends/s.blend"),
+                                 ("DELETE", "/blends/s.blend"), ("POST", "/render?blend=s.blend")):
+                code, _h, data = call(method, path)
+                assert code == 503 and json.loads(data)["code"] == "storage_unavailable", (code, data)
+            code, _h, data = call("PUT", "/blends/s.blend", body, hdr)
+            assert code == 503 and json.loads(data)["code"] == "storage_unavailable", (code, data)
+        finally:
+            os.rename(offline, STORAGE)
+        code, _h, data = call("GET", "/blends/s.blend")
+        assert code == 200 and data == b"S2"
         code, _h, data = call("DELETE", "/blends/s.blend")
         assert code == 200 and json.loads(data)["removed"] is True
         code, _h, _d = call("GET", "/blends/s.blend")

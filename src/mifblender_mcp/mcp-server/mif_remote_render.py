@@ -8,6 +8,7 @@ The server URL comes from worker_url or MIF_RENDER_URL.
 """
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -18,6 +19,16 @@ import urllib.request
 import uuid
 
 DEFAULT_TIMEOUT = 1860.0
+
+
+class WorkerConnectionError(ConnectionError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _connection_failure(url, exc):
+    return {"ok": False, "code": exc.code, "error": "worker request to %s failed: %s" % (url, exc)}
 
 
 def _url(worker_url):
@@ -62,15 +73,24 @@ def _multipart(files):
 
 
 def _http(url, method="GET", data=None, headers=None, timeout=DEFAULT_TIMEOUT):
-    """(status, headers, body). Connection failures raise ConnectionError."""
+    """(status, headers, body). Transport failures raise WorkerConnectionError."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.headers, resp.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.headers, exc.read()
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise ConnectionError(str(exc))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, exc.headers, exc.read()
+    except (http.client.HTTPException, OSError, ValueError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, http.client.RemoteDisconnected):
+            raise WorkerConnectionError("worker_no_http_response",
+                                        "connection closed before any HTTP response; check that this endpoint "
+                                        "routes to the HTTP worker, not the Blender add-on socket") from exc
+        if isinstance(reason, http.client.IncompleteRead):
+            raise WorkerConnectionError("worker_incomplete_response", "incomplete HTTP response: %s" % reason) from exc
+        raise WorkerConnectionError("worker_connection_failed", str(reason)) from exc
 
 
 def _json_result(code, data):
@@ -97,8 +117,8 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
     if act == "list":
         try:
             code, _h, data = _http(url + "/blends", timeout=60)
-        except ConnectionError as exc:
-            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        except WorkerConnectionError as exc:
+            return _connection_failure(url, exc)
         return _json_result(code, data)
     if act in ("save", "overwrite"):
         if not file:
@@ -132,8 +152,8 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
         try:
             code, _h, data = _http(target, "PUT", body,
                                    {"Content-Type": "multipart/form-data; boundary=" + boundary})
-        except ConnectionError as exc:
-            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        except WorkerConnectionError as exc:
+            return _connection_failure(url, exc)
         return _json_result(code, data)
     if act == "download":
         nm = _safe_blend_name(name)
@@ -141,8 +161,8 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
             return {"ok": False, "error": "download needs name: a stored .blend file name."}
         try:
             code, headers, data = _http(url + "/blends/" + urllib.parse.quote(nm))
-        except ConnectionError as exc:
-            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        except WorkerConnectionError as exc:
+            return _connection_failure(url, exc)
         if code != 200:
             return _json_result(code, data)
         digest = hashlib.sha256(data).hexdigest()
@@ -168,8 +188,8 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
             return {"ok": False, "error": "delete needs name: a stored .blend file name."}
         try:
             code, _h, data = _http(url + "/blends/" + urllib.parse.quote(nm), "DELETE", b"")
-        except ConnectionError as exc:
-            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        except WorkerConnectionError as exc:
+            return _connection_failure(url, exc)
         return _json_result(code, data)
     return {"ok": False, "error": "action must be save, overwrite, download, delete or list."}
 
@@ -191,8 +211,8 @@ def render(blend=None, frame=None, scene=None, worker_url=None):
     target = url + "/render?" + urllib.parse.urlencode(query)
     try:
         code, headers, data = _http(target, "POST", b"", {"Accept": "image/png"})
-    except ConnectionError as exc:
-        return {"ok": False, "error": "worker unreachable at %s: %s. Nothing was rendered." % (url, exc)}
+    except WorkerConnectionError as exc:
+        return _connection_failure(url, exc)
     if code != 200:
         return _json_result(code, data)
     ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
