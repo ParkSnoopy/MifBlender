@@ -1444,6 +1444,8 @@
    "tools": [
     "bl_fidelity_pass",
     "bl_long_job",
+    "bl_remote_blend",
+    "bl_remote_render",
     "bl_render_offload",
     "bl_render_seats"
    ],

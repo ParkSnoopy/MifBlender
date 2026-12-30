@@ -14964,6 +14964,30 @@ def bl_render_offload(scene: str = None, frame_start: int = None, frame_end: int
     return off.run(functools.partial(_blender, _timeout=600.0), **kw)
 
 
+def _remote_render():
+    """mif_remote_render, imported on first use with the server's folder on sys.path."""
+    import importlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module("mif_remote_render")
+
+
+@mcp.tool()
+def bl_remote_blend(action: Literal["save", "overwrite", "download", "delete", "list"], name: str = None,
+                    file: str = None, files: list[str] = None, output: str = None, overwrite: bool = None,
+                    worker_url: str = None) -> dict:
+    "Manage .blend files stored on the remote worker over plain HTTP: save uploads a local .blend (files lists dependency files under its folder); overwrite replaces a stored name; download saves a stored .blend locally; delete removes it; list names them. worker_url defaults to MIF_RENDER_URL."
+    return _remote_render().blend_tool(action=action, name=name, file=file, files=files, output=output,
+                                       overwrite=overwrite, worker_url=worker_url)
+
+
+@mcp.tool()
+def bl_remote_render(blend: str, frame: int = None, scene: str = None, worker_url: str = None) -> dict:
+    "Render a .blend stored on the remote worker once as a full-size PNG over plain HTTP and return the full-size image directly; frame defaults to 1 and scene to the file's active scene. worker_url defaults to MIF_RENDER_URL."
+    return _remote_render().render(blend=blend, frame=frame, scene=scene, worker_url=worker_url)
+
+
 @_closed
 class _JobUntil(TypedDict, total=False):       # bl_long_job until
     op: Required[str]
@@ -15986,6 +16010,7 @@ _PICTURE_TOOLS = {
     "capture_camera": ("path",), "capture_viewport": ("file",), "capture_level_map": ("file",),
     "preview_animation": ("frames.file",), "render_thumbnail": ("pngPath",), "preview_widget": ("path",),
     "preview_composite_widget": ("path",), "render_graph_image": ("path",), "mif_view_image": ("file",),
+    "bl_remote_render": ("image",),
     "mif_video_frames": ("frames.file",),
     "uefn_capture": ("file",),
 }
@@ -16030,6 +16055,21 @@ def _with_pictures(name, arguments, blocks):
         reply = json.loads(first.text)
     except ValueError:
         return blocks
+    if tool == "bl_remote_render" and isinstance(reply.get("image"), str):
+        # Full-size PNG from the remote server: return it at its rendered size, not fitted to a preview.
+        raw_b64 = reply.pop("image")
+        if mode is False:
+            return [first.model_copy(update={"text": json.dumps(reply)}) if b is first else b for b in blocks]
+        try:
+            raw = base64.b64decode(raw_b64, validate=True)
+        except (ValueError, TypeError) as exc:
+            reply["imageError"] = "could not decode full-size image: %s" % exc
+            return [first.model_copy(update={"text": json.dumps(reply)}) if b is first else b for b in blocks]
+        from mcp.types import ImageContent
+        reply["imageBlocks"] = [{"file": reply.get("blend"), "width": reply.get("width"),
+                                 "height": reply.get("height"), "bytes": len(raw)}]
+        return [first.model_copy(update={"text": json.dumps(reply)}) if b is first else b for b in blocks] + [
+            ImageContent(type="image", data=raw_b64, mimeType="image/png")]
     limits = reply.pop("_imageLimits", None) or [None, None]
     inline = reply.get("image") if tool == "bl_render_still" else None
     if tool == "bl_render_still":

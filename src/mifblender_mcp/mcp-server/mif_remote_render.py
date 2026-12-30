@@ -1,0 +1,215 @@
+"""Local MCP side of the remote Blender server: .blend file management and full-size renders.
+
+.blend files live on the remote server. This module exposes save, overwrite,
+download, delete and list over plain HTTP, plus a render call that returns the
+full-size PNG bytes as base64 for an MCP image block. It needs no local Blender.
+
+The server URL comes from worker_url or MIF_RENDER_URL.
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import struct
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+DEFAULT_TIMEOUT = 1860.0
+
+
+def _url(worker_url):
+    u = (worker_url or os.environ.get("MIF_RENDER_URL") or "").strip().rstrip("/")
+    return u or None
+
+
+def _safe_blend_name(name):
+    n = (name or "").strip()
+    if (not n or "/" in n or "\\" in n or "\x00" in n or n in (".", "..")
+            or not n.lower().endswith(".blend")):
+        return None
+    return n
+
+
+def _safe_part(rel):
+    n = (rel or "").replace("\\", "/")
+    if not n or n.startswith("/") or "\x00" in n or re.match(r"^[A-Za-z]:", n):
+        return None
+    parts = [p for p in n.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def _multipart(files):
+    """(boundary, body) for [(part filename, local path)]."""
+    boundary = "----mifremote" + uuid.uuid4().hex
+    chunks = []
+    for name, path in files:
+        if '"' in name or "\r" in name or "\n" in name:
+            raise ValueError("file name cannot be sent: %r" % name)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        chunks.append(("--%s\r\nContent-Disposition: form-data; name=\"files\"; filename=\"%s\"\r\n"
+                       "Content-Type: application/octet-stream\r\n\r\n" % (boundary, name)).encode("utf-8"))
+        chunks.append(data)
+        chunks.append(b"\r\n")
+    chunks.append(("--%s--\r\n" % boundary).encode("utf-8"))
+    boundary_body = b"".join(chunks)    # shortcut: whole bundle in memory; stream for very large scenes
+    return boundary, boundary_body
+
+
+def _http(url, method="GET", data=None, headers=None, timeout=DEFAULT_TIMEOUT):
+    """(status, headers, body). Connection failures raise ConnectionError."""
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise ConnectionError(str(exc))
+
+
+def _json_result(code, data):
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        obj = None
+    if isinstance(obj, dict):
+        return obj
+    return {"ok": False, "error": "worker answered HTTP %d: %s"
+                                  % (code, data[:300].decode("utf-8", "replace"))}
+
+
+def _png_size(data):
+    return struct.unpack(">II", data[16:24]) if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") else (None, None)
+
+
+def blend_tool(action=None, name=None, file=None, files=None, output=None, overwrite=None, worker_url=None):
+    """SAVE/OVERWRITE upload a local .blend (+ optional dependency files); DOWNLOAD, DELETE, LIST."""
+    url = _url(worker_url)
+    if not url:
+        return {"ok": False, "error": "no worker URL: pass worker_url or set MIF_RENDER_URL."}
+    act = (action or "").strip().lower()
+    if act == "list":
+        try:
+            code, _h, data = _http(url + "/blends", timeout=60)
+        except ConnectionError as exc:
+            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        return _json_result(code, data)
+    if act in ("save", "overwrite"):
+        if not file:
+            return {"ok": False, "error": "action %s needs file: a local .blend path." % act}
+        local = os.path.abspath(os.path.expanduser(file))
+        if not os.path.isfile(local):
+            return {"ok": False, "error": "no local .blend at %s." % local}
+        nm = _safe_blend_name(name or os.path.basename(local))
+        if nm is None:
+            return {"ok": False, "error": "name must be a single .blend file name, got %r." % (name or os.path.basename(local))}
+        base_dir = os.path.dirname(local)
+        pairs = [("scene.blend", local)]
+        if files is not None:
+            if not isinstance(files, list) or any(not isinstance(x, str) for x in files):
+                return {"ok": False, "error": "files must be a list of local file paths."}
+            for path in files:
+                lp = os.path.abspath(os.path.expanduser(path))
+                if not os.path.isfile(lp):
+                    return {"ok": False, "error": "dependency file not found: %s" % lp}
+                rel = os.path.relpath(lp, base_dir).replace(os.sep, "/")
+                safe = _safe_part(rel)
+                if safe is None or safe == "scene.blend":
+                    return {"ok": False, "error": "dependency %s must be under %s and not named scene.blend."
+                                                  % (lp, base_dir)}
+                pairs.append((safe, lp))
+        try:
+            boundary, body = _multipart(pairs)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": "could not read the bundle: %s" % exc}
+        target = url + "/blends/" + urllib.parse.quote(nm) + ("?overwrite=1" if act == "overwrite" else "")
+        try:
+            code, _h, data = _http(target, "PUT", body,
+                                   {"Content-Type": "multipart/form-data; boundary=" + boundary})
+        except ConnectionError as exc:
+            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        return _json_result(code, data)
+    if act == "download":
+        nm = _safe_blend_name(name)
+        if nm is None:
+            return {"ok": False, "error": "download needs name: a stored .blend file name."}
+        try:
+            code, headers, data = _http(url + "/blends/" + urllib.parse.quote(nm))
+        except ConnectionError as exc:
+            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        if code != 200:
+            return _json_result(code, data)
+        digest = hashlib.sha256(data).hexdigest()
+        want = headers.get("X-Mif-Sha256") if headers is not None else None
+        if want and want != digest:
+            return {"ok": False, "error": "downloaded .blend failed its sha256 check; nothing was saved."}
+        out = os.path.abspath(os.path.expanduser(output)) if output else os.path.abspath(nm)
+        if os.path.exists(out) and not overwrite:
+            return {"ok": False, "error": "output already exists: %s. Pass overwrite true." % out}
+        if not os.path.isdir(os.path.dirname(out) or "."):
+            return {"ok": False, "error": "output folder does not exist: %s." % (os.path.dirname(out) or ".")}
+        try:
+            tmp = out + ".tmp-mifremote"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, out)
+        except OSError as exc:
+            return {"ok": False, "error": "downloaded, not saved: %s (%s)." % (out, exc)}
+        return {"ok": True, "blend": nm, "file": out, "bytes": len(data), "sha256": digest}
+    if act == "delete":
+        nm = _safe_blend_name(name)
+        if nm is None:
+            return {"ok": False, "error": "delete needs name: a stored .blend file name."}
+        try:
+            code, _h, data = _http(url + "/blends/" + urllib.parse.quote(nm), "DELETE", b"")
+        except ConnectionError as exc:
+            return {"ok": False, "error": "worker unreachable at %s: %s" % (url, exc)}
+        return _json_result(code, data)
+    return {"ok": False, "error": "action must be save, overwrite, download, delete or list."}
+
+
+def render(blend=None, frame=None, scene=None, worker_url=None):
+    """Render a stored .blend on the remote server and return the full-size PNG as base64."""
+    url = _url(worker_url)
+    if not url:
+        return {"ok": False, "error": "no worker URL: pass worker_url or set MIF_RENDER_URL. Nothing was rendered."}
+    nm = _safe_blend_name(blend)
+    if nm is None:
+        return {"ok": False, "error": "blend is required: the stored .blend name on the server (ending .blend). "
+                                      "Nothing was rendered."}
+    query = {"blend": nm}
+    if frame is not None:
+        query["frame"] = str(frame)
+    if scene:
+        query["scene"] = str(scene)
+    target = url + "/render?" + urllib.parse.urlencode(query)
+    try:
+        code, headers, data = _http(target, "POST", b"", {"Accept": "image/png"})
+    except ConnectionError as exc:
+        return {"ok": False, "error": "worker unreachable at %s: %s. Nothing was rendered." % (url, exc)}
+    if code != 200:
+        return _json_result(code, data)
+    ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype != "image/png":
+        return {"ok": False, "error": "worker answered %s, not image/png: %s"
+                                      % (ctype or "no content type", data[:300].decode("utf-8", "replace"))}
+    digest = hashlib.sha256(data).hexdigest()
+    want = headers.get("X-Mif-Sha256")
+    if want and want != digest:
+        return {"ok": False, "error": "rendered PNG failed its sha256 check; nothing was returned."}
+    width, height = _png_size(data)
+    if width is None:
+        return {"ok": False, "error": "worker answered image/png but not a readable PNG."}
+    reply = {"ok": True, "blend": nm, "bytes": len(data), "sha256": digest, "width": width, "height": height,
+             "image": base64.b64encode(data).decode("ascii")}
+    if frame is not None:
+        reply["frame"] = frame
+    if scene:
+        reply["scene"] = scene
+    return reply

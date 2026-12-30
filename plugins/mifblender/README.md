@@ -40,7 +40,7 @@ default), using a private token kept in `~/.mifbridge/blender_token`. The add-on
 - **Download, hash-pinned:** the first time the server starts, uv downloads `mifblender-mcp` 1.5.8 and its
   dependencies from the Python Package Index (`pypi.org`, `files.pythonhosted.org`) into the plugin's data folder.
   `uv.lock` records the exact version and SHA-256 hash of every file, and `--locked` makes uv refuse any file whose
-  hash differs. If uv finds no Python 3.10 or newer, it downloads one.
+  hash differs. If uv finds no Python 3.14 or newer, it downloads one.
 - **Python in Blender:** the `run_python` tool runs Python inside Blender. It can be switched off in the add-on's
   preferences (untick **Allow run_python**).
 - **Generative tools:** the `bl_gen_*` tools send a prompt only to a ComfyUI that you run yourself, and do nothing without

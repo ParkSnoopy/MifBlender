@@ -7,7 +7,7 @@ name = "mifblender-mcp"
 version = "1.5.8"
 description = "AI in a running Blender through MCP: typed tools that read their result back, and each change is one undo step. Free, source available."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 license = "LicenseRef-MifBlender"
 license-files = ["LICENSE.txt", "src/mifblender_mcp/mcp-server/LICENSE", "src/mifblender_mcp/blender-addon/MifBlender/LICENSE"]
 authors = [{ name = "Mifsopo" }]
@@ -37,3 +37,29 @@ packages = ["src/mifblender_mcp"]
 
 [tool.hatch.build.targets.sdist]
 only-include = ["src", "README.md", "PACKAGING.md", "LICENSE.txt", "pyproject.toml"]
+
+[dependency-groups]
+dev = ["ruff==0.17.7", "ty==1.5.0"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F", "B"]
+# Existing tree predates the linter; these Bugbear rules have legacy hits.
+ignore = ["B007", "B008", "B009", "B012", "B023", "B033", "B904", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/mifblender_mcp/mcp-server/server.py" = ["F401"]
+"src/mifblender_mcp/blender-addon/MifBlender/ops_generated.py" = ["F401"]
+"src/mifblender_mcp/blender-addon/MifBlender/ops_lightcam.py" = ["F401"]
+"src/mifblender_mcp/blender-addon/MifBlender/ops_material.py" = ["F401"]
+"src/mifblender_mcp/blender-addon/MifBlender/ops_mesh.py" = ["F401"]
+"src/mifblender_mcp/blender-addon/MifBlender/ops_scene.py" = ["F841"]
+
+[tool.ty]
+baseline = "ty-baseline.json"
+
+[tool.ty.environment]
+python-version = "3.14"

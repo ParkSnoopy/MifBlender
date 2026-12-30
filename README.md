@@ -102,7 +102,7 @@ Blender connector.
 
 - **Setup options:** `--dry-run` changes nothing, `--check` reports what is set up, `--upgrade` moves the add-on and apps
   to this version, `--uninstall` removes them, `--no-addon` only connects the apps, `--no-clients` only installs the add-on.
-- **macOS:** needs Python 3.10+, so let uv bring its own (`brew install uv`). `setup` looks in `/Applications`,
+- **macOS:** needs Python 3.14+, so let uv bring its own (`brew install uv`). `setup` looks in `/Applications`,
   `~/Applications` and Steam; elsewhere, use `uvx mifblender-mcp setup --blender /path/to/Blender.app`. For GIF and WebP
   previews, `brew install ffmpeg`.
 - **Linux:** `setup` finds Blender from your distribution's package, Snap, Steam, a tarball or Flatpak. Packaging MifBlender for

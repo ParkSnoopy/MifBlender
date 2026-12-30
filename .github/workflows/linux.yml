@@ -57,7 +57,7 @@ jobs:
         run: uv build
       - name: A venv with mcp ${{ matrix.mcp }}
         run: |
-          uv venv --python 3.12 venv
+          uv venv --python 3.14 venv
           uv pip install --python venv/bin/python dist/*.whl "mcp==${{ matrix.mcp }}"
           venv/bin/python -c "import importlib.metadata as m; print('mcp', m.version('mcp'))"
       - name: setup --dry-run finds the Blender

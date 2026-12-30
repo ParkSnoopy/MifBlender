@@ -13,7 +13,7 @@ distribution package from us: yours is a community package, and these are the ru
 
 ## Dependencies
 
-- Python 3.10 or newer, and the `mcp` range in `pyproject.toml`'s `dependencies`. Please do not patch the range: every
+- Python 3.14 or newer, and the `mcp` range in `pyproject.toml`'s `dependencies`. Please do not patch the range: every
   release inside it is tested, and one outside it is not. If your distribution's `python-mcp` is outside the range, install
   the package into its own virtual environment (for example `/usr/lib/mifblender-mcp`) with a compatible `mcp` beside it,
   and link the console script: `/usr/bin/mifblender-mcp` works from any path and needs no `PATH` change.
