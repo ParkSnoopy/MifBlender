@@ -3,7 +3,11 @@
 
 Run on the render machine (private network, one MCP client):
 
-    python mif_render_worker.py --host 0.0.0.0 --port 8793 --blender blender
+    python mif_render_worker.py --port 8792 --addon-port 18792 --blender blender
+
+With --addon-port, the listener serves HTTP and forwards MifBlender's framed
+TCP protocol unchanged to the add-on on that loopback port. The client-facing
+port stays at the upstream default, 8792.
 
 Blend files live here, not on the MCP client:
 
@@ -26,15 +30,22 @@ import http.server
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import urllib.parse
 
+DEFAULT_PORT = 8792
 BLENDER_TIMEOUT = 1800
+# A valid add-on frame is at most 64 MiB. Its first length byte is 0–4,
+# disjoint from the printable method token that starts an HTTP request.
+MAX_ADDON_FRAME_HIGH_BYTE = 4
 STORAGE = ""
 WORK_ROOT = ""
 BLENDER = "blender"
@@ -309,6 +320,110 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
+    def __init__(self, address, handler, *, addon_port: int | None = None):
+        self.addon_port = addon_port
+        super().__init__(address, handler)
+
+    def finish_request(self, request, client_address):
+        if self.addon_port is None:
+            return super().finish_request(request, client_address)
+        request.settimeout(10)
+        try:
+            first = request.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return
+        finally:
+            request.settimeout(None)
+        if not first:
+            return
+        if first[0] <= MAX_ADDON_FRAME_HIGH_BYTE:
+            self._relay_addon(request, self.addon_port)
+            return
+        return super().finish_request(request, client_address)
+
+    @staticmethod
+    def _relay_addon(client, port):
+        try:
+            upstream = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError as exc:
+            print("mif_render_worker: cannot reach local add-on on port %d: %s" % (port, exc),
+                  file=sys.stderr, flush=True)
+            body = json.dumps({"ok": False, "code": "addon_unreachable",
+                               "error": "gateway could not connect to the loopback Blender add-on"}).encode("utf-8")
+            try:
+                client.settimeout(5)
+                client.sendall(struct.pack(">I", len(body)) + body)
+            except OSError:
+                pass
+            return
+        with upstream:
+            client.settimeout(30)
+            upstream.settimeout(30)
+            peers = {client: upstream, upstream: client}
+            try:
+                while peers:
+                    readable, _, _ = select.select(list(peers), [], [], BLENDER_TIMEOUT)
+                    if not readable:
+                        return
+                    for source in readable:
+                        dest = peers[source]
+                        data = source.recv(64 * 1024)
+                        if data:
+                            dest.sendall(data)
+                        else:
+                            dest.shutdown(socket.SHUT_WR)
+                            del peers[source]
+            except OSError:
+                return
+
+
+def _test_shared_listener(stored_bytes):
+    import urllib.request
+
+    with socket.socket() as local:
+        local.bind(("127.0.0.1", 0))
+        local.listen()
+        local.settimeout(5)
+        backend_port = local.getsockname()[1]
+        gateway = Server(("127.0.0.1", 0), Handler, addon_port=backend_port)
+        thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        thread.start()
+        try:
+            gateway_port = gateway.server_address[1]
+            base = "http://127.0.0.1:%d" % gateway_port
+            with urllib.request.urlopen(base + "/blends/s.blend", timeout=5) as response:
+                assert response.status == 200 and response.read() == stored_bytes
+
+            with socket.create_connection(("127.0.0.1", gateway_port), timeout=5) as native:
+                payload = b'{"endpoint":"ping","params":{"echo":"same-listener"}}'
+                frame = struct.pack(">I", len(payload)) + payload
+                native.sendall(frame[:1])  # The classifier must not consume any bytes.
+                native.sendall(frame[1:])
+                native.shutdown(socket.SHUT_WR)
+                backend, _ = local.accept()
+                with backend:
+                    backend.settimeout(5)
+                    with backend.makefile("rb") as reader:
+                        assert reader.read() == frame
+                    reply = b'{"ok":true,"pong":true}'
+                    packed = struct.pack(">I", len(reply)) + reply
+                    backend.sendall(packed)
+                    backend.shutdown(socket.SHUT_WR)
+                    with native.makefile("rb") as reader:
+                        assert reader.read() == packed
+            with urllib.request.urlopen(base + "/blends", timeout=5) as response:
+                assert response.status == 200 and json.load(response)["ok"]
+            local.close()
+            with socket.create_connection(("127.0.0.1", gateway_port), timeout=5) as native:
+                native.sendall(frame)
+                with native.makefile("rb") as reader:
+                    length, = struct.unpack(">I", reader.read(4))
+                    assert json.loads(reader.read(length))["code"] == "addon_unreachable"
+        finally:
+            gateway.shutdown()
+            gateway.server_close()
+            thread.join()
+
 
 def _selftest():
     global BLENDER, STORAGE, WORK_ROOT
@@ -386,6 +501,7 @@ def _selftest():
             os.rename(offline, STORAGE)
         code, _h, data = call("GET", "/blends/s.blend")
         assert code == 200 and data == b"S2"
+        _test_shared_listener(data)
         code, _h, data = call("DELETE", "/blends/s.blend")
         assert code == 200 and json.loads(data)["removed"] is True
         code, _h, _d = call("GET", "/blends/s.blend")
@@ -410,9 +526,12 @@ def main(argv=None):
         argv = sys.argv[1:]
         if "--" in argv:
             argv = argv[argv.index("--") + 1:]
-    ap = argparse.ArgumentParser(description="MifBlender remote Blender server (plain HTTP)")
+    ap = argparse.ArgumentParser(description="MifBlender HTTP worker and optional shared-port gateway")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8793)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT,
+                    help="client-facing HTTP or shared port (default: %(default)s)")
+    ap.add_argument("--addon-port", type=int,
+                    help="forward native requests to this Blender add-on port on loopback")
     ap.add_argument("--blender", default="blender")
     ap.add_argument("--storage", default=os.path.expanduser("~/.mifbridge/remote_blends"),
                     help="folder for stored .blend bundles")
@@ -421,18 +540,25 @@ def main(argv=None):
     if args.selftest:
         _selftest()
         return 0
+    if args.addon_port is not None and not 1 <= args.addon_port <= 65535:
+        ap.error("--addon-port must be from 1 to 65535")
+    if args.addon_port == args.port:
+        ap.error("the gateway and its loopback add-on must use distinct listeners; use a separate internal --addon-port")
     BLENDER = args.blender
     STORAGE = os.path.abspath(os.path.expanduser(args.storage))
     os.makedirs(STORAGE, exist_ok=True)
     WORK_ROOT = tempfile.mkdtemp(prefix="mif_render_worker_")
     atexit.register(shutil.rmtree, WORK_ROOT, ignore_errors=True)
     try:
-        srv = Server((args.host, args.port), Handler)
+        srv = Server((args.host, args.port), Handler, addon_port=args.addon_port)
     except OSError as exc:
         print("mif_render_worker: cannot bind %s:%d: %s" % (args.host, args.port, exc), file=sys.stderr)
         return 2
     print("mif_render_worker listening on %s:%d (storage %s)" % (srv.server_address[0], srv.server_address[1], STORAGE),
           file=sys.stderr, flush=True)
+    if args.addon_port is not None:
+        print("mif_render_worker forwarding native requests to 127.0.0.1:%d" % args.addon_port,
+              file=sys.stderr, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
