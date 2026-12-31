@@ -42,6 +42,16 @@ def package_files(pkg_dir):
     return out
 
 
+def source_hash(pkg_dir):
+    """Use the same relative paths on disk, in setup, and at import time."""
+    h = hashlib.sha256()
+    for name in sorted(f for f in package_files(pkg_dir) if f.endswith(".py")):
+        h.update(name.encode("utf-8"))
+        with open(os.path.join(pkg_dir, name), "rb") as fh:
+            h.update(fh.read())
+    return h.hexdigest()[:16]
+
+
 def duplicates(pkg_dir):
     """Sibling add-on folders Blender would load as another MifBlender, or None if the parent cannot be listed."""
     parent, own = os.path.dirname(os.path.abspath(pkg_dir)), os.path.basename(os.path.abspath(pkg_dir))
@@ -63,7 +73,11 @@ def check(pkg_dir):
     if os.path.isfile(manifest_path):
         try:
             with open(manifest_path, "r", encoding="utf-8") as fh:
-                listed = dict(json.load(fh).get("files") or {})
+                manifest = json.load(fh)
+                listed = manifest.get("files")
+                if not isinstance(listed, dict) or "__init__.py" not in listed:
+                    raise ValueError("manifest has no package file map")
+                out["manifestHash"] = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()
         except (OSError, ValueError, AttributeError) as exc:
             out["manifestError"] = str(exc)[:200]
             listed = None

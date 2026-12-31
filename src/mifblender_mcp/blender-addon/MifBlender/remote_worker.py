@@ -60,14 +60,17 @@ def configure(*, storage=None, blender=None):
     """Prepare the shared HTTP service on Blender's main thread before accepting clients."""
     global STORAGE, WORK_ROOT, BLENDER
     with STATE_LOCK:
-        STORAGE = os.path.abspath(os.path.expanduser(
-            storage or os.environ.get("MIF_RENDER_STORAGE") or "~/.mifbridge/remote_blends"))
+        configured = storage or os.environ.get("MIF_RENDER_STORAGE")
+        store = os.path.abspath(os.path.expanduser(configured or "~/.mifbridge/remote_blends"))
         scratch = os.path.expanduser("~/.mifbridge/tmp")
         root = os.path.dirname(scratch)
         if (os.path.islink(root)
                 or os.path.commonpath([os.path.realpath(root), os.path.realpath(scratch)]) != os.path.realpath(root)):
             raise OSError("the worker scratch folder must not leave the application workspace")
-        os.makedirs(STORAGE, exist_ok=True)
+        if os.path.islink(store):
+            raise OSError("worker storage must not be a symbolic link")
+        os.makedirs(store, exist_ok=True)
+        STORAGE = store
         if not WORK_ROOT:
             os.makedirs(scratch, exist_ok=True)
             WORK_ROOT = tempfile.mkdtemp(prefix="worker_", dir=scratch)
@@ -125,7 +128,15 @@ def parse_multipart(ctype, body):
     return out
 
 
+def _bundle_path(name):
+    folder = os.path.join(STORAGE, name)
+    if os.path.islink(STORAGE) or os.path.islink(folder) or os.path.islink(os.path.join(folder, "scene.blend")):
+        raise StorageUnavailable("worker storage contains a linked bundle")
+    return folder
+
+
 def _save_bundle(name, parts, overwrite):
+    final = _bundle_path(name)
     tmp = tempfile.mkdtemp(prefix=".tmp_", dir=STORAGE)
     try:
         blend_data = None
@@ -149,13 +160,23 @@ def _save_bundle(name, parts, overwrite):
             raise ValueError("bundle needs exactly one .blend, sent as scene.blend")
         with open(os.path.join(tmp, "scene.blend"), "wb") as fh:
             fh.write(blend_data)
-        final = os.path.join(STORAGE, name)
+        backup = None
         if os.path.exists(final):
             if not overwrite:
                 raise FileExistsError(name)
-            shutil.rmtree(final)
-        os.replace(tmp, final)
+            if not os.path.isfile(os.path.join(final, "scene.blend")):
+                raise StorageUnavailable("cannot replace an unrelated folder")
+            backup = tmp + ".previous"
+            os.replace(final, backup)
+        try:
+            os.replace(tmp, final)
+        except OSError:
+            if backup:
+                os.replace(backup, final)
+            raise
         tmp = None
+        if backup:
+            shutil.rmtree(backup, ignore_errors=True)
         return {"ok": True, "blend": name, "bytes": total, "overwritten": bool(overwrite),
                 "files": sorted(names - {"scene.blend"})}
     finally:
@@ -164,13 +185,13 @@ def _save_bundle(name, parts, overwrite):
 
 
 def _render_stored(name, frame, scene):
-    folder = os.path.join(STORAGE, name)
+    folder = _bundle_path(name)
     blend = os.path.join(folder, "scene.blend")
     if not os.path.isfile(blend):
         raise FileNotFoundError(name)
     outdir = tempfile.mkdtemp(prefix="out_", dir=WORK_ROOT)
     try:
-        cmd = [BLENDER, "-b", "--factory-startup", blend]
+        cmd = [BLENDER, "-b", "--factory-startup", "--disable-autoexec", blend]
         if scene:
             cmd += ["-S", scene]
         cmd += ["-o", os.path.join(outdir, "frame_####"), "-F", "PNG", "-f", str(frame if frame is not None else 1)]
@@ -196,7 +217,9 @@ def _render_stored(name, frame, scene):
 def _list_blends():
     rows = []
     for name in sorted(os.listdir(STORAGE)):
-        folder = os.path.join(STORAGE, name)
+        if not name.lower().endswith(".blend"):
+            continue
+        folder = _bundle_path(name)
         scene = os.path.join(folder, "scene.blend")
         try:
             info = os.stat(scene)
@@ -267,10 +290,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "blends": rows})
         name = self._name(path, "/blends/") if path.startswith("/blends/") else None
         if name is not None:
-            scene = os.path.join(STORAGE, name, "scene.blend")
             data = None
             try:
                 with STATE_LOCK:
+                    scene = os.path.join(_bundle_path(name), "scene.blend")
                     try:
                         if stat.S_ISREG(os.stat(scene).st_mode):
                             with open(scene, "rb") as fh:
@@ -328,8 +351,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             with STATE_LOCK:
                 _require_storage()
-                folder = os.path.join(STORAGE, name)
-                removed = os.path.isdir(folder)
+                folder = _bundle_path(name)
+                removed = os.path.isfile(os.path.join(folder, "scene.blend"))
                 if removed:
                     shutil.rmtree(folder)
         except OSError as exc:
@@ -520,7 +543,7 @@ def _selftest():
         fh.write("#!/usr/bin/env python3\n"
                  "import os, sys\n"
                  "a = sys.argv\n"
-                 "blend = a[a.index('--factory-startup') + 1]\n"
+                 "blend = a[a.index('--disable-autoexec') + 1]\n"
                  "scene = a[a.index('-S') + 1] if '-S' in a else ''\n"
                  "out = a[a.index('-o') + 1]\n"
                  "frame = int(a[a.index('-f') + 1])\n"

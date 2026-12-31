@@ -50,6 +50,8 @@ SDK_VERSION = _dist_version()
 
 try:
     import mcp.server.fastmcp as _fast  # noqa: E402
+    if not hasattr(_fast, "FastMCP"):
+        raise ImportError("FastMCP is unavailable")
     ServerBase = _fast.FastMCP
     IS_V2 = False
 except ImportError:  # mcp 2.x: the module exists only to raise its migration message

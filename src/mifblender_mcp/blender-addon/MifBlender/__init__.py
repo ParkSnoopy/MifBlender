@@ -133,16 +133,9 @@ def source_hash(pkg_dir=None):
     raising: an unreadable directory is a worse answer than no answer, but it must not stop ping,
     which is the op people reach for when something is already wrong.
     """
-    import hashlib
-    d = pkg_dir or PACKAGE_DIR
+    install_check = importlib.import_module(".install_check", __package__)
     try:
-        names = sorted(f for f in os.listdir(d) if f.endswith(".py"))
-        h = hashlib.sha256()
-        for f in names:
-            h.update(f.encode("utf-8"))
-            with open(os.path.join(d, f), "rb") as fh:
-                h.update(fh.read())
-        return h.hexdigest()[:16]
+        return install_check.source_hash(pkg_dir or PACKAGE_DIR)
     except OSError:
         return None
 

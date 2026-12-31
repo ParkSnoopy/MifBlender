@@ -748,9 +748,9 @@ class _SlimFastMCP(_sdk.ServerBase):
         for t in await super().list_tools():
             # inputSchema on 1.x, input_schema on 2.x: _sdk names the field, so the slimmed schema is the one sent
             if t.name in _ALWAYS_LOAD_HINTS and ToolAnnotations is not None:
-                annotations = ToolAnnotations(**_ALWAYS_LOAD_HINTS[t.name])
+                annotations = ToolAnnotations.model_validate(_ALWAYS_LOAD_HINTS[t.name])
             elif t.name in _READ_ONLY_TOOLS and ToolAnnotations is not None:
-                annotations = ToolAnnotations(readOnlyHint=True)
+                annotations = ToolAnnotations.model_validate({"readOnlyHint": True})
             else:
                 annotations = None
             out.append(_sdk.with_fields(
@@ -8205,7 +8205,7 @@ def bl_build_lathe(profile: list, name: str = None, segments: int = None, axis: 
                    smooth: bool = None, uv_scale: float = None, material: str = None, location: list = None,
                    rotation: list = None, scale: list = None, collection: str = None,
                    take_over_name: bool = None, lightmap: bool = None, direction: list = None, bone: dict = None,
-                   closed_profile: bool = None, thickness: float = None, flutes: _Flutes = None) -> dict:
+                   closed_profile: bool = None, thickness: float = None, flutes: _Flutes | None = None) -> dict:
     "Revolve a profile [[r, h], ...] round an axis into a Blender solid of revolution (a can, a bottle, a post) whose every face points out, checked by signed volume. r 0 is a pole; caps close open ends (\"quads\": all quads). Any axis: direction [x,y,z] or bone {armature, bone}; closed_profile welds a looped profile; thickness walls an open one; flutes {count, depth} cuts grooves round it."
     return _blender("build_lathe", profile=profile, name=name, segments=segments, axis=axis, caps=caps, smooth=smooth,
                     uvScale=uv_scale, material=material, location=location, rotation=rotation, scale=scale,
@@ -8227,7 +8227,7 @@ class _CapUv(TypedDict, total=False):          # op_split_plates capUv: scale (U
 
 @mcp.tool()
 def bl_split_plates(object: str, axis: str | list[float] = None, count: int = None, cuts: list[float] = None,
-                    overlap: float = None, lip: _PlateLip = None, leading: str = None, name: str = None,
+                    overlap: float = None, lip: _PlateLip | None = None, leading: str | None = None, name: str | None = None,
                     keep_source: bool = None, cap_material: str = None, cap_uv: _CapUv = None) -> dict:
     "Split a closed Blender part along its length into overlapping plates - shingled armour lames, segmented panels - each cut capped so every piece is closed, named <name>_01, _02... in order. count or cuts, overlap between neighbours, lip {height, width} pushes each leading edge out. Call mif_help(\"bl_split_plates\") first."
     return _blender("split_plates", object=object, axis=axis, count=count, cuts=cuts, overlap=overlap, lip=lip,
@@ -8313,7 +8313,7 @@ _CellColor = _closed(TypedDict("_CellColor", {"from": list[float], "to": list[fl
 @mcp.tool()
 def bl_cell_pattern(object: str, spacing: float | _CellSpacing, groove_depth: float, groove_width: float = None,
                     bevel: float = None, tilt: _CellTilt = None, seed: int = None, attribute: str = None, value_attribute: str = None,
-                    name: str = None, color: _CellColor = None) -> dict:
+                    name: str = None, color: _CellColor | None = None) -> dict:
     "Write crisp cells or scales onto a dense Blender mesh: seeds spread at spacing (or by vertex group), a groove on every cell border, a bevel up to a flat top, a shingle tilt, and a per-cell id and value the material can read. Call mif_help(\"bl_cell_pattern\") first."
     return _blender("cell_pattern", object=object, spacing=spacing, grooveDepth=groove_depth, grooveWidth=groove_width,
                     bevel=bevel, tilt=tilt, seed=seed, attribute=attribute, valueAttribute=value_attribute, name=name,
@@ -10779,7 +10779,7 @@ def bl_anim_sample(action: str = None, object: str = None, data_paths: list[str]
 
 @mcp.tool()
 def bl_anim_rename_channels(action: str = None, object: str = None, bones: dict[str, str] = None,
-                            prefix: _RenamePrefix = None, paths: dict[str, str] = None, check_on: str = None,
+                            prefix: _RenamePrefix | None = None, paths: dict[str, str] | None = None, check_on: str | None = None,
                             list_limit: int = None) -> dict:
     "Rename a Blender action's channels in place - bone names by a map or a prefix, whole paths by a map, groups with them - collisions refused first, the curves resolving on a target rig counted before and after."
     return _blender("anim_rename_channels", action=action, object=object, bones=bones, prefix=prefix, paths=paths,
@@ -10846,7 +10846,7 @@ def bl_driver_bake(object: str, data_path: str = None, index: int = None, all: b
 
 @mcp.tool()
 def bl_shape_key_split_sides(object: str, key: str, axis: Literal["X", "Y", "Z"] = None, blend: float = None,
-                             names: _SplitNames = None, remove_original: bool = None, overwrite: bool = None) -> dict:
+                             names: _SplitNames | None = None, remove_original: bool | None = None, overwrite: bool | None = None) -> dict:
     "Split a Blender shape key into one key per side of a mirror plane, eased across a blend band, the two read back and summed against the original."
     return _blender("shape_key_split_sides", object=object, key=key, axis=axis, blend=blend, names=names,
                     removeOriginal=remove_original, overwrite=overwrite)
@@ -11894,7 +11894,7 @@ def bl_object_lod_switch(distances: list[float], lods: list[str] = None, group: 
 
 @mcp.tool()
 def bl_camera_match_vanishing(lines: _VanishingLines, image_size: list[float] = None, origin: list[float] = None,
-                              distance: float = None, scale_reference: _VanishingScale = None, apply: bool = None,
+                              distance: float = None, scale_reference: _VanishingScale | None = None, apply: bool | None = None,
                               camera: str = None, set_resolution: bool = None) -> dict:
     "Match a Blender camera to a picture from lines along the world axes: two axes' vanishing points give the lens and rotation, the origin's pixel and a distance or known length the position; with apply the camera is set and the vanishing points reprojected through it."
     return _blender("camera_match_vanishing", lines=lines, imageSize=image_size, origin=origin, distance=distance,
@@ -13830,7 +13830,7 @@ class _LsRemove(TypedDict, total=False):
 
 @mcp.tool()
 def bl_set_image_properties(image: str, colorspace: str = None, alpha_mode: str = None, filepath: str = None,
-                            generated: _ImgGenerated = None, display_aspect: list[float] = None,
+                            generated: _ImgGenerated | None = None, display_aspect: list[float] | None = None,
                             half_float: bool = None, fake_user: bool = None, view_as_render: bool = None,
                             discard_unsaved: bool = None) -> dict:
     "Change an existing Blender image's settings - colour space, alpha mode, file, generated size and fill, display aspect, half float, fake user - without wiring it into a material, each read back."
@@ -16095,7 +16095,7 @@ def _with_pictures(name, arguments, blocks):
         reply["imageBlocks"] = [{"file": reply.get("blend"), "width": reply.get("width"),
                                  "height": reply.get("height"), "bytes": len(raw)}]
         return [first.model_copy(update={"text": json.dumps(reply)}) if b is first else b for b in blocks] + [
-            ImageContent(type="image", data=raw_b64, mimeType="image/png")]
+            ImageContent.model_validate({"type": "image", "data": raw_b64, "mimeType": "image/png"})]
     limits = reply.pop("_imageLimits", None) or [None, None]
     inline = reply.get("image") if tool == "bl_render_still" else None
     if tool == "bl_render_still":
@@ -16152,7 +16152,7 @@ def _with_pictures(name, arguments, blocks):
         reply["fetchedFrom"] = {"host": fetched[0]["host"], "bytes": sum(f["bytes"] for f in fetched),
                                 "seconds": sum(f["seconds"] for f in fetched)}
     for path, fitted in shown:
-        sent.append(ImageContent(type="image", data=image.as_base64(fitted), mimeType=fitted["mime"]))
+        sent.append(ImageContent.model_validate({"type": "image", "data": image.as_base64(fitted), "mimeType": fitted["mime"]}))
     if shown:
         reply["imageBlocks"] = [{"file": p, "width": f["width"], "height": f["height"], "bytes": len(f["data"])}
                                 for p, f in shown]

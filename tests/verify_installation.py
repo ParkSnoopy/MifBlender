@@ -222,14 +222,14 @@ def client_settings():
     return out
 
 
-def verify_case(root, blender, upgrade):
+def verify_case(root, blender, upgrade, release_zip=None, install_only=False):
     root.mkdir()
     env = case_environment(root)
     old_tmp = tempfile.tempdir
     try:
         with patch.dict(os.environ, env, clear=True):
             tempfile.tempdir = str(root / "tmp")
-            archive = Path(setup.build_addon_zip(str(root / "addon.zip")))
+            archive = release_zip or Path(setup.build_addon_zip(str(root / "addon.zip")))
             install(blender, archive, TEST_TOKEN if upgrade else None)
             mode = "CUSTOM" if upgrade else "NONE"
             home = root / "home/.mifbridge"
@@ -289,6 +289,9 @@ os._exit(23)
                 require(not roots_file.exists(), "fresh install unexpectedly requires a manual write-root setting")
             persisted = check_persisted_installation(blender, mode)
             require(not (home / "blender_token").exists(), "installation unexpectedly generated a token file")
+            if install_only:
+                return {"case": root.name, "blender": persisted["blender"], "authentication": mode,
+                        "installationPassed": True, "interruptedUpgradeRecovered": True if upgrade else None}
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
@@ -307,6 +310,9 @@ os._exit(23)
                     status = mcp.call("bl_status", echo=nonce)
                     require(status.get("pong") and status.get("echo") == nonce and status.get("install", {}).get("ok"),
                             "live add-on did not identify itself and its intact installed package")
+                    require(status["install"].get("manifestHash") == setup.addon_manifest_hash()
+                            and status.get("sourceHashAtImport") == setup.addon_source_hash()
+                            and status.get("sourceChangedSinceStart") is False, "running add-on differs from wheel")
                     if not upgrade:
                         require(status.get("tokenSource") == "none", "fresh installation is not tokenless")
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -382,6 +388,8 @@ os._exit(23)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path, required=True)
+    parser.add_argument("--addon-zip", type=Path, help="test the exact release archive against the installed wheel")
+    parser.add_argument("--install-only", action="store_true", help="installation checks only; not GPU acceptance")
     parser.add_argument("--blender", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, required=True, help="new output directory; existing directories are refused")
     args = parser.parse_args()
@@ -390,11 +398,17 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     try:
         wheel_hash = check_installed_wheel(wheel)
+        release_zip = args.addon_zip.resolve() if args.addon_zip else None
         cases = []
         for upgrade in (False, True):
             name = "upgrade" if upgrade else "fresh"
-            print("Verifying real %s installation with hardware GPU" % name, flush=True)
-            cases.append(verify_case(root / name, blender, upgrade))
+            print("Verifying real %s installation" % name, flush=True)
+            cases.append(verify_case(root / name, blender, upgrade, release_zip, args.install_only))
+        if args.install_only:
+            report = {"wheelSha256": wheel_hash, "gpuTested": False, "cases": cases}
+            (root / "installation-only.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print("PASS: install and recovery only; no GPU or MCP acceptance")
+            return 0
         report = {"passed": True, "wheel": str(wheel), "wheelSha256": wheel_hash, "cases": cases}
         (root / "verified.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print("PASS: both installed-wheel workflows completed; evidence: " + str(root / "verified.json"))

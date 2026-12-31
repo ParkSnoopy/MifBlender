@@ -102,7 +102,8 @@ def _package_source():
                 data = json.loads(dist.read_text(f.name) or "{}")
                 url = data.get("url") or ""
                 if (data.get("vcs_info") or {}).get("vcs") == "git" and url:
-                    return "git+" + url
+                    revision = data["vcs_info"].get("commit_id")
+                    return "git+" + url + ("@" + revision if revision else "")
                 if "dir_info" in data and url.startswith("file://"):
                     import urllib.parse
                     path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
@@ -134,14 +135,17 @@ def _backup(path):
 
 def _write_atomic(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp-mifblender"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    # THE OLD FILE'S MODE IS KEPT (FOUND 2026-11-22): a client config can hold other servers' keys at 0600, and the new
-    # file used to come back with the umask's mode (often 0644, readable by every account on the machine).
-    if os.path.exists(path):
-        shutil.copymode(path, tmp)
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), mode="w", encoding="utf-8", newline="\n",
+                                     delete=False) as fh:
+        try:
+            fh.write(text)
+            fh.close()
+            if os.path.exists(path):
+                shutil.copymode(path, fh.name)
+            os.replace(fh.name, path)
+        finally:
+            if os.path.exists(fh.name):
+                os.unlink(fh.name)
 
 
 def _read_json_config(path):
@@ -202,11 +206,15 @@ def _toml_str(s):
     return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def toml_block(command, args, token):
+def toml_block(command, args, token, env=None):
     lines = ["[mcp_servers.%s]" % SERVER_NAME, "command = %s" % _toml_str(command),
              "args = [%s]" % ", ".join(_toml_str(a) for a in args)]
+    env = dict(env or {})
     if token is not None:
-        lines += ["", "[mcp_servers.%s.env]" % SERVER_NAME, "MIF_BLENDER_TOKEN = %s" % _toml_str(token)]
+        env["MIF_BLENDER_TOKEN"] = token
+    if env:
+        lines += ["", "[mcp_servers.%s.env]" % SERVER_NAME]
+        lines.extend("%s = %s" % (_toml_str(k), _toml_str(v)) for k, v in env.items())
     return "\n".join(lines) + "\n"
 
 
@@ -306,9 +314,16 @@ def connect_client(client, token=None):
             with open(path, encoding="utf-8") as fh:
                 old = fh.read()
         try:
-            text = _codex_update(old, toml_block(command, args, token))
-        except ValueError as exc:
-            return False, str(exc)
+            import tomllib
+            existing = tomllib.loads(old).get("mcp_servers", {}).get(SERVER_NAME, {})
+            env = existing.get("env", {})
+            if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
+                return False, "invalid Codex server environment; configuration left unchanged"
+            if set(existing) - {"command", "args", "env"}:
+                return False, "custom Codex server settings; configuration left unchanged"
+            text = _codex_update(old, toml_block(command, args, token, env))
+        except (ValueError, AttributeError):
+            return False, "cannot safely update config.toml, so it was left alone"
         _backup(path)
         _write_atomic(path, text)
         with open(path, encoding="utf-8") as fh:
@@ -320,7 +335,13 @@ def connect_client(client, token=None):
     key = _json_key(client)
     if not isinstance(data.get(key, {}), dict):
         return False, "%s: %s is not an object, so it was left alone" % (path, key)
-    data.setdefault(key, {})[SERVER_NAME] = json_entry(client, command, args, token)
+    existing = data.setdefault(key, {}).get(SERVER_NAME, {})
+    if not isinstance(existing, dict) or not isinstance(existing.get("env", {}), dict) or "url" in existing:
+        return False, "incompatible client registration; configuration left unchanged"
+    entry = json_entry(client, command, args, token)
+    if "env" in existing:
+        entry["env"] = {**existing["env"], **entry.get("env", {})}
+    data[key][SERVER_NAME] = {**existing, **entry}
     _backup(path)
     _write_atomic(path, json.dumps(data, indent=2) + "\n")
     return SERVER_NAME in _read_json_config(path).get(key, {}), path
@@ -485,10 +506,16 @@ def running_blenders():
         if os.name == "nt":
             r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq blender.exe", "/NH", "/FO", "CSV"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **HIDE)
+            if r.returncode:
+                return None
             return [int(m) for m in re.findall(r'^"blender\.exe","(\d+)"', r.stdout, re.M | re.I)]
         if sys.platform != "darwin" and os.path.isdir("/proc"):
             return proc_blenders("/proc")
         r = subprocess.run(["pgrep", "-ix", "blender"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        if r.returncode == 1 and not r.stdout.strip():
+            return []
+        if r.returncode or not r.stdout.strip():
+            return None
         return [int(x) for x in r.stdout.split()]
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -518,12 +545,7 @@ def proc_blenders(proc_root):
 
 def addon_source_hash(d=ADDON_DIR):
     """The add-on's own fold: sha256 over each .py's name and bytes, 16 hex characters."""
-    h = hashlib.sha256()
-    for f in sorted(f for f in os.listdir(d) if f.endswith(".py")):
-        h.update(f.encode("utf-8"))
-        with open(os.path.join(d, f), "rb") as fh:
-            h.update(fh.read())
-    return h.hexdigest()[:16]
+    return _install_check().source_hash(d)
 
 
 def _install_check():
@@ -570,7 +592,7 @@ def build_addon_zip(path):
 
 
 BLENDER_SCRIPT = r'''
-import hashlib, importlib.util, json, os, shutil, stat, sys
+import importlib.util, json, os, shutil, stat, sys
 import addon_utils, bpy
 action, mod = os.environ["MIFBLENDER_ACTION"], os.environ["MIFBLENDER_MODULE"]
 out = {"blender": bpy.app.version_string, "action": action}
@@ -617,7 +639,7 @@ def _install_candidate(target):
     saved = {}
     previous = bpy.context.preferences.addons.get(mod)
     was_enabled = previous is not None
-    if previous:
+    if previous and previous.preferences is not None:
         settings = previous.preferences
         for prop in settings.bl_rna.properties:
             key = prop.identifier
@@ -630,7 +652,8 @@ def _install_candidate(target):
         addon_utils.disable(mod, default_set=True)
         transaction.detach()
         _forget_modules()
-        bpy.ops.preferences.addon_install(overwrite=True, filepath=os.environ["MIFBLENDER_ZIP"])
+        if "FINISHED" not in bpy.ops.preferences.addon_install(overwrite=True, filepath=os.environ["MIFBLENDER_ZIP"]):
+            raise RuntimeError("Blender cancelled add-on installation")
         _forget_modules()
         addon_utils.modules_refresh()
         addon_utils.enable(mod, default_set=True, persistent=True)
@@ -644,13 +667,13 @@ def _install_candidate(target):
         integrity = install_check.check(os.path.dirname(installed.__file__))
         if not integrity.get("manifestPresent") or not integrity.get("ok"):
             raise RuntimeError(integrity.get("note") or "installed package integrity is unknown")
-        with open(os.path.join(target, install_check.MANIFEST_NAME), encoding="utf-8") as fh:
-            manifest_hash = hashlib.sha256(json.dumps(json.load(fh), sort_keys=True).encode("utf-8")).hexdigest()
-        if (installed.source_hash()[:16] != os.environ["MIFBLENDER_SOURCE_HASH"]
-                or manifest_hash != os.environ["MIFBLENDER_MANIFEST_HASH"]):
+        if (not os.path.samefile(os.path.dirname(installed.__file__), target)
+                or installed.source_hash() != os.environ["MIFBLENDER_SOURCE_HASH"]
+                or integrity.get("manifestHash") != os.environ["MIFBLENDER_MANIFEST_HASH"]):
             raise RuntimeError("installed package differs from the candidate; restoring the previous installation")
-        bpy.ops.wm.save_userpref()
-        out["cleanupPending"] = not transaction.commit()
+        if "FINISHED" not in bpy.ops.wm.save_userpref():
+            raise RuntimeError("Blender cancelled saving preferences")
+
     except Exception:
         if transaction.committed:
             raise
@@ -711,15 +734,19 @@ try:
         from MifBlender import install_check
         folder = os.path.dirname(m.__file__)
         out["integrity"] = install_check.check(folder)
-        if out["integrity"]["manifestPresent"]:
-            with open(os.path.join(folder, install_check.MANIFEST_NAME), encoding="utf-8") as fh:
-                manifest = json.load(fh)
-            out["manifestHash"] = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()
+        out["manifestHash"] = out["integrity"].get("manifestHash")
+    if action == "install" and not out.get("recoveredPending"):
+        if not enabled or not out["integrity"].get("ok") or out["manifestHash"] != os.environ["MIFBLENDER_MANIFEST_HASH"]:
+            raise RuntimeError("installed add-on failed its final verification")
+        out["cleanupPending"] = not transaction.commit()
 except Exception as e:
     out["error"] = "%s: %s" % (type(e).__name__, e)
 finally:
     if transaction is not None:
-        transaction.close()
+        try:
+            transaction.close()
+        except OSError as exc:
+            out["closeWarning"] = str(exc)
 print("%s%s" % (os.environ["MIFBLENDER_MARK"], json.dumps(out)))
 '''
 
@@ -1072,12 +1099,13 @@ def _choose_blenders(found, wanted, yes):
         if os.path.isfile(w):
             chosen.append(w)
             continue
-        hits = [e for e in found if blender_version(e) and blender_version(e).startswith(w)]
+        want = w.lstrip("v").split(".")
+        hits = [e for e in found if (v := blender_version(e)) and v.split(".")[:len(want)] == want]
         if not hits:
             raise SystemExit("mifblender setup: no Blender found for %r. Pass the path to its executable." % w)
         chosen += hits
     if chosen:
-        return chosen, []
+        return list(dict.fromkeys(chosen)), []
     if len(found) == 1 and yes:
         return found, []
     question = {"id": "blender", "ask": "Which Blender should get the add-on?", "candidates": found}
@@ -1204,13 +1232,35 @@ def main(argv=None):
 
     if a.check:
         rc = 0
+        if not a.no_addon and not blenders and not found:
+            print("No Blender installation was found to verify.")
+            return 1
         want, manifest_hash = addon_source_hash(), addon_manifest_hash()
         print("Files may be saved in: the open .blend's folder, %s (add one with --work-folder)" % ", ".join(
             f["path"] for f in _write_roots().describe(scratch=[tempfile.gettempdir()])["folders"]))
         for c in clients:
-            present = c != "claude-code" and os.path.exists(client_config_path(c)) and SERVER_NAME in open(
-                client_config_path(c), encoding="utf-8-sig").read()
-            print("%-15s %s" % (c, "entry found" if present else "not checked here" if c == "claude-code" else "no entry"))
+            if c == "claude-code":
+                cli = shutil.which("claude")
+                present = cli and subprocess.run([cli, "mcp", "get", SERVER_NAME], capture_output=True, **HIDE).returncode == 0
+                print("%-15s %s" % (c, "entry found" if present else "registration not verified"))
+                if not present:
+                    rc = 1
+                continue
+            path = client_config_path(c)
+            try:
+                if c == "codex":
+                    import tomllib
+                    with open(path, "rb") as fh:
+                        entries = tomllib.load(fh).get("mcp_servers")
+                else:
+                    entries = _read_json_config(path).get(_json_key(c))
+                entry = entries.get(SERVER_NAME) if isinstance(entries, dict) else None
+                present = isinstance(entry, dict) and bool(entry.get("command"))
+            except (ValueError, OSError, AttributeError):
+                present = False
+            print("%-15s %s" % (c, "entry found" if present else "missing or invalid entry"))
+            if not present:
+                rc = 1
         for exe in blenders or [r["exe"] for r in found]:
             r = run_in_blender(exe, "check")
             problem = installation_problem(r, want, manifest_hash)
@@ -1251,6 +1301,8 @@ def main(argv=None):
             work = []
     if work and not a.uninstall:
         rc = add_work_folders(work)
+        if rc:
+            return rc
     if a.uninstall:
         for c in clients:
             ok, msg = disconnect_client(c)
@@ -1283,6 +1335,9 @@ def main(argv=None):
                 print("%s: %s" % (r.get("blender", exe), "add-on %s enabled and verified" % r.get("version") if ok
                                   else "FAILED %s" % problem))
                 rc = rc or (0 if ok else 1)
+    if rc:
+        print("Setup failed; client registrations were not changed.")
+        return rc
     for c in clients:
         ok, msg = connect_client(c, token)
         print("%-15s %s %s" % (c, "connected" if ok else "FAILED", msg))

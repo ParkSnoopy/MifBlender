@@ -14,6 +14,8 @@ python3 src/mifblender_mcp/mcp-server/mif_render_worker.py --selftest
 
 They verify archive/manifest correspondence, the packaged service and write-policy files, installer identity checks, default authentication, preservation of existing client settings, the open-Blender installation guard, and the shared-port service contracts. Filesystem transaction tests also exercise owned-process death, lock contention, interrupted restoration and commit cleanup, malformed journals and cross-filesystem preference restoration. The worker selftest uses an explicitly synthetic backend. These checks **do not certify real rendering or a Mac installation**.
 
+The hosted workflow also installs the exact release ZIP against the wheel in Blender 4.5.3 LTS, including cold restart, rejected updates and interrupted upgrade recovery. `--install-only --addon-zip <zip>` writes `installation-only.json`, never `verified.json`. Releases use a version and full commit ID; reruns compare existing ZIP bytes instead of replacing them.
+
 ## Real installed-wheel acceptance
 
 Before recommending a candidate installation, run `tests/verify_installation.py` with the interpreter into which that exact wheel was installed. It compares every installed application file with the wheel before testing; a source checkout or a different installed candidate is refused.

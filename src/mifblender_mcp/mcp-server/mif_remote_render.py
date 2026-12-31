@@ -13,6 +13,7 @@ import json
 import os
 import re
 import struct
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -109,7 +110,9 @@ def _json_result(code, data):
         obj = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         obj = None
-    if isinstance(obj, dict):
+    if isinstance(obj, dict) and obj.get("ok") is False:
+        return obj
+    if 200 <= code < 300 and isinstance(obj, dict) and obj.get("ok") is True and not obj.get("error"):
         return obj
     return {"ok": False, "error": "worker answered HTTP %d: %s"
                                   % (code, data[:300].decode("utf-8", "replace"))}
@@ -178,20 +181,28 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
             return _json_result(code, data)
         digest = hashlib.sha256(data).hexdigest()
         want = headers.get("X-Mif-Sha256") if headers is not None else None
-        if want and want != digest:
+        if not want or want != digest:
             return {"ok": False, "error": "downloaded .blend failed its sha256 check; nothing was saved."}
         out = os.path.abspath(os.path.expanduser(output)) if output else os.path.abspath(nm)
         if os.path.exists(out) and not overwrite:
             return {"ok": False, "error": "output already exists: %s. Pass overwrite true." % out}
         if not os.path.isdir(os.path.dirname(out) or "."):
             return {"ok": False, "error": "output folder does not exist: %s." % (os.path.dirname(out) or ".")}
+        tmp = None
         try:
-            tmp = out + ".tmp-mifremote"
-            with open(tmp, "wb") as fh:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(out), delete=False) as fh:
+                tmp = fh.name
                 fh.write(data)
-            os.replace(tmp, out)
+            if overwrite:
+                os.replace(tmp, out)
+                tmp = None
+            else:
+                os.link(tmp, out)  # publish only if no concurrent writer won
         except OSError as exc:
             return {"ok": False, "error": "downloaded, not saved: %s (%s)." % (out, exc)}
+        finally:
+            if tmp is not None:
+                os.unlink(tmp)
         return {"ok": True, "blend": nm, "file": out, "bytes": len(data), "sha256": digest}
     if act == "delete":
         nm = _safe_blend_name(name)
@@ -232,7 +243,7 @@ def render(blend=None, frame=None, scene=None, worker_url=None, auth_token=None)
                                       % (ctype or "no content type", data[:300].decode("utf-8", "replace"))}
     digest = hashlib.sha256(data).hexdigest()
     want = headers.get("X-Mif-Sha256")
-    if want and want != digest:
+    if not want or want != digest:
         return {"ok": False, "error": "rendered PNG failed its sha256 check; nothing was returned."}
     width, height = _png_size(data)
     if width is None:

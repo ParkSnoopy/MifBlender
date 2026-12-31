@@ -172,13 +172,65 @@ class DistributionContracts(unittest.TestCase):
         ping.return_value = {"ok": True, "tokenSource": "none"}
         self.assertEqual(connect(None), ("http://127.0.0.1:8792", None, None))
 
-    def test_authenticated_http_does_not_forward_credentials_on_redirect(self):
-        path = Path(setup.HERE) / "mcp-server/mif_remote_render.py"
+    def load_module(self, path):
         spec = importlib.util.spec_from_file_location("unit_remote_render", path)
         if spec is None or spec.loader is None:
             self.fail("remote HTTP client could not be loaded")
         remote = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(remote)
+        return remote
+
+    def test_failed_overwrite_keeps_the_previous_bundle(self):
+        worker = self.load_module(Path(setup.ADDON_DIR) / "remote_worker.py")
+        worker.STORAGE = str(self.root)
+        worker._save_bundle("saved.blend", [("scene.blend", b"original")], False)
+        dest = self.root / "saved.blend"
+        replace = os.replace
+
+        def fail_publication(src, dst):
+            if Path(dst) == dest and not str(src).endswith(".previous"):
+                raise OSError("publication failure")
+            replace(src, dst)
+
+        with patch.object(os, "replace", side_effect=fail_publication), self.assertRaises(OSError):
+            worker._save_bundle("saved.blend", [("scene.blend", b"replacement")], True)
+        self.assertEqual((dest / "scene.blend").read_bytes(), b"original")
+        self.assertEqual(list(self.root.iterdir()), [dest])
+
+    def test_transfer_rejects_missing_digest_and_cleans_failed_download(self):
+        remote = self.load_module(Path(setup.HERE) / "mcp-server/mif_remote_render.py")
+        out = self.root / "download.blend"
+        data = b"test"
+        for headers in ({}, {"X-Mif-Sha256": hashlib.sha256(data).hexdigest()}):
+            with patch.object(remote, "_http", return_value=(200, headers, data)), \
+                    patch.object(os, "link", side_effect=FileExistsError) as publish:
+                result = remote.blend_tool("download", name=out.name, output=str(out), worker_url="http://example.invalid")
+                self.assertFalse(result["ok"])
+                self.assertEqual(publish.called, bool(headers))
+                self.assertEqual(list(self.root.iterdir()), [])
+        self.assertFalse(remote._json_result(503, b'{"ok":true}')["ok"])
+
+    def test_nested_module_changes_identity_but_cache_does_not(self):
+        nested = self.root / "nested"
+        nested.mkdir()
+        before = setup.addon_source_hash(self.root)
+        (nested / "module.py").write_text("value = 1")
+        after = setup.addon_source_hash(self.root)
+        self.assertNotEqual(before, after)
+        (nested / "__pycache__").mkdir()
+        (nested / "__pycache__/ignored.py").write_text("value = 2")
+        self.assertEqual(after, setup.addon_source_hash(self.root))
+
+    def test_failed_install_does_not_repoint_clients(self):
+        with patch.object(setup, "find_blender_installs", return_value=[]), \
+                patch.object(setup, "running_blenders", return_value=[]), \
+                patch.object(setup, "run_in_blender", return_value={"error": "cancelled"}), \
+                patch.object(setup, "connect_client") as connect, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(setup.main(["--yes", "--clients", "cursor", "--blender", sys.executable]), 1)
+            connect.assert_not_called()
+
+    def test_authenticated_http_does_not_forward_credentials_on_redirect(self):
+        remote = self.load_module(Path(setup.HERE) / "mcp-server/mif_remote_render.py")
         for explicit, expected in ((None, "unit-native"), ("unit-http", "unit-http"), ("", None)):
             with self.subTest(explicit=explicit), patch.dict(os.environ):
                 if explicit is not None:
@@ -223,11 +275,13 @@ class DistributionContracts(unittest.TestCase):
                     self.assertTrue(setup.connect_client(client, token)[0])
                     path = Path(setup.client_config_path(client))
                     if client == "codex":
-                        path.write_text('user_setting = "keep"\n' + path.read_text(encoding="utf-8"), encoding="utf-8")
+                        path.write_text('user_setting = "keep"\n' + path.read_text(encoding="utf-8")
+                                        + 'MIF_BLENDER_HOST = "example.invalid"\n', encoding="utf-8")
                         load = tomllib.loads
                     else:
                         doc = json.loads(path.read_text(encoding="utf-8"))
                         doc["user_setting"] = "keep"
+                        doc["mcpServers"][setup.SERVER_NAME]["env"]["MIF_BLENDER_HOST"] = "example.invalid"
                         path.write_text(json.dumps(doc), encoding="utf-8")
                         load = json.loads
                     before = load(path.read_text(encoding="utf-8"))
