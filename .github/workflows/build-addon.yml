@@ -1,4 +1,4 @@
-name: build-addon
+name: Build Add-On
 on:
   push:
     branches: [main]
@@ -13,19 +13,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - name: actions/checkout@v7 - Check Out Source
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build the add-on zip
+      - name: bash - Build the Add-On ZIP
         run: |
           mkdir -p dist
           PYTHONPATH=src python3 -c "from mifblender_mcp import __version__; from mifblender_mcp.setup_cli import build_addon_zip; build_addon_zip('dist/MifBlender-%s.zip' % __version__)"
-      - uses: actions/upload-artifact@v7
+      - name: bash - Verify the Built Add-On and Service Contracts
+        shell: bash
+        env:
+          PYTHONPATH: src
+          PYTHONDONTWRITEBYTECODE: "1"
+          MIF_TEST_ADDON_ZIP: dist
+        run: |
+          set -euo pipefail
+          python3 tests/test_distribution.py -v
+          python3 tests/test_install_transaction.py -v
+          python3 src/mifblender_mcp/mcp-server/mif_render_worker.py --selftest
+      - name: actions/upload-artifact@v7 - Upload the Add-On ZIP
+        uses: actions/upload-artifact@v7
         with:
           name: MifBlender-addon
           path: dist/MifBlender-*.zip
           if-no-files-found: error
-      - name: Publish the add-on zip to the version release
+      - name: bash - Publish the Add-On ZIP to the Version Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

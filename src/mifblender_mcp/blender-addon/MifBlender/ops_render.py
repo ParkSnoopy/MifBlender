@@ -411,8 +411,8 @@ def _encode_preview(path, max_px, max_bytes):
 
         # PNG regardless of what the render wrote. The caller asked for something to LOOK at, and a
         # preview in EXR or a raw format is not that.
-        tmp = os.path.join(tempfile.gettempdir(),
-                           "mif_preview_%d_%d.png" % (os.getpid(), int(time.time() * 1000)))
+        fd, tmp = tempfile.mkstemp(prefix=".mif_preview_", suffix=".png", dir=os.path.dirname(os.path.abspath(path)))
+        os.close(fd)
         img.filepath_raw = tmp
         img.file_format = "PNG"
         img.save()
@@ -4417,7 +4417,6 @@ def _render_still_background(params):
     """render_still background: this session copied, one frame of the copy rendered by a second Blender; the job's start."""
     import json       # noqa: PLC0415
     import shutil     # noqa: PLC0415
-    import tempfile   # noqa: PLC0415
     tail = "NOTHING was rendered."
     sc = bpy.context.scene
     for key, bad, why in (("writeStill", params.get("writeStill") is False, "the job's picture is its file"),
@@ -4451,12 +4450,14 @@ def _render_still_background(params):
     exe = bpy.app.binary_path
     if not exe or not os.path.isfile(exe):
         raise MifOpError("bpy.app.binary_path is '%s', which is not a file, so no second Blender can start. %s" % (exe, tail))
+    from .write_roots import scratch_folder
+    scratch = scratch_folder()
     sid, held = childproc.acquire("blender render", os.path.basename(target))
     if sid is None:
         raise MifOpError(childproc.busy_message("render_still", held) + " " + tail)
     _JOB_SEQ[0] += 1
     job_id = "rstill%d_%d" % (os.getpid(), _JOB_SEQ[0])
-    work = os.path.join(tempfile.gettempdir(), "MifBridge", "render_still", "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), job_id))
+    work = os.path.join(scratch, "render_still", "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), job_id))
     log_fh = None
     try:
         os.makedirs(work, exist_ok=True)

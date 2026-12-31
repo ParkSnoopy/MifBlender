@@ -62,9 +62,15 @@ def configure(*, storage=None, blender=None):
     with STATE_LOCK:
         STORAGE = os.path.abspath(os.path.expanduser(
             storage or os.environ.get("MIF_RENDER_STORAGE") or "~/.mifbridge/remote_blends"))
+        scratch = os.path.expanduser("~/.mifbridge/tmp")
+        root = os.path.dirname(scratch)
+        if (os.path.islink(root)
+                or os.path.commonpath([os.path.realpath(root), os.path.realpath(scratch)]) != os.path.realpath(root)):
+            raise OSError("the worker scratch folder must not leave the application workspace")
         os.makedirs(STORAGE, exist_ok=True)
         if not WORK_ROOT:
-            WORK_ROOT = tempfile.mkdtemp(prefix="mif_render_worker_")
+            os.makedirs(scratch, exist_ok=True)
+            WORK_ROOT = tempfile.mkdtemp(prefix="worker_", dir=scratch)
             atexit.register(shutil.rmtree, WORK_ROOT, ignore_errors=True)
         if blender:
             BLENDER = blender
@@ -169,7 +175,8 @@ def _render_stored(name, frame, scene):
             cmd += ["-S", scene]
         cmd += ["-o", os.path.join(outdir, "frame_####"), "-F", "PNG", "-f", str(frame if frame is not None else 1)]
         try:
-            proc = subprocess.run(cmd, cwd=folder, capture_output=True, text=True, timeout=BLENDER_TIMEOUT)
+            child_env = dict(os.environ, TMPDIR=WORK_ROOT, TMP=WORK_ROOT, TEMP=WORK_ROOT)
+            proc = subprocess.run(cmd, cwd=folder, env=child_env, capture_output=True, text=True, timeout=BLENDER_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise RuntimeError("Blender timed out after %d s" % BLENDER_TIMEOUT)
         except OSError as exc:
@@ -469,6 +476,45 @@ def _test_shared_listener(stored_bytes):
 def _selftest():
     global BLENDER, STORAGE, WORK_ROOT
     here = tempfile.mkdtemp(prefix="mif_worker_selftest_")
+    import importlib.util
+    from unittest.mock import patch
+    previous = (BLENDER, STORAGE, WORK_ROOT)
+    try:
+        with patch.dict(os.environ, {"HOME": os.path.join(here, "home"), "USERPROFILE": os.path.join(here, "home"),
+                                     "MIF_WRITE_ROOTS_FILE": os.path.join(here, "roots.json")}):
+            os.environ.pop("MIF_RENDER_STORAGE", None)
+            WORK_ROOT = ""
+            configure()
+            managed = os.path.expanduser("~/.mifbridge")
+            assert os.path.commonpath([managed, STORAGE]) == managed
+            assert os.path.commonpath([managed, WORK_ROOT]) == managed
+            assert not os.path.exists(os.environ["MIF_WRITE_ROOTS_FILE"])
+            spec = importlib.util.spec_from_file_location("worker_test_write_roots", os.path.join(os.path.dirname(__file__), "write_roots.py"))
+            assert spec is not None and spec.loader is not None
+            roots = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(roots)
+            assert roots.check(os.path.join(STORAGE, "test.blend", "scene.blend")) is None
+            assert roots.check(os.path.join(managed, "renders", "test.png")) is None
+            assert roots.scratch_folder() == os.path.join(managed, "tmp")
+            for path in (os.path.join(here, "outside", "test.png"), managed + "-other/test.png"):
+                assert roots.check(path)["refusedRule"] == "write-root"
+            if os.name != "nt":
+                outside = os.path.join(here, "outside")
+                os.makedirs(outside)
+                escape = os.path.join(managed, "escape")
+                os.symlink(outside, escape)
+                assert roots.check(os.path.join(escape, "test.png"))["refusedRule"] == "write-root"
+                scratch = roots.scratch_folder()
+                shutil.rmtree(scratch)
+                os.symlink(outside, scratch)
+                try:
+                    roots.scratch_folder()
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("an escaping scratch symlink was accepted")
+    finally:
+        BLENDER, STORAGE, WORK_ROOT = previous
     fake = os.path.join(here, "fake_blender.py")
     with open(fake, "w", encoding="utf-8") as fh:
         fh.write("#!/usr/bin/env python3\n"
@@ -585,11 +631,7 @@ def main(argv=None):
         ap.error("--addon-port must be from 1 to 65535")
     if args.addon_port == args.port:
         ap.error("the gateway and its loopback add-on must use distinct listeners; use a separate internal --addon-port")
-    BLENDER = args.blender
-    STORAGE = os.path.abspath(os.path.expanduser(args.storage))
-    os.makedirs(STORAGE, exist_ok=True)
-    WORK_ROOT = tempfile.mkdtemp(prefix="mif_render_worker_")
-    atexit.register(shutil.rmtree, WORK_ROOT, ignore_errors=True)
+    configure(storage=args.storage, blender=args.blender)
     try:
         srv = Server((args.host, args.port), Handler, addon_port=args.addon_port)
     except OSError as exc:

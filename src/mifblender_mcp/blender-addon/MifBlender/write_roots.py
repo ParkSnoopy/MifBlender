@@ -1,16 +1,19 @@
 # Copyright 2026 Mifsopo. All Rights Reserved.
-"""Where a tool may write on disk: the project folder, the tool's scratch folder, and folders the person lists.
+"""Where a tool may write on disk: the project, the app workspace, scratch, and folders the person lists.
 
 WHY (Mifsopo, 2026-11-22, on a code audit's S13 "writes that take any path": "Confine writes" - "Project, scratch and
 listed folders only; anything else is refused with a message naming the setting"). Tools that write a file took any
 path a caller named - an export, a render, a capture, an .ini, a REAPER render - so a caller steered by text it read
 could write anywhere the user can. Reads stay free.
 
-THE RULE, the same on every backend (this file for the MCP server; a byte copy, MifBlender/write_roots.py, in the
+THE BASE RULE, shared by the backends (this file for the MCP server; a byte copy, MifBlender/write_roots.py, in the
 Blender add-on; MifBridgeSafety.cpp's RefuseFileOutsideProject in Unreal; Gate.cs in the Unity package):
   a write is allowed when its target, with symlinks and `..` resolved, is the project folder or under it, the
   backend's scratch folder or under it, or a listed folder or under it. Anything else is refused before it is written,
   with refusedRule "write-root", the target, the roots it was checked against, and how to list a folder.
+
+The MCP server and Blender additionally allow their own ~/.mifbridge workspace without a settings edit, so the
+managed blend store and render scratch work on first use. A symlink escaping this workspace is not included.
 
 THE SETTING: one per-user file, WRITE_ROOTS_FILE_ENV (MIF_WRITE_ROOTS_FILE) else ~/.mifbridge/write_roots.json, beside
 the token files:  {"folders": ["D:/Renders", "F:/Work"]}. Read on every check, so an edit applies to the next call with
@@ -21,6 +24,19 @@ import os
 
 WRITE_ROOTS_FILE_ENV = "MIF_WRITE_ROOTS_FILE"
 RULE = "write-root"
+
+
+def application_root():
+    return os.path.join(os.path.expanduser("~"), ".mifbridge")
+
+
+def scratch_folder():
+    root = application_root()
+    folder = os.path.join(root, "tmp")
+    if os.path.islink(root) or not _inside(folder, root):
+        raise OSError("the application scratch folder must not leave the application workspace")
+    os.makedirs(folder, exist_ok=True)
+    return folder
 
 
 def roots_file():
@@ -56,8 +72,11 @@ def _inside(target, root):
 
 
 def _roots(project, scratch):
-    """([(kind, folder)], problem): the project, the scratch folder(s), then the listed ones; the same folder once."""
+    """([(kind, folder)], problem): project, application, scratch, then listed folders; the same folder once."""
     named = [("project", project)] if project else []
+    managed = application_root()
+    if not os.path.islink(managed):
+        named.append(("application", managed))
     named += [("scratch", s) for s in scratch if s]
     folders, problem = listed_folders()
     named += [("listed", f) for f in folders]

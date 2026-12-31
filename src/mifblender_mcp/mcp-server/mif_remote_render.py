@@ -77,16 +77,17 @@ def _multipart(files):
     return boundary, boundary_body
 
 
-def _http(url, method="GET", data=None, headers=None, timeout=DEFAULT_TIMEOUT):
+def _http(url, method="GET", data=None, headers=None, timeout=DEFAULT_TIMEOUT, auth_token=None):
     """(status, headers, body). Transport failures raise WorkerConnectionError."""
     request_headers = dict(headers or {})
-    token = os.environ.get("MIF_RENDER_TOKEN")
+    token = os.environ.get("MIF_RENDER_TOKEN", auth_token)
     if token:
         request_headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url, data=data, method=method, headers=request_headers)
     try:
         try:
-            open_request = urllib.request.build_opener(_NoTokenRedirect()).open if token else urllib.request.urlopen
+            authenticated = any(k.lower() == "authorization" for k in request_headers)
+            open_request = urllib.request.build_opener(_NoTokenRedirect()).open if authenticated else urllib.request.urlopen
             with open_request(req, timeout=timeout) as resp:
                 return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as exc:
@@ -118,7 +119,7 @@ def _png_size(data):
     return struct.unpack(">II", data[16:24]) if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") else (None, None)
 
 
-def blend_tool(action=None, name=None, file=None, files=None, output=None, overwrite=None, worker_url=None):
+def blend_tool(action=None, name=None, file=None, files=None, output=None, overwrite=None, worker_url=None, auth_token=None):
     """SAVE/OVERWRITE upload a local .blend (+ optional dependency files); DOWNLOAD, DELETE, LIST."""
     url = _url(worker_url)
     if not url:
@@ -126,7 +127,7 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
     act = (action or "").strip().lower()
     if act == "list":
         try:
-            code, _h, data = _http(url + "/blends", timeout=60)
+            code, _h, data = _http(url + "/blends", timeout=60, auth_token=auth_token)
         except WorkerConnectionError as exc:
             return _connection_failure(url, exc)
         return _json_result(code, data)
@@ -161,7 +162,7 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
         target = url + "/blends/" + urllib.parse.quote(nm) + ("?overwrite=1" if act == "overwrite" else "")
         try:
             code, _h, data = _http(target, "PUT", body,
-                                   {"Content-Type": "multipart/form-data; boundary=" + boundary})
+                                   {"Content-Type": "multipart/form-data; boundary=" + boundary}, auth_token=auth_token)
         except WorkerConnectionError as exc:
             return _connection_failure(url, exc)
         return _json_result(code, data)
@@ -170,7 +171,7 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
         if nm is None:
             return {"ok": False, "error": "download needs name: a stored .blend file name."}
         try:
-            code, headers, data = _http(url + "/blends/" + urllib.parse.quote(nm))
+            code, headers, data = _http(url + "/blends/" + urllib.parse.quote(nm), auth_token=auth_token)
         except WorkerConnectionError as exc:
             return _connection_failure(url, exc)
         if code != 200:
@@ -197,14 +198,14 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
         if nm is None:
             return {"ok": False, "error": "delete needs name: a stored .blend file name."}
         try:
-            code, _h, data = _http(url + "/blends/" + urllib.parse.quote(nm), "DELETE", b"")
+            code, _h, data = _http(url + "/blends/" + urllib.parse.quote(nm), "DELETE", b"", auth_token=auth_token)
         except WorkerConnectionError as exc:
             return _connection_failure(url, exc)
         return _json_result(code, data)
     return {"ok": False, "error": "action must be save, overwrite, download, delete or list."}
 
 
-def render(blend=None, frame=None, scene=None, worker_url=None):
+def render(blend=None, frame=None, scene=None, worker_url=None, auth_token=None):
     """Render a stored .blend on the remote server and return the full-size PNG as base64."""
     url = _url(worker_url)
     if not url:
@@ -220,7 +221,7 @@ def render(blend=None, frame=None, scene=None, worker_url=None):
         query["scene"] = str(scene)
     target = url + "/render?" + urllib.parse.urlencode(query)
     try:
-        code, headers, data = _http(target, "POST", b"", {"Accept": "image/png"})
+        code, headers, data = _http(target, "POST", b"", {"Accept": "image/png"}, auth_token=auth_token)
     except WorkerConnectionError as exc:
         return _connection_failure(url, exc)
     if code != 200:

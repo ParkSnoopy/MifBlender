@@ -36,7 +36,7 @@ Website = "https://github.com/ParkSnoopy/MifBlender"
 packages = ["src/mifblender_mcp"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "README.md", "PACKAGING.md", "LICENSE.txt", "pyproject.toml"]
+only-include = ["src", "tests", "TESTING.md", "README.md", "PACKAGING.md", "LICENSE.txt", "pyproject.toml"]
 
 [dependency-groups]
 dev = ["ruff==0.17.7", "ty==1.5.0"]

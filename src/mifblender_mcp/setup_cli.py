@@ -18,8 +18,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+from typing import TypedDict
 
-from mifblender_mcp import __version__
+from mifblender_mcp import __version__, install_transaction
 
 SERVER_NAME = "mifblender"
 PACKAGE = "mifblender-mcp"
@@ -29,7 +30,13 @@ ADDON_DIR = os.path.join(HERE, "blender-addon", ADDON_MODULE)
 JSON_CLIENTS = ("claude-desktop", "cursor", "windsurf", "vscode")
 ALL_CLIENTS = ("claude-code",) + JSON_CLIENTS + ("codex",)
 RESULT_MARK = "MIFBLENDER_RESULT "
-HIDE = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW
+
+
+class _SpawnOptions(TypedDict, total=False):
+    creationflags: int
+
+
+HIDE: _SpawnOptions = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW
 
 
 def _home():
@@ -563,10 +570,11 @@ def build_addon_zip(path):
 
 
 BLENDER_SCRIPT = r'''
-import hashlib, json, os, sys
+import hashlib, importlib.util, json, os, shutil, stat, sys
 import addon_utils, bpy
 action, mod = os.environ["MIFBLENDER_ACTION"], os.environ["MIFBLENDER_MODULE"]
 out = {"blender": bpy.app.version_string, "action": action}
+transaction = None
 
 
 def _redirect_refusal():
@@ -584,45 +592,109 @@ def _redirect_refusal():
     return None
 
 
+def _linked(path):
+    if not os.path.lexists(path):
+        return False
+    attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+    return os.path.islink(path) or bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _forget_modules():
+    for name in list(sys.modules):
+        if name == mod or name.startswith(mod + "."):
+            del sys.modules[name]
+
+
+def _restore_settings(saved):
+    settings = bpy.context.preferences.addons[mod].preferences
+    for key, value in saved.items():
+        if key in settings.bl_rna.properties:
+            setattr(settings, key, value)
+    return settings
+
+
+def _install_candidate(target):
+    saved = {}
+    previous = bpy.context.preferences.addons.get(mod)
+    was_enabled = previous is not None
+    if previous:
+        settings = previous.preferences
+        for prop in settings.bl_rna.properties:
+            key = prop.identifier
+            if prop.is_readonly or prop.type in {"POINTER", "COLLECTION"} or not settings.is_property_set(key):
+                continue
+            value = getattr(settings, key)
+            saved[key] = tuple(value) if getattr(prop, "is_array", False) else value
+    transaction.begin()
+    try:
+        addon_utils.disable(mod, default_set=True)
+        transaction.detach()
+        _forget_modules()
+        bpy.ops.preferences.addon_install(overwrite=True, filepath=os.environ["MIFBLENDER_ZIP"])
+        _forget_modules()
+        addon_utils.modules_refresh()
+        addon_utils.enable(mod, default_set=True, persistent=True)
+        settings = _restore_settings(saved)
+        token = os.environ.get("MIFBLENDER_TOKEN")
+        if token is not None:
+            settings.token = token
+            settings.token_mode = "CUSTOM" if token else "NONE"
+        installed = sys.modules[mod]
+        from MifBlender import install_check
+        integrity = install_check.check(os.path.dirname(installed.__file__))
+        if not integrity.get("manifestPresent") or not integrity.get("ok"):
+            raise RuntimeError(integrity.get("note") or "installed package integrity is unknown")
+        with open(os.path.join(target, install_check.MANIFEST_NAME), encoding="utf-8") as fh:
+            manifest_hash = hashlib.sha256(json.dumps(json.load(fh), sort_keys=True).encode("utf-8")).hexdigest()
+        if (installed.source_hash()[:16] != os.environ["MIFBLENDER_SOURCE_HASH"]
+                or manifest_hash != os.environ["MIFBLENDER_MANIFEST_HASH"]):
+            raise RuntimeError("installed package differs from the candidate; restoring the previous installation")
+        bpy.ops.wm.save_userpref()
+        out["cleanupPending"] = not transaction.commit()
+    except Exception:
+        if transaction.committed:
+            raise
+        try:
+            addon_utils.disable(mod, default_set=True)
+        finally:
+            _forget_modules()
+            transaction.rollback()
+            out["previousInstallationRestored"] = True
+        addon_utils.modules_refresh()
+        if was_enabled:
+            addon_utils.enable(mod, default_set=True, persistent=True)
+            _restore_settings(saved)
+        raise
+
+
 try:
     refusal = _redirect_refusal()
     if refusal:
         out["refused"] = True
         raise RuntimeError(refusal)
-    if action == "install":
-        saved = {}
-        previous = bpy.context.preferences.addons.get(mod)
-        if previous:
-            settings = previous.preferences
-            for prop in settings.bl_rna.properties:
-                key = prop.identifier
-                if prop.is_readonly or prop.type in {"POINTER", "COLLECTION"} or not settings.is_property_set(key):
-                    continue
-                value = getattr(settings, key)
-                saved[key] = tuple(value) if getattr(prop, "is_array", False) else value
-        addon_utils.disable(mod, default_set=True)
-        bpy.ops.preferences.addon_install(overwrite=True, filepath=os.environ["MIFBLENDER_ZIP"])
-        addon_utils.modules_refresh()
-        addon_utils.enable(mod, default_set=True, persistent=True)
-        settings = bpy.context.preferences.addons[mod].preferences
-        for key, value in saved.items():
-            if key in settings.bl_rna.properties:
-                setattr(settings, key, value)
-        token = os.environ.get("MIFBLENDER_TOKEN")
-        if token is not None:
-            settings.token = token
-            settings.token_mode = "CUSTOM" if token else "NONE"
-        bpy.ops.wm.save_userpref()
+    if action in {"install", "recover"}:
+        addons = bpy.utils.user_resource("SCRIPTS", path="addons", create=True)
+        target = os.path.join(addons, mod)
+        preferences = os.path.join(bpy.utils.user_resource("CONFIG", create=True), "userpref.blend")
+        spec = importlib.util.spec_from_file_location("mif_install_transaction", os.environ["MIFBLENDER_TRANSACTION_MODULE"])
+        if spec is None or spec.loader is None:
+            raise RuntimeError("the installation recovery module is unavailable")
+        recovery = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(recovery)
+        transaction = recovery.InstallationTransaction(target, preferences)
+        out["transactionFile"] = str(transaction.journal_path)
+        if action == "recover" or transaction.recovered:
+            out["recoveredPending"] = transaction.recovered
+        else:
+            _install_candidate(target)
     elif action == "remove":
         # Not preferences.addon_remove: it ends in context.area.tag_redraw(), and a background Blender has no area, so it
         # raises before the preferences are saved. A folder that is a link is someone's development setup, so it is left
         # alone: deleting through it would delete what it points at.
-        import shutil, stat
         addon_utils.disable(mod, default_set=True)
         path = os.path.join(bpy.utils.user_resource("SCRIPTS", path="addons"), mod)
         if os.path.lexists(path):
-            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
-            if os.path.islink(path) or attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT if os.name == "nt" else os.path.islink(path):
+            if _linked(path):
                 raise RuntimeError("%s is a link, so it was left alone" % path)
             shutil.rmtree(path)
         addon_utils.modules_refresh()
@@ -630,7 +702,7 @@ try:
     out["addonsDir"] = bpy.utils.user_resource("SCRIPTS", path="addons")   # the folder Blender itself names, any layout
     enabled = mod in bpy.context.preferences.addons
     out["enabled"] = enabled
-    if enabled:
+    if enabled and not out.get("recoveredPending"):
         m = sys.modules.get(mod)
         out["version"] = ".".join(map(str, m.bl_info["version"]))
         out["sourceHash"] = m.source_hash()[:16] if m.source_hash() else None
@@ -645,6 +717,9 @@ try:
             out["manifestHash"] = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()
 except Exception as e:
     out["error"] = "%s: %s" % (type(e).__name__, e)
+finally:
+    if transaction is not None:
+        transaction.close()
 print("%s%s" % (os.environ["MIFBLENDER_MARK"], json.dumps(out)))
 '''
 
@@ -688,30 +763,89 @@ def flatpak_token_grant(dry_run=False):
 
 
 def run_in_blender(exe, action, addon_zip=None, token=None):
-    """Run the install, remove or check script in a background Blender with the user's own preferences. Never
-    --factory-startup: saving preferences from one would write factory settings over the user's."""
+    """Use saved preferences for install/remove/check. Recovery alone uses factory startup,
+    never saves preferences, and restores interrupted files before an add-on can autoload."""
+    journal, recovered = None, False
+    if action == "install":
+        if not addon_zip:
+            return {"error": "installation needs an add-on ZIP"}
+        recovery = run_in_blender(exe, "recover")
+        if recovery.get("error"):
+            return recovery
+        journal = recovery.get("transactionFile")
+        if not isinstance(journal, str):
+            return {"error": "Blender did not identify its installation recovery journal"}
+        recovered = bool(recovery.get("recoveredPending"))
     with tempfile.TemporaryDirectory(prefix="mifblender_setup_", dir=_work_parent(exe)) as tmp:
         script = os.path.join(tmp, "mifblender_setup_script.py")
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(BLENDER_SCRIPT)
         env = dict(os.environ, MIFBLENDER_ACTION=action, MIFBLENDER_MODULE=ADDON_MODULE, MIFBLENDER_MARK=RESULT_MARK)
         env.pop("MIFBLENDER_TOKEN", None)
+        if action in {"install", "recover"}:
+            module_path = os.path.join(tmp, "install_transaction.py")
+            shutil.copyfile(install_transaction.__file__, module_path)
+            env["MIFBLENDER_TRANSACTION_MODULE"] = module_path
         if addon_zip:
             if _work_parent(exe):              # the sandbox cannot read the zip where it was built: a copy beside the script
                 shutil.copyfile(addon_zip, os.path.join(tmp, os.path.basename(addon_zip)))
                 addon_zip = os.path.join(tmp, os.path.basename(addon_zip))
             env["MIFBLENDER_ZIP"] = addon_zip
+        if action == "install":
+            env["MIFBLENDER_SOURCE_HASH"] = addon_source_hash()
+            env["MIFBLENDER_MANIFEST_HASH"] = addon_manifest_hash()
         if token is not None:
             env["MIFBLENDER_TOKEN"] = token
-        try:
-            r = subprocess.run(blender_command(exe, tmp) + ["--background", "--python-exit-code", "1", "--python", script],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=env, cwd=tmp, **HIDE)
-        except (OSError, subprocess.SubprocessError) as e:
-            return {"error": "could not run Blender: %s" % e}
-    for line in (r.stdout or "").splitlines():
-        if line.startswith(RESULT_MARK):
-            return json.loads(line[len(RESULT_MARK):])
-    return {"error": "Blender gave no result (exit code %s)" % r.returncode}
+        command = blender_command(exe, tmp) + ["--background"]
+        if action == "recover":
+            command.append("--factory-startup")
+        command += ["--python-exit-code", "1", "--python", script]
+        result: dict[str, object]
+        for _attempt in range(2 if action == "install" else 1):
+            try:
+                r = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=300, env=env, cwd=tmp, **HIDE)
+            except (OSError, subprocess.SubprocessError) as e:
+                result = {"error": "could not run Blender: %s" % e}
+            else:
+                result = {"error": "Blender gave no result (exit code %s)" % r.returncode}
+                for line in (r.stdout or "").splitlines():
+                    if line.startswith(RESULT_MARK):
+                        try:
+                            parsed = json.loads(line[len(RESULT_MARK):])
+                            if isinstance(parsed, dict):
+                                result = parsed
+                        except ValueError:
+                            result = {"error": "Blender returned invalid setup metadata"}
+                        break
+                if r.returncode and not result.get("error"):
+                    result["error"] = "Blender exited with code %s" % r.returncode
+            if action == "install":
+                if result.get("recoveredPending") and not result.get("error"):
+                    recovered = True
+                    continue  # cold-start again with the restored preference file
+                if result.get("error"):
+                    return _recover_failed_install(exe, result, journal)
+                result["recoveredInterruptedInstall"] = recovered
+            return result
+    return {"error": "installation recovered concurrent interrupted work; no candidate was applied"}
+
+
+def _recover_failed_install(exe, result, journal):
+    if result.get("previousInstallationRestored"):
+        return result
+    try:
+        recovery = run_in_blender(exe, "recover")
+        if not recovery.get("error"):
+            result["interruptedTransactionRecovered"] = bool(recovery.get("recoveredPending"))
+            return result
+        if journal:
+            result["interruptedTransactionRecovered"] = install_transaction.recover_transaction(journal)
+        else:
+            result["recoveryError"] = recovery["error"]
+    except Exception as error:
+        result["recoveryError"] = "recovery needs attention at %s: %s" % (journal, error)
+    return result
 
 
 # ---------------------------------------------------------------------------------------------------- serve-headless
