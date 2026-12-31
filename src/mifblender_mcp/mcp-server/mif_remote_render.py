@@ -27,6 +27,11 @@ class WorkerConnectionError(ConnectionError):
         self.code = code
 
 
+class _NoTokenRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never forward an explicitly configured token to a redirect target
+
+
 def _connection_failure(url, exc):
     return {"ok": False, "code": exc.code, "error": "worker request to %s failed: %s" % (url, exc)}
 
@@ -74,10 +79,15 @@ def _multipart(files):
 
 def _http(url, method="GET", data=None, headers=None, timeout=DEFAULT_TIMEOUT):
     """(status, headers, body). Transport failures raise WorkerConnectionError."""
-    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    request_headers = dict(headers or {})
+    token = os.environ.get("MIF_RENDER_TOKEN")
+    if token:
+        request_headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, data=data, method=method, headers=request_headers)
     try:
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            open_request = urllib.request.build_opener(_NoTokenRedirect()).open if token else urllib.request.urlopen
+            with open_request(req, timeout=timeout) as resp:
                 return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as exc:
             with exc:

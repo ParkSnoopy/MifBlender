@@ -65,7 +65,7 @@ import traceback
 
 import bpy
 
-from . import artifacts, framing, journal, registry, reqids
+from . import artifacts, framing, journal, registry, remote_worker, reqids
 from .ops_common import MifOpError, finite_float, jsonable, mode_exit, take_bool
 
 # The listener this process registered (port, pid), so an exit without stop() still removes its entry (registry.py).
@@ -1388,6 +1388,12 @@ class MifBlenderServer:
             return True
 
         try:
+            remote_worker.configure(blender=bpy.app.binary_path)
+        except OSError as exc:
+            self._log("FAILED to prepare HTTP storage: %s" % exc)
+            return False
+
+        try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._set_exclusive(sock)
             sock.bind((self.host, self.port))
@@ -1975,6 +1981,8 @@ class MifBlenderServer:
             self._clients = max(0, self._clients - 1)
 
     def _drop(self, client, st, why):
+        if st.get("http"):
+            return  # the HTTP handler owns this socket and its counted client slot
         if why:
             self._log("client dropped: %s" % why)
         with self._count_lock:
@@ -1991,6 +1999,16 @@ class MifBlenderServer:
         self._close_counted(client)
 
     # -- per-client loop ---------------------------------------------------
+    def _handle_http(self, client):
+        """Only socket/filesystem work; rendering runs in a separate Blender process."""
+        try:
+            client.settimeout(PREAUTH_SECONDS)
+            remote_worker.Handler(client, client.getpeername(), self)
+        except (OSError, ValueError) as exc:
+            self._log("HTTP client ended: %s" % exc)
+        finally:
+            self._close_counted(client)
+
     def _handle_client(self, client):
         """CLIENT THREAD (window Blender). Zero bpy calls below this line -- see the module docstring."""
         st = self._new_state()
@@ -2015,6 +2033,25 @@ class MifBlenderServer:
         try:
             if not authed:
                 try:
+                    if not st.get("native"):
+                        client.settimeout(0.0 if background else max(0.01, st["deadline"] - time.monotonic()))
+                        first = client.recv(1, socket.MSG_PEEK)
+                        if first and first[0] > remote_worker.MAX_ADDON_FRAME_HIGH_BYTE:
+                            with self._count_lock:
+                                self._pending_auth = max(0, self._pending_auth - 1)
+                            st["authed"] = True
+                            st["http"] = True
+                            if background:
+                                try:
+                                    threading.Thread(target=self._handle_http, args=(client,),
+                                                     name="MifBlenderHTTP", daemon=True).start()
+                                except RuntimeError:
+                                    st.pop("http", None)
+                                    raise
+                            else:
+                                self._handle_http(client)
+                            return False
+                        st["native"] = True
                     request = self._read_first(client, st, background)
                 except BlockingIOError:
                     if background:

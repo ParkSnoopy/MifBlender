@@ -12,7 +12,6 @@ import json
 import os
 import queue
 import re
-import secrets
 import shutil
 import signal
 import subprocess
@@ -160,7 +159,7 @@ def json_entry(client, command, args, token):
     entry = {"command": command, "args": args}
     if client == "vscode":
         entry = {"type": "stdio", **entry}
-    if token:
+    if token is not None:
         entry["env"] = {"MIF_BLENDER_TOKEN": token}
     return entry
 
@@ -199,15 +198,11 @@ def _toml_str(s):
 def toml_block(command, args, token):
     lines = ["[mcp_servers.%s]" % SERVER_NAME, "command = %s" % _toml_str(command),
              "args = [%s]" % ", ".join(_toml_str(a) for a in args)]
-    if token:
+    if token is not None:
         lines += ["", "[mcp_servers.%s.env]" % SERVER_NAME, "MIF_BLENDER_TOKEN = %s" % _toml_str(token)]
     return "\n".join(lines) + "\n"
 
 
-# THE TOKEN FILE (MifBlender's token_store.py and the MCP server's _bl_token_file: the three must agree). setup keeps
-# the token it gives the add-on in this file too, so a client that is handed no token - Claude Code, whose `claude mcp
-# add` takes an environment value only on its command line, where every process listing shows it (FOUND 2026-11-22) -
-# reaches Blender through the file, which the MCP server reads by itself.
 def _write_roots():
     """The add-on's own write-root rule (its write_roots.py, standard library only), loaded by path."""
     path = os.path.join(ADDON_DIR, "write_roots.py")
@@ -253,31 +248,6 @@ def read_file_token():
     return tok if _usable(tok) else None
 
 
-def store_file_token(tok):
-    """Write tok to the token file when it holds no usable token (owner-only, created exclusively). True when the file
-    holds tok afterwards. A file that already holds another usable token is left alone: choose_token reads it first."""
-    if read_file_token() == tok:
-        return True
-    path = token_file_path()
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        if os.path.exists(path) and read_file_token() is None:
-            os.remove(path)                       # present but unusable (empty, damaged): replaced, as the add-on does
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(tok + "\n")
-    except OSError:
-        pass
-    return read_file_token() == tok
-
-
-def choose_token(clients):
-    """The one token setup gives the add-on: the token file's (a Blender in Per-install mode made it, or an earlier
-    setup kept it), else one an earlier setup wrote into a client's config, else a new one."""
-    return read_file_token() or next(filter(None, (read_existing_token(c) for c in clients)), None) \
-        or secrets.token_urlsafe(24)
-
-
 def read_existing_token(client):
     """A token an earlier setup wrote, so a re-run keeps a working pair."""
     if client == "claude-code":
@@ -285,38 +255,44 @@ def read_existing_token(client):
     path = client_config_path(client)
     try:
         if client == "codex":
+            import tomllib
             with open(path, encoding="utf-8") as fh:
-                m = re.search(r'(?m)^\[mcp_servers\.%s\.env\]\s*\n(?:.*\n)*?MIF_BLENDER_TOKEN = "([^"]+)"' % SERVER_NAME, fh.read())
-            return m.group(1) if m else None
+                data = tomllib.loads(fh.read())
+            return data.get("mcp_servers", {}).get(SERVER_NAME, {}).get("env", {}).get("MIF_BLENDER_TOKEN")
         return ((_read_json_config(path).get(_json_key(client)) or {}).get(SERVER_NAME) or {}).get("env", {}).get("MIF_BLENDER_TOKEN")
     except (OSError, ValueError, AttributeError):
         return None
 
 
-def connect_client(client, token):
+def connect_client(client, token=None):
     """Write this client's entry. Returns (ok, message), verified by reading it back."""
     command, args = server_command()
     if client == "claude-code":
         claude = shutil.which("claude")
         if not claude:
             return False, "the claude command is not on PATH"
-        # NO TOKEN ON THIS COMMAND LINE: the server reads it from the token file (store_file_token, called by main first)
+        # Never put a token on a process command line. Existing file-backed authentication still works.
         if token and read_file_token() != token:
             return False, ("the token is not in %s, and claude mcp add would take it only on its command line, where "
                            "any program can read it; nothing was changed" % token_file_path())
+        if token is None:
+            existing = subprocess.run([claude, "mcp", "get", SERVER_NAME], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", creationflags=HIDE.get("creationflags", 0))
+            if existing.returncode == 0:
+                return True, "existing registration kept unchanged to preserve authentication; update it through Claude Code"
         subprocess.run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME], capture_output=True, text=True, encoding="utf-8", errors="replace", **HIDE)
         cmd = [claude, "mcp", "add", "--scope", "user", SERVER_NAME]
+        if token == "":
+            cmd += ["--env", "MIF_BLENDER_TOKEN="]
         r = subprocess.run(cmd + ["--", command] + args, capture_output=True, text=True, encoding="utf-8", errors="replace", **HIDE)
         if r.returncode:
             return False, "claude mcp add failed with exit code %d" % r.returncode
         got = subprocess.run([claude, "mcp", "get", SERVER_NAME], capture_output=True, text=True, encoding="utf-8", errors="replace", **HIDE)
         return (got.returncode == 0), ("registered, read back" if got.returncode == 0 else "registered, but not read back")
     path = client_config_path(client)
-    # NOT IN THE CONFIG WHEN THE FILE HOLDS IT (1.5.6, audit A-15): every other client's config carried the token in plain
-    # text, in a file that settings sync and dotfile repos copy about. The MCP server reads the token file by itself, so
-    # the config names the token only when the file does not hold it.
-    if token and read_file_token() == token:
-        token = None
+    # None means no replacement requested; an empty string explicitly disables authentication.
+    if token is None:
+        token = read_existing_token(client)
     if client == "codex":
         old = ""
         if os.path.exists(path):
@@ -552,16 +528,42 @@ def _install_check():
     return module
 
 
-def build_addon_zip(path):
-    """The add-on zip from the folder this package carries, MANIFEST.json included, through install_check.write_zip: the
-    one writer MifBridge's build_zip.py uses too, so the release zip and a setup install are the same bytes as its."""
+def addon_manifest():
+    """Describe exactly the files the ZIP writer includes, never the tracked, potentially stale manifest."""
     ic = _install_check()
-    ic.write_zip(ADDON_DIR, path, ic.package_files(ADDON_DIR), top=ADDON_MODULE)
+    files = [f for f in ic.package_files(ADDON_DIR)
+             if f != ic.MANIFEST_NAME and not f.lower().endswith(ic.ZIP_SKIP_EXTS)]
+    return ic.manifest_for(ADDON_DIR, files)
+
+
+def addon_manifest_hash():
+    return hashlib.sha256(json.dumps(addon_manifest(), sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def installation_problem(result, source_hash, manifest_hash):
+    """A self-consistent manifest is insufficient: it must also identify this package's exact file set."""
+    if result.get("error"):
+        return result["error"]
+    if not result.get("enabled"):
+        return "the add-on is not enabled"
+    integrity = result.get("integrity") or {}
+    if not integrity.get("manifestPresent") or not integrity.get("ok"):
+        return integrity.get("note") or "installation integrity could not be verified (missing or invalid manifest)"
+    if result.get("sourceHash") != source_hash or result.get("manifestHash") != manifest_hash:
+        return "the installed files/manifest do not match this package; close Blender and reinstall"
+    return None
+
+
+def build_addon_zip(path):
+    """Build a deterministic ZIP and a fresh manifest from the same packaged file set."""
+    ic = _install_check()
+    manifest = addon_manifest()
+    ic.write_zip(ADDON_DIR, path, list(manifest["files"]), top=ADDON_MODULE, manifest=manifest)
     return path
 
 
 BLENDER_SCRIPT = r'''
-import json, os, sys
+import hashlib, json, os, sys
 import addon_utils, bpy
 action, mod = os.environ["MIFBLENDER_ACTION"], os.environ["MIFBLENDER_MODULE"]
 out = {"blender": bpy.app.version_string, "action": action}
@@ -588,16 +590,28 @@ try:
         out["refused"] = True
         raise RuntimeError(refusal)
     if action == "install":
+        saved = {}
+        previous = bpy.context.preferences.addons.get(mod)
+        if previous:
+            settings = previous.preferences
+            for prop in settings.bl_rna.properties:
+                key = prop.identifier
+                if prop.is_readonly or prop.type in {"POINTER", "COLLECTION"} or not settings.is_property_set(key):
+                    continue
+                value = getattr(settings, key)
+                saved[key] = tuple(value) if getattr(prop, "is_array", False) else value
         addon_utils.disable(mod, default_set=True)
         bpy.ops.preferences.addon_install(overwrite=True, filepath=os.environ["MIFBLENDER_ZIP"])
         addon_utils.modules_refresh()
         addon_utils.enable(mod, default_set=True, persistent=True)
+        settings = bpy.context.preferences.addons[mod].preferences
+        for key, value in saved.items():
+            if key in settings.bl_rna.properties:
+                setattr(settings, key, value)
         token = os.environ.get("MIFBLENDER_TOKEN")
-        if token:
-            settings = bpy.context.preferences.addons[mod].preferences
+        if token is not None:
             settings.token = token
-            if hasattr(settings, "token_mode"):     # 1.4: a stored Per-install mode would ignore the token
-                settings.token_mode = "CUSTOM"
+            settings.token_mode = "CUSTOM" if token else "NONE"
         bpy.ops.wm.save_userpref()
     elif action == "remove":
         # Not preferences.addon_remove: it ends in context.area.tag_redraw(), and a background Blender has no area, so it
@@ -621,6 +635,14 @@ try:
         out["version"] = ".".join(map(str, m.bl_info["version"]))
         out["sourceHash"] = m.source_hash()[:16] if m.source_hash() else None
         out["tokenSet"] = bpy.context.preferences.addons[mod].preferences.token not in ("", "dev")
+        out["tokenMode"] = m.effective_token_mode(bpy.context.preferences.addons[mod].preferences)
+        from MifBlender import install_check
+        folder = os.path.dirname(m.__file__)
+        out["integrity"] = install_check.check(folder)
+        if out["integrity"]["manifestPresent"]:
+            with open(os.path.join(folder, install_check.MANIFEST_NAME), encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            out["manifestHash"] = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()
 except Exception as e:
     out["error"] = "%s: %s" % (type(e).__name__, e)
 print("%s%s" % (os.environ["MIFBLENDER_MARK"], json.dumps(out)))
@@ -673,12 +695,13 @@ def run_in_blender(exe, action, addon_zip=None, token=None):
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(BLENDER_SCRIPT)
         env = dict(os.environ, MIFBLENDER_ACTION=action, MIFBLENDER_MODULE=ADDON_MODULE, MIFBLENDER_MARK=RESULT_MARK)
+        env.pop("MIFBLENDER_TOKEN", None)
         if addon_zip:
             if _work_parent(exe):              # the sandbox cannot read the zip where it was built: a copy beside the script
                 shutil.copyfile(addon_zip, os.path.join(tmp, os.path.basename(addon_zip)))
                 addon_zip = os.path.join(tmp, os.path.basename(addon_zip))
             env["MIFBLENDER_ZIP"] = addon_zip
-        if token:
+        if token is not None:
             env["MIFBLENDER_TOKEN"] = token
         try:
             r = subprocess.run(blender_command(exe, tmp) + ["--background", "--python-exit-code", "1", "--python", script],
@@ -694,8 +717,8 @@ def run_in_blender(exe, action, addon_zip=None, token=None):
 # ---------------------------------------------------------------------------------------------------- serve-headless
 # A HEADLESS MIFBLENDER IN ONE COMMAND (1.5.6, found from a Linux tester's report): a server or CI machine has no GUI, and
 # setup refuses while a GUI Blender is open, so the one way to serve was a six-line `blender -b --python-expr ...` typed by
-# hand. serve-headless starts the add-on in `blender -b` on a port, with the per-install token (the file the MCP server reads
-# by itself), prints one ready line once the add-on is listening, stays in the foreground and exits with Blender's code.
+# hand. serve-headless starts the add-on in `blender -b` on a port with the selected authentication (none by default),
+# prints one ready line once the add-on is listening, stays in the foreground and exits with Blender's code.
 # Ctrl-C ends that Blender by its own process, so none is left behind.
 
 HEADLESS_READY = "[MifBlender] listening on "
@@ -720,7 +743,11 @@ def install_private_addon(scripts_dir):
     dest = os.path.join(scripts_dir, "addons", ADDON_MODULE)
     if os.path.isdir(dest) and not os.path.islink(dest):
         shutil.rmtree(dest)
-    shutil.copytree(ADDON_DIR, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(ADDON_DIR, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+    ic = _install_check()
+    with open(os.path.join(dest, ic.MANIFEST_NAME), "w", encoding="utf-8") as fh:
+        json.dump(addon_manifest(), fh, indent=1, sort_keys=True)
+        fh.write("\n")
     return dest
 
 
@@ -1043,6 +1070,7 @@ def main(argv=None):
 
     if a.check:
         rc = 0
+        want, manifest_hash = addon_source_hash(), addon_manifest_hash()
         print("Files may be saved in: the open .blend's folder, %s (add one with --work-folder)" % ", ".join(
             f["path"] for f in _write_roots().describe(scratch=[tempfile.gettempdir()])["folders"]))
         for c in clients:
@@ -1051,10 +1079,11 @@ def main(argv=None):
             print("%-15s %s" % (c, "entry found" if present else "not checked here" if c == "claude-code" else "no entry"))
         for exe in blenders or [r["exe"] for r in found]:
             r = run_in_blender(exe, "check")
-            same = r.get("sourceHash") == addon_source_hash()
-            print("%s: enabled %s, version %s, matches this package: %s%s" % (
-                r.get("blender", exe), r.get("enabled"), r.get("version"), same, " ERROR " + r["error"] if r.get("error") else ""))
-            rc = rc or (0 if r.get("enabled") and same else 1)
+            problem = installation_problem(r, want, manifest_hash)
+            print("%s: enabled %s, version %s, integrity verified against this package: %s%s" % (
+                r.get("blender", exe), r.get("enabled"), r.get("version"), not problem,
+                " ERROR " + problem if problem else ""))
+            rc = rc or (1 if problem else 0)
         return rc
 
     if questions:
@@ -1100,13 +1129,9 @@ def main(argv=None):
             rc = rc or (0 if ok else 1)
         return rc
 
-    token = None
-    if blenders or "claude-code" in clients:
-        token = choose_token(clients)
-        if not store_file_token(token):
-            print("mifblender setup: could not keep the token in %s; Claude Code is not set up without it" % token_file_path())
-    elif clients:
-        token = next(filter(None, (read_existing_token(c) for c in clients)), None)
+    # A fresh install is tokenless; upgrades keep their preferences and each client's own token.
+    # Only an explicitly supplied environment setting replaces authentication (empty opts out).
+    token = os.environ.get("MIF_BLENDER_TOKEN")
     if FLATPAK_EXE in blenders:
         # THE TOKEN FILE, REACHABLE FROM BOTH SIDES: the server reads it on the host, the add-on inside the sandbox
         ok, msg = flatpak_token_grant()
@@ -1116,11 +1141,13 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="mifblender_addon_") as tmp:
             zp = build_addon_zip(os.path.join(tmp, "MifBlender-%s.zip" % __version__))
             want = addon_source_hash()
+            manifest_hash = addon_manifest_hash()
             for exe in blenders:
                 r = run_in_blender(exe, "install", zp, token)
-                ok = r.get("enabled") and r.get("sourceHash") == want and not r.get("error")
+                problem = installation_problem(r, want, manifest_hash)
+                ok = problem is None
                 print("%s: %s" % (r.get("blender", exe), "add-on %s enabled and verified" % r.get("version") if ok
-                                  else "FAILED %s" % (r.get("error") or "the installed add-on does not match this package")))
+                                  else "FAILED %s" % problem))
                 rc = rc or (0 if ok else 1)
     for c in clients:
         ok, msg = connect_client(c, token)
@@ -1131,6 +1158,5 @@ def main(argv=None):
         print("New to it? The free book, the MifBridge Field Manual, covers MifBlender: "
               "https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest")
         if token:
-            print("A private token links them; it is stored in the add-on's preferences, in %s and in each app's config "
-                  "file (never on a command line), and not shown." % token_file_path())
+            print("Explicit custom authentication was configured; the token was not printed or put on a command line.")
     return rc

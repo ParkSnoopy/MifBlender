@@ -14973,19 +14973,27 @@ def _remote_render():
     return importlib.import_module("mif_remote_render")
 
 
+def _remote_worker_url(worker_url):
+    configured = (worker_url or os.environ.get("MIF_RENDER_URL") or "").strip()
+    if configured:
+        return configured
+    host = "[%s]" % BLENDER_HOST if ":" in BLENDER_HOST else BLENDER_HOST
+    return "http://%s:%d" % (host, BLENDER_PORT)
+
+
 @mcp.tool()
 def bl_remote_blend(action: Literal["save", "overwrite", "download", "delete", "list"], name: str = None,
                     file: str = None, files: list[str] = None, output: str = None, overwrite: bool = None,
                     worker_url: str = None) -> dict:
-    "Manage .blend files stored on the remote worker over plain HTTP: save uploads a local .blend (files lists dependency files under its folder); overwrite replaces a stored name; download saves a stored .blend locally; delete removes it; list names them. worker_url defaults to MIF_RENDER_URL."
+    "Manage .blend files stored on Blender over HTTP: save uploads a local .blend (files lists dependency files under its folder); overwrite replaces a stored name; download saves a stored .blend locally; delete removes it; list names them. worker_url defaults to MIF_RENDER_URL or the live Blender host and port. For an authenticated HTTP listener, set MIF_RENDER_TOKEN."
     return _remote_render().blend_tool(action=action, name=name, file=file, files=files, output=output,
-                                       overwrite=overwrite, worker_url=worker_url)
+                                       overwrite=overwrite, worker_url=_remote_worker_url(worker_url))
 
 
 @mcp.tool()
 def bl_remote_render(blend: str, frame: int = None, scene: str = None, worker_url: str = None) -> dict:
-    "Render a .blend stored on the remote worker once as a full-size PNG over plain HTTP and return the full-size image directly; frame defaults to 1 and scene to the file's active scene. worker_url defaults to MIF_RENDER_URL."
-    return _remote_render().render(blend=blend, frame=frame, scene=scene, worker_url=worker_url)
+    "Render a .blend stored on Blender once as a full-size PNG over HTTP and return the full-size image directly; frame defaults to 1 and scene to the file's active scene. worker_url defaults to MIF_RENDER_URL or the live Blender host and port. For an authenticated HTTP listener, set MIF_RENDER_TOKEN."
+    return _remote_render().render(blend=blend, frame=frame, scene=scene, worker_url=_remote_worker_url(worker_url))
 
 
 @_closed
