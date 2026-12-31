@@ -211,11 +211,10 @@ class MifBlenderPreferences(AddonPreferences):
                     "on that network. Traffic is not encrypted, so keep Token set and use a trusted network",
         default="127.0.0.1", update=_persist_on_change,
     )
-    # THE TOKEN (1.4, token_store.py). Per-install, the default: a random token in a per-user file the MCP server reads
-    # by itself. Custom: the Token field, which the MCP server must be given (MIF_BLENDER_TOKEN). None: no
-    # authentication. An install from before 1.4 has no token_mode stored; effective_token_mode reads its old Token
-    # field instead (empty -> None, "dev" or untouched -> Per-install, anything else -> Custom) and the first GUI start
-    # stores that, so a chosen secret keeps working and only the shipped "dev" is retired.
+    # THE TOKEN (token_store.py). None, the default: no authentication. Per-install: a random token in a per-user file
+    # the MCP server reads by itself. Custom: the Token field, which the MCP server must be given (MIF_BLENDER_TOKEN).
+    # Explicitly saved modes are preserved. An install without a stored token_mode reads its old Token
+    # field instead (empty, "dev" or untouched -> None, anything else -> Custom) and the first GUI start stores that.
     token_mode: EnumProperty(
         name="Token",
         description="How this Blender authenticates the MCP server",
@@ -223,7 +222,7 @@ class MifBlenderPreferences(AddonPreferences):
                                                        "the MifBridge MCP server reads by itself"),
                ("CUSTOM", "Custom", "The token typed below. Give the MCP server the same one as MIF_BLENDER_TOKEN"),
                ("NONE", "None (no authentication)", "Any program on this machine can drive this Blender")],
-        default="AUTO",
+        default="NONE",
     )
     token: StringProperty(
         name="Custom token",
@@ -432,8 +431,8 @@ def _status_line():
 
 def effective_token_mode(settings):
     """AUTO | CUSTOM | NONE for these preferences, or None when there are none (the add-on imported by a script, not
-    enabled). An install from before 1.4 stored no token_mode: its old Token field decides (empty -> NONE, untouched or
-    the shipped "dev" -> AUTO, anything else -> CUSTOM), so nobody's chosen secret or choice is overridden."""
+    enabled). Without a stored token_mode, an untouched, empty or legacy "dev" token means NONE; a chosen secret means
+    CUSTOM. Explicitly saved modes are preserved."""
     if settings is None:
         return None
     try:
@@ -444,7 +443,7 @@ def effective_token_mode(settings):
         token_set = True
     tok = getattr(settings, "token", "") or ""
     if not token_set or tok == token_store.LEGACY_TOKEN:
-        return "AUTO"
+        return "NONE"
     return "CUSTOM" if tok else "NONE"
 
 
@@ -452,15 +451,8 @@ TOKEN_STATE = {"source": None, "error": None, "migrated": None}
 
 
 def resolve_token(token=None, settings=None):
-    """(token, source) the server starts with. An explicit token wins; else the preference's mode. Per-install reads or
-    makes the token file.
-
-    HEADLESS NO LONGER MEANS "dev" (FOUND 2026-11-22). A headless Blender (blender -b ... serve_forever(), the documented
-    command) and a script that serves the add-on without enabling it used to keep "dev" - with run_python on whenever the
-    add-on was enabled in the preferences, so any local process could run Python in it during every suite run. Now, with
-    no explicit token and no Custom or None preference, they take MIF_BLENDER_TOKEN from the environment (the variable
-    the MCP server reads, so a launcher sets one value for both) and otherwise the per-install file, as a GUI Blender
-    does. "dev" is served only when someone passes or sets it."""
+    """(token, source) the server starts with. Explicit tokens and saved modes win. Without preferences, a configured
+    MIF_BLENDER_TOKEN is used; otherwise authentication is off. Only Per-install reads or creates the token file."""
     if token is not None:
         return token, "argument"
     mode = effective_token_mode(settings)
@@ -472,6 +464,8 @@ def resolve_token(token=None, settings=None):
         env = (os.environ.get("MIF_BLENDER_TOKEN") or "").strip()
         if env:
             return env, "environment (headless)"
+    if mode is None:
+        return "", "none"
     tok, err = token_store.read_or_create()
     TOKEN_STATE["error"] = err
     if err:

@@ -710,12 +710,7 @@ HEADLESS_EXPR = (
     "    print('MIFBLENDER_HEADLESS_ERROR the MifBlender add-on is not installed in this Blender: run mifblender-mcp setup, '\n"
     "          'or pass --scripts-dir to use a private copy', flush=True)\n"
     "    sys.exit(3)\n"
-    "tok, err = m.token_store.read_or_create()\n"
-    "if err:\n"
-    "    print('MIFBLENDER_HEADLESS_ERROR ' + err, flush=True)\n"
-    "    sys.exit(4)\n"
-    "print('MIFBLENDER_HEADLESS_TOKENFILE ' + m.token_store.token_path(), flush=True)\n"
-    "ok = m.start_server(port=int(os.environ['MIFBLENDER_PORT']), token=tok, verbose=True, host=os.environ.get('MIFBLENDER_HOST') or None)\n"   # blocks while it serves
+    "ok = m.start_server(port=int(os.environ['MIFBLENDER_PORT']), token=os.environ.get('MIF_BLENDER_TOKEN'), verbose=True, host=os.environ.get('MIFBLENDER_HOST') or None)\n"   # blocks while it serves
     "sys.exit(0 if ok else 5)\n"
 )
 
@@ -872,8 +867,8 @@ def _serve_blender(cmd, env, port):
             elif not ready and line.startswith(HEADLESS_READY):
                 ready = True
                 where = line[len(HEADLESS_READY):].split(" ", 1)[0]
-                print("MifBlender serving on %s (Blender pid %d); token file %s. Ctrl-C stops it." % (
-                    where, proc.pid, token_file or "(not reported)"), flush=True)
+                print("MifBlender serving on %s (Blender pid %d)%s. Ctrl-C stops it." % (
+                    where, proc.pid, "; token file %s" % token_file if token_file else ""), flush=True)
             elif line.startswith(HEADLESS_BIND_FAIL):
                 print("mifblender serve-headless: port %d is taken - pass another --port" % port, file=sys.stderr)
         return proc.wait()
