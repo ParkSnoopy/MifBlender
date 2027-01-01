@@ -398,6 +398,7 @@ LISTENER_ONLY = {
                        "UEFN reaches",
     "capture": "the capture's file is confined to MifBridge's output folder inside UEFN, and its camera check reads "
                "the editor there",
+    "python_api": "it reads the unreal module inside UEFN; no Epic tool lists what that module holds",
     "session_status": "the session ops watch the client process and Easy Anti-Cheat from inside the editor",
     "session_join": "the session ops watch the client process and Easy Anti-Cheat from inside the editor",
     "session_start": "StartSession is denied to the generic route; the listener owns the client it launches",

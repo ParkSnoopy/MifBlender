@@ -1093,7 +1093,9 @@ def op_open_file(params):
     # leaves it.
     in_mode = sorted("%s (%s)" % (o.name, o.mode) for o in bpy.data.objects
                      if getattr(o, "mode", "OBJECT") not in ("OBJECT", None))
+    from .ops_datablock import missing_images   # noqa: PLC0415
     return {
+        **missing_images(),
         "filepath": now,
         "opened": True,
         "notInObjectMode": in_mode or None,

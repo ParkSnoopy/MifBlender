@@ -757,9 +757,13 @@ def canon_file(t, v):
             return ["vec", [_q(x) for x in vals]]
         if t in ("CoordinateFrame", "CFrame"):
             if isinstance(v, dict):
-                if not isinstance(v.get("rotation"), list):
-                    return None            # a binary rotation id: not expanded here
-                vals = list(v["position"]) + list(v["rotation"])
+                rot = v.get("rotation")
+                if isinstance(rot, dict):              # a binary file's rotation id
+                    from mif_roblox.place_manifest import rotation_of
+                    rot = rotation_of(rot.get("rotationId"))
+                if rot is None:
+                    return None
+                vals = list(v["position"]) + list(rot)
             else:
                 d = {k: float(x) for k, x in v}
                 vals = [d[k] for k in _CF_KEYS]

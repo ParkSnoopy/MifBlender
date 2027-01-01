@@ -3263,6 +3263,7 @@ def _curvature_material():
 # THICKNESS is Cycles' Ambient Occlusion node looking INSIDE the mesh (thin is dark), over thicknessDistance.
 _EMIT_ROUTE = {"CURVATURE", "METALLIC", "ALPHA", "MATERIAL_ID", "POSITION", "THICKNESS", "_POSITION_RAW",
                "_NORMAL_WORLD", "BASE_COLOR", "VERTEX_COLOR"}
+_CHECK_ONLY = []                 # non-empty: op_bake_texture stops before its first write (check_bake)
 _HEIGHT_BOUNDS = [None]          # set by _bake_height around its internal position bakes (one shared box)
 
 
@@ -3376,6 +3377,16 @@ def _world_box(objs):
     return lo, [hi[i] - lo[i] for i in range(3)]
 
 
+def check_bake(params):
+    """Every refusal bake_texture would give for these params, with nothing written: a set of maps asks for each of its maps
+    before the first one bakes (found in use 2026-12-27: aoAgainst SELF was refused after the other maps, minutes in)."""
+    _CHECK_ONLY.append(True)
+    try:
+        op_bake_texture(params)
+    finally:
+        _CHECK_ONLY.pop()
+
+
 def _bake_height(params):
     """bake_texture type HEIGHT: the distance from the low poly to the high along the low's normal, per texel.
 
@@ -3403,6 +3414,9 @@ def _bake_height(params):
     final_path = params.get("filepath")
     fmt = params.get("format")
     image_name = params.get("imageName") or ("MifBake_%s_HEIGHT" % low.name)
+    if _CHECK_ONLY:
+        # its three inner bakes take the same size, reach and layer; a plain bake from the source asks the same questions
+        return op_bake_texture(dict(base, type="NORMAL", **({"filepath": final_path} if final_path else {})))
     lo, size = _world_box([low] + srcs)
     _HEIGHT_BOUNDS[0] = (lo, size)
     made = []
@@ -4066,7 +4080,8 @@ def op_bake_texture(params):
             raise MifOpError("%s shape%s a bake's rays, and colorTransfer NEAREST_SURFACE casts none. %s"
                              % (" and ".join(rays), "s" if len(rays) == 1 else "", tail))
         colorbake.check_sources(plan, tail)
-        nearest_how = colorbake.capture(plan, tail)          # before the bake swaps the sources' materials
+        if not _CHECK_ONLY:
+            nearest_how = colorbake.capture(plan, tail)      # before the bake swaps the sources' materials
     coverage_out = None
     if texel_centre and target == "COLOR_ATTRIBUTE":
         raise MifOpError("coverage chooses an image's texels, and target COLOR_ATTRIBUTE writes the mesh. %s" % tail)
@@ -4249,6 +4264,9 @@ def op_bake_texture(params):
             if low.data.uv_layers.get(uv_name) is None:
                 raise MifOpError("'%s' has no UV layer named %r. It has: %s. NOTHING was baked."
                                  % (low.name, uv_name, ", ".join(u.name for u in low.data.uv_layers)))
+    if _CHECK_ONLY:
+        return None                                  # every value is read above this line, every write is below it
+    if uv_name:
         for low in [p_[0] for p_ in plan]:
             low.data.uv_layers.active = low.data.uv_layers[uv_name]
 

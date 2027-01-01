@@ -1,14 +1,14 @@
 # Copyright 2026 Mifsopo. All Rights Reserved.
 """Luau sources for the game-logic checks (domain_logic.py): the DataStore stand-in, the census and self-test runners,
-the remote fuzzer, and the save, action, once-per-player prompt and economy templates rbx_script_scaffold writes.
+the remote fuzzer, and the fixed templates rbx_script_scaffold writes, including the experience config reader.
 
 Kept here as fixed text so each one is reviewed once and checked offline (a dev test compiles them when
 a Luau analyzer is installed). Templates take their name through the token __NAME__ only; nothing a caller sends is ever
 pasted into source: settings travel as attributes (JSON strings) that the scripts read.
 
-The stand-in seam: a template asks for its data stores through `dataStores()`, which in Studio (RunService:IsStudio())
-answers Workspace.MifScratch.DataStoreStandIn when that ModuleScript is there, and DataStoreService everywhere else. A
-live server never sees the stand-in. A game's own save code gets the same seam by adding that function.
+The stand-in seam: a template asks for its data stores through `dataStores()`. Studio can supply
+Workspace.MifScratch.DataStoreStandIn. A cloud spec can supply a private store while loading the module before
+simulation starts. A running live server always gets DataStoreService.
 """
 import re
 
@@ -566,6 +566,7 @@ local function take(label)
 	emit("census", snap)
 end
 task.wait(1) -- the probe's own Output capture starts with its script; print after it
+emit("start", { t = os.clock() - t0, players = #Players:GetPlayers(), want = want })
 local deadline = os.clock() + 30
 while #Players:GetPlayers() < want and os.clock() < deadline do task.wait(0.2) end
 local before = script:GetAttribute("Before") or 2
@@ -576,6 +577,7 @@ local scratch = workspace:FindFirstChild("MifScratch")
 for _, name in ipairs(tests) do
 	local marker = Instance.new("Folder")
 	marker.Name = "SelfTest_" .. tostring(name)
+	marker:SetAttribute("RunConfigSelfTest", true)
 	marker.Parent = scratch
 end
 local after = script:GetAttribute("After") or 10
@@ -589,14 +591,65 @@ end
 emit("done", { t = os.clock() - t0 })
 '''
 
-def spec_runner(plugin_file):
-    """Use the shipped plugin's case runner in the play Script too. The module path travels only as attribute JSON."""
+def spec_runner(plugin_file, cloud_path=None, stores=(), fixture=None):
+    """Use the shipped plugin's case runner in play and cloud. Paths travel as attribute JSON or escaped bytes.
+    A cloud fixture is a byte string passed to the spec's registration function."""
     with open(plugin_file, encoding="utf-8") as f:
         plugin = f.read()
     functions = []
     for head in ("local function withTimeout(", "function U.runSpec("):
         start = plugin.index(head)
         functions.append(plugin[start:plugin.index("\nend\n", start) + 5])
+    if cloud_path is not None:
+        # A task has no Script attributes. Only decimal byte escapes enter its path and fixture literals.
+        def quoted(data):
+            return '"' + "".join("\\%03d" % b for b in data) + '"'
+
+        def literal(parts):
+            return "{" + ",".join(quoted(p.encode("utf-8")) for p in parts) + "}"
+
+        start = RUNNER.index("local function find(path)")
+        find = RUNNER[start:RUNNER.index("\nend\n", start) + 5]
+        setup = ""
+        if stores:
+            # A host that starts simulation or isolates module globals must fail before the spec runs.
+            setup = '''local run = game:GetService("RunService")
+if run:IsRunning() or run:IsStudio() then
+	return { ok = false, refusedRule = "stand-in-not-forced",
+		error = "this host cannot force the test store safely; run the spec in Studio" }
+end
+local function makeStores(script)
+%s
+end
+local stores = makeStores(Instance.new("Folder"))
+local host = {}
+_G.MifCloudSpec = host
+for _, path in ipairs({%s}) do
+	local store = find(path)
+	if not store or not store:IsA("ModuleScript") then
+		return { ok = false, error = "publish the store ModuleScript at " .. table.concat(path, ".") }
+	end
+	host[store] = stores
+	require(store)
+	if host[store] ~= nil then
+		return { ok = false, refusedRule = "stand-in-not-forced",
+			error = "the store did not take the test binding; publish the current scaffold or run in Studio" }
+	end
+end
+_G.MifCloudSpec = nil
+''' % (STAND_IN, ",".join(literal(p) for p in stores))
+        return '''local U = {}
+%s
+%s
+%s
+local path = %s
+local mod = find(path)
+if not mod or not mod:IsA("ModuleScript") then
+	return { ok = false, refusedRule = "spec-missing",
+		error = "check the spec ModuleScript path: " .. table.concat(path, ".") }
+end
+return U.runSpec(mod, 10, nil, nil%s)
+''' % ("\n".join(functions), find, setup, literal(cloud_path), "" if fixture is None else ", " + quoted(fixture))
     block = """do
 local U = {}
 %s
@@ -1009,9 +1062,16 @@ end
 '''
 
 # ---------------------------------------------------------------- shared by the templates: the data-store seam
-SEAM = r'''local function dataStores()
-	-- In Studio only, MifBridge's DataStore stand-in (rbx_play_probe fault_store) answers when it is there; a live
-	-- server always gets DataStoreService.
+SEAM = r'''-- The task supplies a store for this exact module while requiring it. Nothing is saved on the place.
+local specStores = nil
+local host = _G and _G.MifCloudSpec
+if type(host) == "table" and host[script] and not game:GetService("RunService"):IsRunning()
+	and not game:GetService("RunService"):IsStudio() then
+	specStores = host[script]
+	host[script] = nil
+end
+local function dataStores()
+	if specStores then return specStores end
 	if game:GetService("RunService"):IsStudio() then
 		local s = workspace:FindFirstChild("MifScratch")
 		local m = s and s:FindFirstChild("DataStoreStandIn")
@@ -3722,6 +3782,379 @@ local j = HttpService:JSONEncode({ template = "subscription", name = "__NAME__",
 '''
 
 
+# ---------------------------------------------------------------- template "config": experience configs on the server
+CONFIG_MODULE = r'''-- __NAME__Config: a server reader for experience configs. Written by rbx_script_scaffold (kind config).
+-- Fill DEFAULTS with the keys this game uses and a safe starting value of the right type for each.
+-- A config can hold unreleased features and server rules players must not see. Keep this module on the server.
+-- To share one public value, have server code set player:SetAttribute("Hints", Config.get("Hints")) at join
+-- and again from Config.changed("Hints", callback). Never send the whole config or accept a key from a client.
+--
+-- Read from Studio 0.748's catalog: ConfigService:GetConfigAsync() yields and returns a ConfigSnapshot.
+-- A snapshot has Error (Enum.ConfigSnapshotErrorState.None or LoadFailed), Outdated (boolean), GetValue(key)
+-- returning a Variant, GetValueChangedSignal(key), Refresh() and the UpdateAvailable event with no arguments.
+-- The service also has SetTestingValue(key, value) and ClearTestingValue(key).
+-- ASSUMED, not measured in Studio: Refresh updates this snapshot in place. Read it again after the call, even
+-- if no value signal fired. A later signal can also bring a new value. Refresh may yield. A missing key may
+-- throw or return nil. The Studio test assumes a testing value is visible to a fresh GetConfigAsync read.
+
+local DEFAULTS = {
+	RoundSeconds = 60,
+	Welcome = "Ready",
+	Hints = true,
+}
+
+-- Separate readers let the Studio test exercise this code without changing the running game's answers.
+local function newReader(defaults, service, pause, singleRead)
+	local reader = {}
+	local values = table.clone(defaults)
+	local sources, readTimes, listeners = {}, {}, {}
+	for key in pairs(defaults) do
+		sources[key] = "default"
+		listeners[key] = {}
+	end
+	local snapshot, readAt, lastError
+	local failures, snapshotErrors = 0, 0
+	local loading, refreshing, pending = false, false, 0
+	local good = false
+
+	-- Only read the copy. GetConfigAsync and Refresh can both be in flight here.
+	function reader.get(key)
+		if defaults[key] == nil then
+			error("Unknown config key '" .. tostring(key) .. "'. Fix the caller or add it to DEFAULTS.", 2)
+		end
+		return values[key]
+	end
+
+	function reader.status()
+		return { sources = table.clone(sources), readTimes = table.clone(readTimes), readAt = readAt,
+			failures = failures, snapshotErrors = snapshotErrors, lastError = lastError }
+	end
+
+	function reader.changed(key, callback)
+		reader.get(key)
+		assert(type(callback) == "function", "Pass a function to changed(key, callback).")
+		local connection = {}
+		local bucket = listeners[key]
+		bucket[connection] = callback
+		function connection:Disconnect()
+			bucket[self] = nil
+		end
+		return connection
+	end
+
+	local function tell(callback, value)
+		local ok, why = pcall(callback, value)
+		if not ok then warn("__NAME__Config listener failed. Check its callback: " .. tostring(why)) end
+	end
+
+	local function notify(key, value)
+		-- A callback can disconnect itself or another callback while this loop runs.
+		for connection, callback in pairs(table.clone(listeners[key])) do
+			if listeners[key][connection] then task.spawn(tell, callback, value) end
+		end
+	end
+
+	local function failed(why)
+		failures += 1
+		lastError = tostring(why)
+		good = false
+	end
+
+	local function healthy(s)
+		if s.Error == Enum.ConfigSnapshotErrorState.None then return true end
+		snapshotErrors += 1
+		failed(s.Error)
+		return false
+	end
+
+	local function readKey(key)
+		local default = defaults[key]
+		local ok, value = pcall(function() return snapshot:GetValue(key) end)
+		if not ok or value == nil then return default, "default" end
+		if type(value) ~= type(default) then return default, "wrong type" end
+		return value, "config"
+	end
+
+	local function readAll()
+		local old = values
+		local nextValues, nextSources = {}, {}
+		for key in pairs(defaults) do
+			nextValues[key], nextSources[key] = readKey(key)
+		end
+		-- Listeners may ask for a second key. Give them the whole new set before calling any of them.
+		values, sources = nextValues, nextSources
+		readAt, lastError, good = os.time(), nil, true
+		for key in pairs(defaults) do readTimes[key] = readAt end
+		for key, value in pairs(nextValues) do
+			if old[key] ~= value then notify(key, value) end
+		end
+	end
+
+	local function refresh()
+		-- A second event during a yielding Refresh waits its turn. Each event gets one call.
+		pending += 1
+		if refreshing then return end
+		refreshing = true
+		while pending > 0 do
+			pending -= 1
+			local ok, why = pcall(function() snapshot:Refresh() end)
+			if not ok then
+				failed(why)
+			elseif healthy(snapshot) then
+				readAll()
+			end
+		end
+		refreshing = false
+	end
+
+	local function watch(key)
+		-- A missing key may have no signal. UpdateAvailable still rereads every declared key.
+		local ok, signal = pcall(function() return snapshot:GetValueChangedSignal(key) end)
+		if not ok or not signal then return end
+		signal:Connect(function()
+			-- Signals inside Refresh are covered by readAll. A late signal must not tell listeners twice.
+			if refreshing or not good or not healthy(snapshot) then return end
+			local previous = values[key]
+			values[key], sources[key] = readKey(key)
+			readAt = os.time()
+			readTimes[key] = readAt
+			if values[key] ~= previous then notify(key, values[key]) end
+		end)
+	end
+
+	function reader.load()
+		if snapshot then return good, lastError end
+		if loading then return false, "A config read is already running. Check status() when it finishes." end
+		loading = true
+		for attempt = 1, 3 do
+			local ok, s = pcall(function()
+				local provider = service or game:GetService("ConfigService")
+				return provider:GetConfigAsync()
+			end)
+			if not ok or not s then
+				failed(s or "GetConfigAsync returned no snapshot")
+			elseif healthy(s) then
+				snapshot = s
+				loading = false
+				-- The Studio testing override needs one read and must leave no connections behind.
+				if not singleRead then
+					snapshot.UpdateAvailable:Connect(refresh)
+					for key in pairs(defaults) do watch(key) end
+				end
+				readAll()
+				if not singleRead and snapshot.Outdated then refresh() end
+				return good, lastError
+			end
+			if attempt < 3 then pause(2 ^ (attempt - 1)) end
+		end
+		loading = false
+		return false, "Config read failed after 3 tries. Check ConfigService access and retry load(): " .. lastError
+	end
+
+	return reader
+end
+
+local Config = newReader(DEFAULTS, nil, task.wait)
+if game:GetService("RunService"):IsStudio() then Config.newReader = newReader end
+return Config
+'''
+
+CONFIG_SERVER = r'''-- __NAME__ConfigServer: load the server's experience configs and report fallback keys once.
+local Config = require(game:GetService("ServerScriptService"):WaitForChild("__NAME__Config"))
+local ok, why = Config.load()
+local fallback = {}
+for key, source in pairs(Config.status().sources) do
+	if source ~= "config" then table.insert(fallback, key .. " (" .. source .. ")") end
+end
+table.sort(fallback)
+local keys = if #fallback == 0 then "none" else table.concat(fallback, ", ")
+print("__NAME__Config keys using defaults: " .. keys .. (if ok then "" else ". " .. tostring(why)))
+'''
+
+CONFIG_SELFTEST = r'''-- __NAME__ConfigSelfTest: only in Studio when the probe sets RunConfigSelfTest on its named marker.
+-- The recorder has its own reader. Only the last case asks the real service, using a separate temporary key.
+local RunService = game:GetService("RunService")
+if not RunService:IsStudio() then return end
+local scratch = workspace:WaitForChild("MifScratch", 5)
+local marker = scratch and scratch:WaitForChild("SelfTest___NAME__", 20)
+if not marker or marker:GetAttribute("RunConfigSelfTest") ~= true then return end
+local HttpService = game:GetService("HttpService")
+local Config = require(game:GetService("ServerScriptService"):WaitForChild("__NAME__Config"))
+local cases = {}
+local function case(name, fn)
+	local ok, pass, got = pcall(fn)
+	table.insert(cases, { name = name, pass = ok and pass == true, got = if ok then got else "error: " .. tostring(pass) })
+end
+
+local function recorder(throws)
+	local rec = { reads = 0, refreshes = 0, pauses = {}, signals = {}, next = {}, values = {} }
+	local snap = { Error = Enum.ConfigSnapshotErrorState.None, Outdated = false, UpdateAvailable = {} }
+	function snap.UpdateAvailable:Connect(fn)
+		rec.update = fn
+	end
+	function snap:GetValueChangedSignal(key)
+		if key == "Missing" then error("missing key") end
+		return { Connect = function(_, fn) rec.signals[key] = fn end }
+	end
+	function snap:GetValue(key)
+		if key == "Missing" then error("missing key") end
+		return rec.values[key]
+	end
+	function snap:Refresh()
+		rec.refreshes += 1
+		if rec.throwRefresh then error("refresh refused") end
+		rec.values = rec.next
+		if rec.signals.Count then rec.signals.Count() end
+		self.Error = if rec.bad then Enum.ConfigSnapshotErrorState.LoadFailed else Enum.ConfigSnapshotErrorState.None
+	end
+	function rec:GetConfigAsync()
+		self.reads += 1
+		if self.reads <= throws then error("read refused") end
+		return snap
+	end
+	local defaults = { Count = 10, Label = "Ready", Enabled = true, Missing = 5, Empty = "empty" }
+	local reader = Config.newReader(defaults, rec, function(seconds) table.insert(rec.pauses, seconds) end)
+	return reader, rec
+end
+
+local reader, rec = recorder(1)
+rec.values = { Count = 20, Label = 4, Enabled = false }
+case("defaults before load and a successful retry", function()
+	local before = reader.get("Count")
+	local ok = reader.load()
+	local state = reader.status()
+	return before == 10 and ok and rec.reads == 2 and #rec.pauses == 1 and rec.pauses[1] == 1
+		and reader.get("Count") == 20 and reader.get("Enabled") == false
+		and state.sources.Count == "config" and state.sources.Enabled == "config"
+		and state.readAt ~= nil and state.readTimes.Count == state.readAt and state.failures == 1,
+		{ before = before, after = reader.get("Count"), reads = rec.reads }
+end)
+
+case("a missing key and nil both use their defaults", function()
+	local sources = reader.status().sources
+	return reader.get("Missing") == 5 and reader.get("Empty") == "empty"
+		and sources.Missing == "default" and sources.Empty == "default", sources
+end)
+
+case("a wrong type uses the default", function()
+	return reader.get("Label") == "Ready" and reader.status().sources.Label == "wrong type", reader.get("Label")
+end)
+
+case("all reads throw and the pauses grow", function()
+	local other, failed = recorder(10)
+	local ok = other.load()
+	local state = other.status()
+	return ok == false and failed.reads == 3 and #failed.pauses == 2 and failed.pauses[2] > failed.pauses[1]
+		and other.get("Count") == 10 and state.sources.Count == "default" and state.readAt == nil
+		and state.failures == 3, { reads = failed.reads, pauses = failed.pauses }
+end)
+
+case("an unknown key names the caller's mistake", function()
+	local ok, why = pcall(reader.get, "Typo")
+	local listened, reason = pcall(reader.changed, "Typo", function() end)
+	return not ok and not listened and string.find(tostring(why), "Typo", 1, true) ~= nil
+		and string.find(tostring(reason), "Typo", 1, true) ~= nil, "Typo"
+end)
+
+local told, disconnected, threw, waited = {}, 0, false, false
+local gone = reader.changed("Count", function() disconnected += 1 end)
+gone:Disconnect()
+reader.changed("Count", function()
+	threw = true
+	error("deliberate listener failure")
+end)
+reader.changed("Count", function()
+	task.wait()
+	waited = true
+end)
+reader.changed("Count", function(value)
+	table.insert(told, { value = value, label = reader.get("Label") })
+end)
+
+case("an update refreshes once and delivers the new values", function()
+	rec.next = { Count = 30, Label = "Go", Enabled = true }
+	rec.update()
+	local after = reader.get("Count")
+	rec.signals.Count() -- the same change, signalled late
+	return rec.refreshes == 1 and after == 30 and reader.get("Count") == 30 and #told == 1
+		and told[1].value == 30 and told[1].label == "Go", { refreshes = rec.refreshes, after = after, told = #told }
+end)
+
+case("a failed or yielding listener does not block another and a disconnected one stays silent", function()
+	local immediate = #told == 1 and not waited
+	for _ = 1, 5 do
+		if waited then break end
+		task.wait()
+	end
+	return immediate and threw and waited and disconnected == 0, { immediate = immediate, disconnected = disconnected }
+end)
+
+case("a failed snapshot keeps the last good values", function()
+	local before = reader.status().readAt
+	rec.next = { Count = 99, Label = "Bad" }
+	rec.bad = true
+	rec.update()
+	rec.signals.Count()
+	local state = reader.status()
+	return reader.get("Count") == 30 and reader.get("Label") == "Go" and #told == 1
+		and state.snapshotErrors == 1 and state.readAt == before and rec.refreshes == 2,
+		{ count = reader.get("Count"), rejected = state.snapshotErrors }
+end)
+
+case("a thrown refresh keeps the last good values", function()
+	rec.throwRefresh = true
+	rec.update()
+	rec.throwRefresh = false
+	return rec.refreshes == 3 and reader.get("Count") == 30 and #told == 1
+		and reader.status().failures == 3, reader.get("Count")
+end)
+
+case("a later update tells listeners the checked fallback", function()
+	rec.bad = false
+	rec.next = { Count = "30" }
+	rec.update()
+	return rec.refreshes == 4 and reader.get("Count") == 10 and reader.status().sources.Count == "wrong type"
+		and #told == 2 and told[2].value == 10 and disconnected == 0, reader.get("Count")
+end)
+
+case("ConfigService testing value read back and cleared", function()
+	local available, service = pcall(function() return game:GetService("ConfigService") end)
+	if not available then
+		return false, "not measured. Check ConfigService access in Studio: " .. tostring(service)
+	end
+	local key = "ReaderTest" .. string.gsub(HttpService:GenerateGUID(false), "%W", "")
+	local ok, value, reason = pcall(function()
+		service:SetTestingValue(key, 731)
+		local probe = Config.newReader({ [key] = 0 }, service, task.wait, true)
+		local loaded, why = probe.load()
+		if not loaded then return nil, why end
+		local got = probe.get(key)
+		if probe.status().sources[key] ~= "config" then return nil, "The testing key was unavailable." end
+		return got
+	end)
+	-- A refused write may still have taken effect. Always attempt the clear, even after a thrown read.
+	local cleared, why = pcall(function() service:ClearTestingValue(key) end)
+	if not cleared then
+		return false, "not measured. Retry ClearTestingValue for " .. key .. " in Studio: " .. tostring(why)
+	end
+	if not ok or value == nil then
+		return false, "not measured. Check ConfigService access in Studio: " .. tostring(reason or value)
+	end
+	if value ~= 731 then
+		return false, "Testing value did not read back through get. Check the Studio testing override."
+	end
+	return true, value
+end)
+
+local passed = 0
+for _, c in ipairs(cases) do
+	if c.pass then passed += 1 end
+end
+local j = HttpService:JSONEncode({ template = "config", name = "__NAME__", passed = passed, total = #cases, cases = cases })
+--@emit MIFSELFTEST __NAME__.config
+'''
+
+
 # ---------------------------------------------------------------- template "analytics"
 ANALYTICS_MODULE = r'''-- __NAME__Analytics: the one module that sends this game's analytics events. Written by MifBridge's
 -- rbx_script_scaffold (kind analytics). Every name it sends is declared in a table below, so no name is ever built from
@@ -4264,7 +4697,8 @@ local j = HttpService:JSONEncode({ template = "filtered_text", name = "__NAME__"
 
 # every source that prints to the MCP side takes the one emitter (see EMIT_FN above)
 for _src in ("RUNNER", "FUZZ_SERVER", "SAVE_SELFTEST", "ACTION_SELFTEST", "PROMPT_SELFTEST", "ECONOMY_SELFTEST",
-             "SCENERY_SELFTEST", "WARP_SELFTEST", "SUB_SELFTEST", "ANALYTICS_SELFTEST", "FILTER_SELFTEST"):
+             "SCENERY_SELFTEST", "WARP_SELFTEST", "SUB_SELFTEST", "ANALYTICS_SELFTEST", "FILTER_SELFTEST",
+             "CONFIG_SELFTEST"):
     globals()[_src] = with_emitter(globals()[_src])
 del _src
 

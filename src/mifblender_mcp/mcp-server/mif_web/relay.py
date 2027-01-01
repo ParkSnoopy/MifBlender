@@ -56,6 +56,10 @@ PROGRAMS = {
                   "start": "install the MifBridge addon (tools/web-bridge/construct, Menu > View > Addon manager), place one "
                            "MifBridge object on a layout of the open project and paste the token when it asks; Chrome asks "
                            "once to let editor.construct.net reach this computer: allow it"},
+    # the desktop app is a file:// page (Origin null); the token is asked for on every route either way
+    "blockbench": {"port": 8645, "origins": ("https://web.blockbench.net", "null"), "title": "Blockbench",
+                   "start": "in Blockbench: File > Plugins > Load Plugin from File, pick tools/web-bridge/blockbench/mifbridge.js, "
+                            "then paste the token under File > Preferences > Settings (search MifBridge)"},
 }
 # A page retries its hello every 2 s, so a call waits this long for an expected host, not the Roblox daemon's 90 s.
 HOST_WAIT = float(os.environ.get("MIF_WEB_HOST_WAIT", "10"))

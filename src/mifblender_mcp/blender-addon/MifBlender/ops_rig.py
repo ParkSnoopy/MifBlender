@@ -1107,6 +1107,7 @@ def _show_for_transfer(objs):
     it lay on top of the destination. The object's own two hides are lifted for the call; a hide that is the
     collection's is refused, since lifting it would show everything else in it."""
     vl = bpy.context.view_layer
+    vl.update()                               # a mesh a script linked a line ago is not in the list yet
     names = set(vl.objects.keys())
     was = []
     for ob in objs:
@@ -1269,9 +1270,14 @@ def op_transfer_weights(params):
     (with destinationMask, only their weights inside the mask). Groups that are no bone (masks, pins) are never touched.
     If no selected source group carries weight in the transfer region after the copy, cleanup refuses and leaves the
     unmatched weights intact. Destination counts include the effects of cleanup.
+
+    THE WRONG LIMB'S WEIGHTS (2026-12-28). At a crotch or an armpit the nearest skin can be the other limb's: a left
+    trouser leg took the right thigh's weights there and tore in a stride. crossings MEND (default) gives such a patch the
+    nearest skin that faces its way when that agrees better with the garment round it (weightcross.py); KEEP leaves the
+    operator's answer and still counts them. Reply: crossed {vertices, patches, mended, examples}.
     """
     reject_unknown(params, ("source", "from", "destination", "to", "object", "mapping", "onlyGroups",
-                            "excludeGroups", "destinationMask", "statsLimit", "clearUnmatched"),
+                            "excludeGroups", "destinationMask", "statsLimit", "clearUnmatched", "crossings"),
                    "transfer_weights", {
         "normalize": "this op does NOT normalise, deliberately. Transferred weights routinely do "
                      "not sum to 1 because a nearest-surface copy takes each group independently, "
@@ -1340,6 +1346,9 @@ def op_transfer_weights(params):
                                  % (mask, dst.name))
     existed = {vg.name for vg in dst.vertex_groups}
     clear_unmatched = take_bool(params, "clearUnmatched", default=False)
+    crossings = str(take(params, "crossings", default="MEND")).upper()
+    if crossings not in ("MEND", "KEEP"):
+        raise MifOpError("crossings is MEND (default) or KEEP, got %r. NOTHING was changed." % params.get("crossings"))
     skeleton = _tw_skeleton_bones([src, dst])
     if clear_unmatched and not skeleton:
         raise MifOpError("clearUnmatched removes the destination's groups that are bones of the skeleton and that the "
@@ -1376,6 +1385,8 @@ def op_transfer_weights(params):
             layers_select_dst="ALL",
             mix_mode="REPLACE",
         )
+        from .weightcross import mend                        # noqa: PLC0415
+        crossed = mend(src, dst, crossings == "MEND", skeleton)
     finally:
         selection_restore(snap)
         _restore_pose_positions(rested)
@@ -1449,6 +1460,8 @@ def op_transfer_weights(params):
         "destinationGroupCountMoved": len(dst.vertex_groups) > groups_before,
         "restPose": _rest_pose_row(rested),
     }
+    if crossed:
+        out["crossed"] = crossed
     if shown:
         out["shownForTransfer"] = [ob.name for ob, _v, _e in shown]
         out["shownNote"] = ("%s hidden in the viewport, which Blender does not evaluate, so the transfer would have read "

@@ -905,11 +905,11 @@ def op_recipe_detail_bake(params):
                 r = op_displace_by_rule({"object": detail.name, "rules": rules})
                 b["rules"] = r.get("rules") or r
             if sculpt:
-                from .ops_sculpt import op_sculpt_stroke         # noqa: PLC0415
+                from .ops_topology import op_sculpt_stroke       # noqa: PLC0415
                 b["sculpt"] = []
                 for k, s in enumerate(sculpt):
                     r = op_sculpt_stroke(dict(s, object=detail.name))
-                    b["sculpt"].append({k_: r.get(k_) for k_ in ("brush", "verticesMoved", "moved", "maxMove") if k_ in r})
+                    b["sculpt"].append({k_: r.get(k_) for k_ in ("brush", "verticesMoved", "maxDisplacement") if k_ in r})
             report["build"] = b
         out_gap, in_gap = _measure_gap(low, detail)
         made_cage = cage is None

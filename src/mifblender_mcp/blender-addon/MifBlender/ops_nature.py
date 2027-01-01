@@ -674,8 +674,15 @@ class _RockField:
             fade = np.clip(0.5 + 1.2 * _fbm(P * (2.5 / min(self.L, self.H)), self.seed + 19, 2), 0.0, 1.0)
             t = np.clip(-f / gd, 0.0, 1.0)
             f = np.maximum(f, -(blocks[2] - gw * fade * (1.0 - t)))
-        for n1, d1, n2, d2, k in self.notches:
-            f = _smax(f, -_smax(d1 - P @ n1, d2 - P @ n2, k), k)
+        if self.notches:
+            # A NOTCH IS A BREAK LIKE THE OTHERS: read at the warped point, and each of its faces moved by a noise of its own, so
+            # it bends, its depth varies along it and its edges wander. On two straight planes (2026-12-28, seed 11 at a million
+            # triangles) it read as a trench cut with a saw, and moss stopped along it in ruler lines.
+            rough = 0.8 * self._fracture(Pw)
+        for i, (n1, d1, n2, d2, k) in enumerate(self.notches):
+            wall = self.s * 0.075 * _fbm(P * (2.2 / self.s), self.seed + 131 + 2 * i, 3) + rough
+            floor = self.s * 0.055 * _fbm(P * (2.6 / self.s), self.seed + 132 + 2 * i, 3) + rough
+            f = _smax(f, -_smax(d1 + wall - Pw @ n1, d2 + floor - Pw @ n2, k), k)
         for n, off, width, depth, cseed in self.cracks:
             dist = P @ n - off
             # the crack pinches out along its length and narrows to nothing at its depth: a V, not a saw cut
@@ -703,6 +710,17 @@ class _RockField:
             d[axis] = eps
             g[:, axis] = (self.eval(P + d) - self.eval(P - d)) / (2.0 * eps)
         return g
+
+    def form_gradient(self, P, eps):
+        """The gradient of the macro form alone - the planes, layers or blocks, warped - without what is cut into it."""
+        g = np.empty_like(P)
+        for axis in range(3):
+            d = np.zeros(3)
+            d[axis] = eps
+            for a in range(0, len(P), _CHUNK):
+                Q = P[a:a + _CHUNK]
+                g[a:a + _CHUNK, axis] = self._macro(self._warped(Q + d)) - self._macro(self._warped(Q - d))
+        return g / (2.0 * eps)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -860,6 +878,92 @@ def _project(field, verts, cell, steps=1):
     return verts
 
 
+def _refine(verts, quads):
+    """Every quad cut in four at its middle and the middles of its edges; the new vertices lie on the old faces."""
+    n = len(verts)
+    edges = np.sort(np.stack([quads, np.roll(quads, -1, axis=1)], axis=2).reshape(-1, 2), axis=1)
+    key, at = np.unique(edges[:, 0] * n + edges[:, 1], return_inverse=True)
+    at = np.reshape(at, (-1, 4)) + n
+    middle = np.arange(len(quads)) + n + len(key)
+    out = np.concatenate([verts, 0.5 * (verts[key // n] + verts[key % n]), verts[quads].mean(axis=1)])
+    fine = np.concatenate([np.stack([quads[:, i], at[:, i], middle, at[:, i - 1]], axis=1) for i in range(4)])
+    return out, fine
+
+
+def _in_triangles(verts, quads):
+    """The quads cut along their shorter diagonal. A bent quad can be cut two ways, and a check for crossing faces, an export and
+    an engine each choose for themselves (2026-12-28: clear by one, 10 crossing pairs by the other), so it is chosen here."""
+    a, b, c, d = (verts[quads[:, i]] for i in range(4))
+    ac = (np.linalg.norm(a - c, axis=1) <= np.linalg.norm(b - d, axis=1))[:, None]
+    return np.concatenate([np.where(ac, quads[:, [0, 1, 2]], quads[:, [0, 1, 3]]),
+                           np.where(ac, quads[:, [0, 2, 3]], quads[:, [1, 2, 3]])])
+
+
+def _settle(field, verts, quads, cell):
+    """Vertices already near the surface moved onto it along their own normals: the field read where each stands and once more
+    after a first step, and the secant of the two. Two readings a vertex where _project takes four a step - it is what a
+    million triangles cost."""
+    p = [verts[quads[:, i]] for i in range(4)]
+    face = np.cross(p[2] - p[0], p[3] - p[1])
+    n = np.stack([np.bincount(quads.ravel(), np.repeat(face[:, a], 4), len(verts)) for a in range(3)], axis=1)
+    n = _unit_rows(n)
+    limit = 0.4 * cell
+    f0 = np.clip(field.eval(verts), -limit, limit)
+    f1 = field.eval(verts - n * f0[:, None])
+    drop = f0 - f1
+    slope = np.where(np.abs(drop) > 0.25 * np.abs(f0), drop, f0)
+    step = np.where(np.abs(f0) > 1e-9, f0 * f0 / np.where(np.abs(slope) > 1e-12, slope, 1.0), 0.0)
+    return verts - n * np.clip(step, -limit, limit)[:, None]
+
+
+def _crossing_verts(verts, quads):
+    """The vertices of every pair of faces that pass through each other and share no vertex."""
+    from mathutils.bvhtree import BVHTree                                   # noqa: PLC0415
+    tree = BVHTree.FromPolygons(verts.tolist(), quads.tolist(), epsilon=0.0)
+    pairs = np.array([p for p in tree.overlap(tree) if p[0] < p[1]], dtype=np.int64).reshape(-1, 2)
+    if not len(pairs):
+        return np.zeros(0, np.int64)
+    a, b = quads[pairs[:, 0]], quads[pairs[:, 1]]
+    apart = ~(a[:, :, None] == b[:, None, :]).any(axis=(1, 2))
+    return np.unique(np.concatenate([a[apart].ravel(), b[apart].ravel()]))
+
+
+def _round_about(verts, faces, bad, rings=6):
+    """The faces within `rings` rings of the vertices `bad` as a small mesh of their own: (ids of its vertices, its faces)."""
+    near = np.zeros(len(verts), dtype=bool)
+    near[bad] = True
+    for _ in range(rings):
+        near[faces[near[faces].any(axis=1)].ravel()] = True
+    local = faces[near[faces].any(axis=1)]
+    ids, small = np.unique(local, return_inverse=True)
+    return ids, np.reshape(small, local.shape)
+
+
+def _unfold(before, after, quads, passes=10):
+    """`after` (the vertices moved onto the field) with the move taken back where it pushed faces through each other: in a
+    crease two sheets can step past one another. `before` is surface nets' own vertices, each inside its grid cell, or points
+    on their faces, so taking back a little more round each crossing ends. One look at the whole mesh, then only round what
+    crossed. Returns (vertices, how many were put back)."""
+    out = after.copy()
+    bad = _crossing_verts(out, quads)
+    if not len(bad):
+        return out, 0
+    ids, small = _round_about(out, quads, bad)
+    hot, old, new = np.searchsorted(ids, bad), before[ids], after[ids]
+    keep = np.ones(len(ids))
+    for step in range(passes):
+        hit = np.zeros(len(ids), dtype=bool)
+        hit[hot] = True
+        for _ in range(1 + step // 3):
+            hit[small[hit[small].any(axis=1)].ravel()] = True
+        keep[hit] = 0.0 if step >= 2 else 0.5 * keep[hit]
+        hot = _crossing_verts(old + (new - old) * keep[:, None], small)
+        if not len(hot):
+            break
+    out[ids] = old + (new - old) * keep[:, None]
+    return out, int((keep < 1.0).sum())
+
+
 def _decimate(mesh, target):
     """The mesh reduced to about `target` triangles by Blender's collapse decimation, evaluated on a temporary object
     in the scene's own collection (always in the view layer) and returned as a new mesh; the input is removed."""
@@ -903,12 +1007,62 @@ def _untangle_lod(sources, lod):
     return note
 
 
+_BIG_MESH = 200_000
+
+
+def _untangle_big(mesh, passes=12):
+    """_untangle_rock's easing on arrays, for a mesh of more than _BIG_MESH faces: one look at the whole mesh, then only at the
+    faces round what crossed (within six rings), since nothing else moves, and one look at the whole again. bmesh takes 12 s a
+    pass at a million triangles. True when the mesh is clear; False leaves it as it was, for the pass that can also collapse."""
+    count = len(mesh.polygons)
+    sides = np.empty(count, dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sides)
+    if sides.min() != sides.max():
+        return False
+    k = int(sides[0])
+    corner = np.empty(count * k, dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corner)
+    faces = corner.reshape(-1, k).astype(np.int64)
+    co = np.empty(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    bad = _crossing_verts(co, faces)
+    if not len(bad):
+        return True
+    for _look in range(3):
+        ids, small = _round_about(co, faces, bad)
+        edges = np.unique(np.sort(np.stack([small, np.roll(small, -1, axis=1)], axis=2).reshape(-1, 2), axis=1), axis=0)
+        at = co[ids]
+        hot = np.searchsorted(ids, bad)
+        for _ in range(passes):
+            total, seen = np.zeros_like(at), np.zeros(len(at))
+            for a, b in ((0, 1), (1, 0)):
+                for axis in range(3):
+                    total[:, axis] += np.bincount(edges[:, a], at[edges[:, b], axis], len(at))
+                seen += np.bincount(edges[:, a], minlength=len(at))
+            at[hot] = 0.5 * at[hot] + 0.5 * total[hot] / seen[hot][:, None]
+            hot = _crossing_verts(at, small)
+            if not len(hot):
+                break
+        else:
+            return False
+        co[ids] = at
+        bad = _crossing_verts(co, faces)
+        if not len(bad):
+            mesh.vertices.foreach_set("co", co.ravel())
+            mesh.update()
+            return True
+    return False
+
+
 def _untangle_rock(mesh, ease=12):
     """Clear the faces pushed through a nearby layer, by collapse or by the field's own folds, and touch no other. The
     first `ease` passes smooth them, which keeps every edge and vertex; each rechecks, since moving one triangle moves its
     neighbors too. What is left then loses the shortest edge of each pair that can go without pinching the skin. Measured
     on slab LODs (2026-12-15): easing more or wider added crossings (4 became 16), collapsing any shortest edge cleared
     them and left non-manifold edges, and this clears most within 5 passes for 1% of the triangles."""
+    if len(mesh.polygons) > _BIG_MESH and _untangle_big(mesh):
+        return
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
@@ -1329,18 +1483,26 @@ def _world_uvs(obj):
     return None
 
 
-def _rock_masks(field, fv, final, scale, cell):
+def _rock_masks(field, fv, final, scale, cell, normals=None):
     """Vertex color rows from the field at the vertices: R cavity (the field's own occlusion: how far the surface
     closes in along the normal), G up-facing and exposed, B ground contact, A the stratum or block value."""
-    g = field.gradient(fv, cell * 0.5)
-    normals = _unit_rows(g / scale)
-    fn = _unit_rows(g)
+    if normals is None:
+        g = field.gradient(fv, cell * 0.5)
+        normals = _unit_rows(g / scale)
+        fn = _unit_rows(g)
+    else:
+        fn = _unit_rows(normals * scale)
     occl = np.zeros(len(fv))
     for k, dist in enumerate((0.5, 1.0, 2.0, 4.0)):
         h = dist * max(cell, field.s * 0.01)
         occl += (h - np.minimum(h, field.eval(fv + fn * h))) / h * (0.5 ** k)
     cavity = np.clip(occl / 1.2, 0.0, 1.0)
-    up = _smoothstep(0.35, 0.85, normals[:, 2]) * (1.0 - cavity)
+    # WHERE MOSS SETTLES does not follow the polygon normal alone: at a sharp break that turns from 1 to 0 across one edge and
+    # the moss ends in a ruler line. Half of it is the normal of the rock's large form at that place, before chips and
+    # notches, and a noise moves the limit, so moss creeps over some edges and stops short of others.
+    around = _unit_rows(field.form_gradient(fv, max(cell, field.s * 0.03)) / scale)
+    ragged = 0.35 * _fbm(fv * (9.0 / field.s), field.seed + 211, 4)
+    up = _smoothstep(0.35, 0.85, 0.5 * (normals[:, 2] + around[:, 2]) + ragged) * (1.0 - cavity)
     height_m = float(final[:, 2].max() - final[:, 2].min())
     ground = 1.0 - _smoothstep(0.0, max(0.15, 0.12 * height_m), final[:, 2])
     return np.stack([cavity, up, ground, field.variation(fv)], axis=1)
@@ -1537,7 +1699,11 @@ def op_build_rock(params):
       size ([cm, cm, cm])   [length, width, height], the mesh's bounds, sunk part included. Defaults: boulder
                             140x110x85, slab 240x170x55, cliff 800x300x600. Each side 5 to 5000 cm; a cliff's width
                             is its depth, with the face on -Y
-      triangles (int)       the count the rock is reduced to, 500 to 1000000; default 30000 (cliff 120000)
+      triangles (int)       the count the rock is reduced to, 500 to 1000000; default 30000 (cliff 120000). A boulder reaches it
+                            at any size; a slab or a cliff stops at its sampling grid, and trianglesNote then says so
+                            beside trianglesRequested. Each count samples the shape anew, and cracks and chips are drawn no
+                            finer than the grid can carry, so the same seed at fewer triangles is NOT a light copy of the
+                            big one: for that, duplicate_object and reduce the copy (decimate_mesh, or build_lod_chain)
       sink (cm)             how far below the pivot the rock reaches, so it sits into the ground; default 6% of the
                             height for a boulder, 8% for a slab, 3% for a cliff; 0 to half the height
       weathering (0-1)      0 fresh-broken, sharp edges; 1 worn and rounded. Default boulder 0.2, slab 0.2, cliff 0.25
@@ -1649,6 +1815,16 @@ def op_build_rock(params):
     # memory: no more than about 8 million grid nodes (only the band near the surface is evaluated)
     while (1.25 * L / cell + 9) * (1.25 * W / cell + 9) * (1.25 * H / cell + 9) > 6.0e6:
         cell *= 1.1
+    # PAST WHAT THE GRID GIVES (about 160,000 triangles for the default boulder): the grid that gives a quarter of the count, a
+    # little over, whose faces are then cut in four and settled on the field. Only a boulder: _project says why a layered rock's
+    # vertices are not moved, and flat faces cut in four would be triangles with nothing on them, so a slab and a cliff answer
+    # with what the grid gave and say so.
+    finer = kind == "boulder" and 2.0 * area / cell ** 2 < triangles
+    if finer:
+        quarter = math.sqrt(2.0 * area / (0.29 * triangles))
+        while (1.25 * L / quarter + 9) * (1.25 * W / quarter + 9) * (1.25 * H / quarter + 9) > 1.2e7:
+            quarter *= 1.05
+        cell = min(cell, quarter)
     field = _RockField(kind, size_m, weathering, strata, seed, cell, noise)
     F, lo = _rock_grid(field, size_m, cell)
     verts, quads = _surface_nets(_unambiguous(F, cell), lo, cell)
@@ -1656,18 +1832,59 @@ def op_build_rock(params):
     if len(quads) < 8:
         raise MifOpError("build_rock sampled no surface for this seed and size - a defect in this op, not in the "
                          "request. NOTHING was created.")
-    verts = _project(field, verts, cell)
-    verts, quads, dropped = _drop_crumbs(verts, quads)
+    nets, dropped, put_back, refined = verts, None, 0, 0
 
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(verts.tolist(), [], quads.tolist())
-    mesh.update()
-    mesh = _decimate(mesh, triangles)
+    def shaped(unfold):
+        """(vertices, quads, the crumbs dropped, how many times refined, vertices put back): surface nets' mesh moved onto the
+        field and, for a boulder asked for more than the grid gives, cut in four and settled again. `unfold` takes the move
+        back where it pushed faces through each other; a refined mesh always starts from a clean one."""
+        moved = _project(field, nets, cell)
+        if not finer:
+            back = 0
+            if unfold:
+                moved, back = _unfold(nets, moved, quads)
+            points, faces, gone = _drop_crumbs(moved, quads)
+            return points, faces, gone, 0, back
+        points, faces, gone = _drop_crumbs(_unfold(nets, moved, quads)[0], quads)
+        times, back = 0, 0
+        while 2 * len(faces) < 0.9 * triangles:
+            points, faces = _refine(points, faces)
+            times += 1
+        settled = _settle(field, points, faces, cell)
+        faces = _in_triangles(settled, faces)
+        if unfold:
+            settled, back = _unfold(points, settled, faces)
+        return settled, faces, gone, times, back
+
+    def reduced(points, faces):
+        made = bpy.data.meshes.new(name)
+        made.from_pydata(points.tolist(), [], faces.tolist())
+        made.update()
+        if len(faces) * (faces.shape[1] - 2) > 1.05 * triangles:
+            made = _decimate(made, triangles)
+        try:
+            _untangle_rock(made)
+        except Exception:
+            bpy.data.meshes.remove(made)
+            raise
+        return made
+
     try:
-        _untangle_rock(mesh)
-    except Exception:
-        bpy.data.meshes.remove(mesh)
-        raise
+        # a refined mesh is measured for folds at once: easing a million triangles clear takes longer than building them
+        verts, faces, dropped, refined, put_back = shaped(finer)
+        mesh = reduced(verts, faces)
+    except MifOpError as first:
+        # The folds are older than the reduction (2026-12-28: 30 pairs at a million triangles, seed 58, where nothing was reduced
+        # at all): in a crease two sheets step past each other on the way to the field. Take that move back and go again.
+        try:
+            if finer:
+                raise
+            verts, faces, dropped, refined, put_back = shaped(True)
+            mesh = reduced(verts, faces)
+        except MifOpError:
+            raise MifOpError("%s A second try without the folds did not clear them either. Another triangles value samples the "
+                             "same rock anew: try %d. NOTHING was created." % (first, max(_MIN_TRIANGLES, int(0.8 * triangles)))) from None
+    del nets, quads, faces
     n = len(mesh.vertices)
     fv = np.empty(n * 3)
     mesh.vertices.foreach_get("co", fv)
@@ -1683,7 +1900,12 @@ def op_build_rock(params):
     mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
     mesh.update()
     slivers_cleared = _clear_slivers(mesh, max(size_m))
-    col = _rock_masks(field, fv, final, scale, cell)
+    own = None
+    if refined:                                                             # half a million vertices: the mesh's normals are free
+        own = np.empty(n * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("normal", own)
+        own = own.reshape(-1, 3).astype(float)
+    col = _rock_masks(field, fv, final, scale, cell, own)
     attr = mesh.color_attributes.new(name="Col", type="BYTE_COLOR", domain="CORNER")
     # color_srgb, as build_tree writes: each byte is value x 255, which the FBX carries and Unreal reads as written
     attr.data.foreach_set("color_srgb", _loop_values(mesh, col).astype(np.float32).ravel())
@@ -1730,11 +1952,16 @@ def op_build_rock(params):
                            "A": "a value per stratum or block, for tint variation (0.5 on a boulder)"},
         "collisionHull": hull, "collisionNote": hull_note,
         "pivot": "the bottom center, at the object's origin, Z up; the rock reaches sinkCm below it",
-        "cellCm": round(cell * 100.0, 3),
-        "cleanup": dict(dropped, sliversOpened=slivers_cleared, foldsEased=folds_eased),
+        "cellCm": round(cell * 100.0, 3), "trianglesRequested": triangles, "refined": refined,
+        "cleanup": dict(dropped, sliversOpened=slivers_cleared, foldsEased=folds_eased, foldsPutBack=put_back),
         "output": output,
         "elapsedSeconds": round(time.perf_counter() - started, 2),
     })
+    if tris < 0.85 * triangles:
+        out["trianglesNote"] = ("%d of the %d triangles asked: %s" % (tris, triangles, (
+            "a %s is as dense as the grid it is sampled on, which is capped for memory (cellCm %.2f here); a smaller size gets "
+            "a finer grid" % (kind, cell * 100.0)) if kind != "boulder" else
+            "the surface of this seed and size is smaller than its box, and the grid is chosen from the box"))
     over_budget_note(out, obj, "this is the dense rock, for Nanite or to bake from; output gameReady makes one at the count, "
                                "with its LODs")
     return out

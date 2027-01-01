@@ -111,6 +111,46 @@ def _loose_edges(me):
     return [e for e in me.edges if tuple(sorted(e.vertices)) not in used]
 
 
+# How much longer one side of a seam may be before it needs another way of sewing. STARTING VALUES from sewing practice,
+# not measured here: up to 2 percent is sewn flat, up to 10 is eased in without a visible fold, from there it gathers,
+# and a pleat laid flat takes up to three times its own width
+_SEAM_CLASSES = ((1.02, "plain"), (1.10, "eased"), (2.5, "gathered"))
+
+
+def _side_length(me, mw, side):
+    """The length of the seam line through these vertices: the open edges between them, else any mesh edge between them."""
+    inside = set(side)
+    faces = {}
+    for p in me.polygons:
+        for k in p.edge_keys:
+            faces[k] = faces.get(k, 0) + 1
+    keys = [k for k in faces if k[0] in inside and k[1] in inside]
+    line = [k for k in keys if faces[k] == 1] or keys
+    return sum((mw @ me.vertices[a].co - mw @ me.vertices[b].co).length for a, b in line), len(line)
+
+
+def _seam_row(me, mw, a, b):
+    (la, na), (lb, nb) = _side_length(me, mw, a), _side_length(me, mw, b)
+    row = {"lengthA": round(la, 6), "lengthB": round(lb, 6)}
+    if min(la, lb) <= 1e-9:
+        row["class"] = None
+        row["note"] = "a side has no edge between its vertices, so it has no length to compare"
+        return row
+    long, short, n = (la, lb, na) if la >= lb else (lb, la, nb)
+    ratio = long / short
+    row.update({"ratio": round(ratio, 4), "longer": "even" if ratio < 1.0005 else ("A" if la > lb else "B"),
+                "class": next((c for lim, c in _SEAM_CLASSES if ratio <= lim), "folded")})
+    if ratio > _SEAM_CLASSES[1][0]:
+        # A fold needs one edge up and one down. Drawn as a zigzag over the short side, n edges of the long one reach this high
+        row["foldsAtMost"] = n // 2
+        row["foldDepth"] = round(math.sqrt(max((long / n) ** 2 - (short / n) ** 2, 0.0)), 6)
+        row["note"] = ("the longer side has %.3g units to lose in folds; %d edges make at most %d folds, %.3g deep - fewer "
+                       "folds are deeper, more need a finer mesh on that side" % (long - short, n, n // 2, row["foldDepth"]))
+    elif ratio > _SEAM_CLASSES[0][0]:
+        row["note"] = "eased in: the longer side is pressed together a little and shows no fold"
+    return row
+
+
 def op_cloth_sewing(params):
     """Sew two edges of a cloth together: a loose edge between each pair of vertices, and Blender's sewing springs on,
     so the cloth pulls each pair together while it simulates - two garment panels closed into a seam.
@@ -128,7 +168,9 @@ def op_cloth_sewing(params):
     Refused, nothing changed: no CLOTH modifier, a group or index that does not exist, a vertex on both sides, a pair
     already joined by an edge, a pair past maxDistance, ORDER with unequal or group sides.
     Reply: pairs, lengths {min, max, mean} (world units), unpairedA / unpairedB, edgesBefore / edgesAfter, looseEdges,
-    useSewingSprings and sewingForceMax read back from the cloth.
+    useSewingSprings and sewingForceMax read back from the cloth. seam {lengthA, lengthB, ratio, longer, class}: how the
+    two sides have to be sewn by their lengths - plain (to 2 percent), eased (to 10), gathered (to 2.5 times), folded;
+    past eased also foldsAtMost and foldDepth. Two sides meant to match that read eased or gathered are a wrong cut.
     """
     reject_unknown(params, CLOTH_SEWING_PARAMS, "cloth_sewing")
     tail = _CHANGED
@@ -231,6 +273,7 @@ def op_cloth_sewing(params):
                         "mean": round(sum(lengths) / len(lengths), 6)},
             "unpairedA": sorted(set(a) - used_a)[:_LIST_DEFAULT], "unpairedB": sorted(set(b) - used_b)[:_LIST_DEFAULT],
             "edgesBefore": before, "edgesAfter": len(me.edges), "looseEdges": len(now),
+            "seam": _seam_row(me, mw, a, b),
             "useSewingSprings": bool(st.use_sewing_springs), "sewingForceMax": round(float(st.sewing_force_max), 6),
             "note": "the cloth pulls each pair together as it steps from its cache's first frame - cloth_settle or "
                     "step_simulation runs it; remove: true deletes the sewing edges again"}

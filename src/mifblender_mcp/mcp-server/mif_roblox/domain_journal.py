@@ -49,7 +49,7 @@ READ_FRESH = 30.0           # seconds a script_read's source stands as the befor
 # The plugin's own write ops (its WRITE_OPS), plus batch, undo and redo. A call is a write unless the MCP side sent it
 # readOnly true, as the plugin's gate judges it.
 WRITE_OPS = ("create", "clone", "destroy", "reparent", "set_props", "script_write", "mesh_build", "step_physics",
-             "voxels_write", "batch", "call", "undo", "redo")
+             "voxels_write", "batch", "call", "undo", "redo", "run_setup_script")
 REVERTABLE = ("set_props", "create", "clone", "reparent", "script_write")
 NOT_RECORDED = [
     {"what": "play_probe, run_mode and coverage_run", "why": "they stage under Workspace.MifScratch and remove it in "
@@ -58,7 +58,7 @@ NOT_RECORDED = [
     {"what": "selection, the editor camera and script tabs", "why": "they change the person's editor, not the place"},
     {"what": "writes by the person in Studio, and by other processes on the same daemon", "why": "the record is what "
      "this process sent"},
-    {"what": "a write the plugin refused or that failed", "why": "the plugin cancels its recording, so nothing changed"},
+    {"what": "a refused write or a cancelled recording", "why": "no write was committed"},
 ]
 COVERAGE = {
     "set_props": "before and after of every property, from the plugin's own reply",
@@ -70,6 +70,7 @@ COVERAGE = {
     "batch": "each step as its own entry, the same as the op alone, sharing the batch's request id",
     "call (a write)": "the member, target and arguments; before unknown, not revertable",
     "mesh_build, step_physics, voxels_write": "the op and its target or argument names; not revertable",
+    "run_setup_script": "target, script sha256 and change counts, including partial writes committed after an error",
     "undo, redo": "the step Studio names; not revertable - it may change what earlier entries describe, which a "
                   "revert's read finds",
 }
@@ -147,7 +148,11 @@ def note(op, args, out):
         if op not in WRITE_OPS or (op == "call" and args.get("readOnly") is True):
             return
         unknown = bool(out.get("outcomeUnknown"))
-        if not out.get("ok") and not unknown:
+        # A setup script can fail after writing. Its partial changes are committed so one undo can take them back.
+        if op == "run_setup_script":
+            if out.get("recorded") is not True and not unknown:
+                return
+        elif not out.get("ok") and not unknown:
             return
         tool, via = _callers()
         t = time.time()
@@ -182,6 +187,12 @@ def note(op, args, out):
 def _row(op, args, out, unknown):
     """The op-specific fields of one entry."""
     target = _path(args.get("target"))
+    if op == "run_setup_script":
+        diff = out.get("diff") if isinstance(out.get("diff"), dict) else {}
+        return _mark({"target": target, "sha256": _sha(args.get("source")), "recorded": out.get("recorded"),
+                      "scriptOk": out.get("ok"), "counts": diff.get("counts"), "before": None, "after": None},
+                     "the outcome is unknown" if unknown else
+                     "a script can write outside its target. Inspect its recording and use rbx_undo")
     if op == "set_props":
         before = out.get("before") if isinstance(out.get("before"), dict) else {}
         after = out.get("after") if isinstance(out.get("after"), dict) else {}

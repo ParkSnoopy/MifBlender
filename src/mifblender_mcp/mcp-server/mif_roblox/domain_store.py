@@ -16,7 +16,8 @@
     rbx_game_pass           list, read and create the experience's game passes; a create is never for sale, has no price
                             and no image, is a dry run by default, and is guarded so it is sent once
     rbx_store_art_check     the experience's icon and thumbnails checked on disk (size, RGB, count), a review sheet
-                            written, and each claim's config value printed beside it (rbx_module_values)
+                            written, and each claim's config value printed beside it (rbx_module_values). Also list
+                            localized icons, upload one checked image and set thumbnail alt text or order
 
 WHY. Settings a game's publish needs (devices, voice, max players) live in Creator Hub pages, and the Open Cloud calls that
 set them need scopes the key often lacks: a key with asset scopes reads a place, yet its PATCH answers 403 "Scope not
@@ -132,8 +133,8 @@ def scope_check(needed, universe_id, info=None):
         out.update(ok=False, refusedRule="key-scope",
                    error="the key has no %s:%s%s, which this change needs" % (
                        name, op, "" if not holds else " for universe %s (it covers %s)" % (universe_id, ", ".join(ids))),
-                   steps=[KEY_STEP % ("%s (%s:%s)" % ("Universe" if name == "universe" else "Universe Places",
-                                                      name, op), op)])
+                   steps=[KEY_STEP % ("%s (%s:%s)" % ({"universe": "Universe", "legacy-universe": "legacy-universe"}
+                                                      .get(name, "Universe Places"), name, op), op)])
     else:
         out["ok"] = True
     return out
@@ -738,16 +739,22 @@ THUMB_SIZE = (1920, 1080)
 THUMB_MAX, THUMB_MIN_PERSONALIZE = 10, 2
 
 
-def image_info(path):
+def image_info(path, data=None):
     """(info, None) or (None, error) from the file's own header, standard library only: PNG IHDR or a JPEG SOF marker.
-    info {format, width, height, mode}: mode RGB, RGBA, palette, grey, grey+alpha or CMYK."""
+    info {format, width, height, mode}: mode RGB, RGBA, palette, grey, grey+alpha or CMYK.
+    An upload supplies its bytes so a file changed during the check cannot change what is sent."""
     import struct
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read(1 << 20)
-    except OSError as exc:
-        return None, "%s did not open: %s" % (path, exc.strerror)
+    if data is None:
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(1 << 20)
+        except OSError as exc:
+            return None, "%s did not open: %s" % (path, exc.strerror)
+    else:
+        data = data[:1 << 20]
     if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        if len(data) < 26:
+            return None, "%s has an incomplete PNG header: export the image again" % path
         w, h, depth, ctype = struct.unpack(">IIBB", data[16:26])
         mode = {0: "grey", 2: "RGB", 3: "palette", 4: "grey+alpha", 6: "RGBA"}.get(ctype, "type %d" % ctype)
         return {"format": "PNG", "width": w, "height": h, "mode": mode, "bitDepth": depth}, None
@@ -772,8 +779,8 @@ def image_info(path):
     return None, "%s is not a PNG or a JPEG" % path
 
 
-def _check_image(path, want, role):
-    info, err = image_info(path)
+def _check_image(path, want, role, data=None):
+    info, err = image_info(path, data)
     if err:
         return {"path": path, "role": role, "ok": False, "problems": [err]}
     probs = []
@@ -811,10 +818,37 @@ def review_sheet(icon, thumbs, out_path):
     return (dict(info, path=out_path), None) if not err else (None, err)
 
 
-def rbx_store_art_check(icon: str, thumbnails: list, sheet: str = None, claims: list = None,
-                        config_module: str = None) -> dict:
-    "Roblox: an experience's store art checked before it goes up, on files on this machine: the icon 512 x 512 and each thumbnail 1920 x 1080 (read from the file's own PNG or JPEG header), 24-bit RGB or RGBA and never a palette or grey image (a palette review sheet posterized the art), 1 to 10 thumbnails and a warning under 2 (Home Page personalization needs two or more). Then one review sheet - the icon at full size and every thumbnail at half size - written to sheet (default store_review_sheet.png beside the icon) as a lossless 24-bit RGB PNG (needs Pillow). claims [{claim, image, key}] with config_module (a ModuleScript path in the open Studio) reads each key's value through rbx_module_values and prints it beside the claim it backs, so a number on an image is checked against the game's one table; a key that does not read fails. Writes only the sheet file."
+def rbx_store_art_check(icon: str = None, thumbnails: list = None, sheet: str = None, claims: list = None,
+                        config_module: str = None, action: str = "check", universe_id: int = None, kind: str = None,
+                        file: str = None, language_code: str = None, confirm: bool = False, dry_run: bool = True,
+                        allow_ids: list = None, again: bool = False, thumbnail_id: int = None, alt_text: str = None,
+                        media_asset_ids: list = None) -> dict:
+    ("Roblox Open Cloud: check experience store art, list localized icons, upload one localized icon or thumbnail, "
+     "or set thumbnail alt text or order. Default action check. "
+     "Roblox: an experience's store art checked before it goes up, on files on this machine: the icon 512 x 512 and "
+     "each thumbnail 1920 x 1080 (read from the file's own PNG or JPEG header), 24-bit RGB or RGBA and never a palette "
+     "or grey image (a palette review sheet posterized the art), 1 to 10 thumbnails and a warning under 2 (Home Page "
+     "personalization needs two or more). Then one review sheet - the icon at full size and every thumbnail at half "
+     "size - written to sheet (default store_review_sheet.png beside the icon) as a lossless 24-bit RGB PNG (needs "
+     "Pillow). claims [{claim, image, key}] with config_module (a ModuleScript path in the open Studio) reads each "
+     "key's value through rbx_module_values and prints it beside the claim it backs, so a number on an image is "
+     "checked against the game's one table; a key that does not read fails. Writes only the sheet file. "
+     "For universe_id, action list reads the icons. Action upload checks one file of kind icon or thumbnail and "
+     "sends those same bytes. Name the localized language_code yourself. The source language code has not been "
+     "measured and these routes cannot update source art. Action alt_text sets alt_text for thumbnail_id. Action "
+     "order sends media_asset_ids in the requested order. Writes need legacy-universe:manage, confirm true, dry_run "
+     "false (default true), full mode and the universe on the write-target list or in allow_ids. A POST is never "
+     "retried. Check the icon list or Creator Hub before using again true to repeat a logged upload. Icons are "
+     "listed before and after. A key cannot list thumbnails, so reload the experience's Thumbnails page in Creator "
+     "Hub to check them. These experimental routes are taken from Roblox's reference and have not been measured on "
+     "a live universe.")
     import os
+    if action != "check":
+        from mif_roblox import store_art
+        if any(v is not None for v in (icon, thumbnails, sheet, claims, config_module)):
+            return _no("icon, thumbnails, sheet, claims and config_module are for check. For upload give kind and file")
+        return store_art.run(action, universe_id, kind, file, language_code, confirm, dry_run, allow_ids, again,
+                             thumbnail_id, alt_text, media_asset_ids)
     if not isinstance(icon, str) or not icon:
         return _no("icon is the path of the icon image")
     if not (isinstance(thumbnails, list) and all(isinstance(t, str) and t for t in thumbnails)):
@@ -1306,17 +1340,17 @@ def preflight(file=None, place_id=None, selftest_flag=None, config_module=None, 
             None if same else "the Studio the bridge reads holds %s, not the file being published" % place_name,
             None if same else "open the file in the connected Studio, or publish the file that is open")
     # 1. the self-test flag
-    if selftest_flag and file_only and ("@" in selftest_flag or ":" in selftest_flag):
-        cannot("selfTestOff", "%s is %s: read only by the open Studio, not from a file" % (
-            selftest_flag, "an attribute" if "@" in selftest_flag else "a ModuleScript's value"),
-            "open the file in Studio and run the preflight there, or keep the flag in a BoolValue and name its path")
-    elif selftest_flag:
+    if selftest_flag:
         val, how, err = (_flag_from_file(file, selftest_flag) if file_only else _flag_value(T, selftest_flag))
         if err:
-            put("selfTestOff", "unread", None, err)
-        elif val is None:
-            # GetAttribute of a misspelled attribute is nil, and so is a module key that is not there: no value read
-            # is not "off".
+            if file_only and ("@" in selftest_flag or ":" in selftest_flag):
+                not_from_file.append("selfTestOff")
+                put("selfTestOff", "unread", {"from": how}, err,
+                    "check the saved path and flag name, use a plain literal, or open the file in Studio and try again")
+            else:
+                put("selfTestOff", "unread", None, err)
+        elif val is None and not (file_only and ":" in selftest_flag and "@" not in selftest_flag):
+            # Only the file reader distinguishes an explicit nil literal from a missing module key.
             put("selfTestOff", "unread", {"value": None, "from": how},
                 "%s read no value (no such attribute, key or Value): a flag that was not read is not off" % selftest_flag,
                 "check the name of the flag, then run the preflight again")
@@ -1536,8 +1570,8 @@ def preflight(file=None, place_id=None, selftest_flag=None, config_module=None, 
         put("bridgeMarkers", "warn", {"ServerStorage": marks, "from": bridge_from},
             "MifBridge's markers ship in ServerStorage: inert there (never replicated), and removing them in an open "
             "Studio changes which daemon it reaches and whether the agent may raise its mode")
-    put("teamCreateOff", "ask", why="Team Create's state is not readable by a plugin (CollaboratorsService is "
-                                    "RobloxScriptSecurity): the person checks File > Collaborate is off")
+    from mif_roblox import team_create as TC
+    put("teamCreateOff", **TC.check(universe_id, place_id))
     # 7. the file is what ships, and the checks that read Studio (selfTestOff, idsSet, consoleReady) read the open place:
     # a fix made in Studio and not saved passed them while the stale file went live (found 2026-11-22).
     if file and checks.get("placeOpen", {}).get("status") == "pass":
@@ -1590,15 +1624,38 @@ def preflight(file=None, place_id=None, selftest_flag=None, config_module=None, 
            "note": "read only: nothing was set or published"}
     if file_only:
         out.update(fromFile=True, notFromFile=not_from_file,
-                   fileNote="no Studio is connected: every check read the saved file; placeOpen and fileCurrent "
-                            "compare a Studio with the file and were not run")
+                   fileNote="no Studio is connected. Place data came from the saved file. Checks in notFromFile "
+                            "could not be answered from it. placeOpen and fileCurrent need an open place and were not run")
     return out
 
 
 def _flag_from_file(file, flag):
-    """A self-test flag that is a ValueBase path, read from the saved file. -> (value, how, error)."""
+    """A saved ValueBase, attribute or literal ModuleScript field. -> (value, how, error)."""
     from mif_roblox import save_audit as SA
     from mif_roblox import values as V
+    if "@" in flag or ":" in flag:
+        import os
+        from mif_roblox import flag_literal
+        from mif_roblox import place_manifest as PM
+        attribute = "@" in flag
+        path, key = flag.rsplit("@", 1) if attribute else flag.split(":", 1)
+        how = "%s in the saved file %s" % (flag, os.path.basename(str(file)))
+        parts = V.split_path(path)
+        if not parts or not key:
+            return None, how, "give an instance path and attribute name or a ModuleScript path and key"
+        try:
+            if attribute:
+                with open(str(file), "rb") as fh:
+                    return PM.attribute_at(fh.read(), parts, key), how, None
+            sources, _origin = SA.sources_from_file(str(file))
+            matches = [s for s in sources if s["path"] == parts]
+            if len(matches) > 1:
+                return None, how, "more than one script at %s in the file" % path
+            if not matches or matches[0]["className"] != "ModuleScript":
+                return None, how, "no ModuleScript with source at %s in the file" % path
+            return flag_literal.read(matches[0]["source"], key), how, None
+        except Exception as exc:  # noqa: BLE001 - an unreadable saved flag must block the publish
+            return None, how, "%s could not be read: %s" % (how, exc)
     parts = V.split_path(flag)
     if not parts:
         return None, None, "%s is not a path" % flag
@@ -1729,13 +1786,17 @@ def _pass_price(OC, key, universe_id, gid, price, on_sale, confirm, dry_run, all
     return out
 
 
-def _form(fields):
-    """A multipart/form-data body of text fields only (no file part: nothing is uploaded)."""
+def _form(fields, image=None):
+    """A multipart/form-data body of text fields and optionally one Files part (filename, content type, bytes)."""
     import uuid
     b = "MifBridge" + uuid.uuid4().hex
     parts = []
     for k, v in fields.items():
         parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (b, k, v)).encode("utf-8"))
+    if image is not None:
+        filename, content_type, data = image
+        parts.extend([("--%s\r\nContent-Disposition: form-data; name=\"Files\"; filename=\"%s\"\r\n"
+                       "Content-Type: %s\r\n\r\n" % (b, filename, content_type)).encode("utf-8"), data, b"\r\n"])
     return b"".join(parts) + ("--%s--\r\n" % b).encode("utf-8"), "multipart/form-data; boundary=%s" % b
 
 

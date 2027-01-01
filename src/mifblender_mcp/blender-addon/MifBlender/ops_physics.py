@@ -28,7 +28,7 @@ import time
 
 import bpy
 
-from .ops_common import (refuse_outside_write_roots, remove_objects, MifOpError, exclude_rows, finite_floats, get_object, limit_rows, reject_unknown, rnd,
+from .ops_common import (refuse_outside_write_roots, own_layers, remove_objects, MifOpError, exclude_rows, finite_floats, get_object, limit_rows, reject_unknown, rnd,
                          tag_fluid_domain, take, take_bool, take_float, take_int, FLUID_FRAME,
                          fluid_frame_numbers)
 
@@ -762,7 +762,84 @@ def cloth_sim_mesh_check(obj, mod):
             "pieces": comps, "openEdges": open_edges, "singleSheet": single,
             "collisionDistance": round(dist, 6), "selfCollisionDistance": round(self_dist, 6),
             "warnings": warn, "rule": dict(rule, note="starting values to confirm by measurement, none is a citation")}
-_SETTLE_KEYS = {"frames", "goalByHeight", "slack", "colliders", "pushOut", "settleSpeed"}
+_SETTLE_KEYS = {"frames", "goalByHeight", "slack", "colliders", "pushOut", "settleSpeed", "maxSeconds", "colliderTriangles", "moving"}
+
+
+def _hold_still(objs):
+    """Take the animation off these objects, what they hang on and their rigs, and leave them in the pose they stand in; the rows give it
+    back (_let_go). The settle steps the timeline, and a figure with a stride keyed walked through the trousers settling on it: 51 cm
+    of movement where 2 are right (2026-12-28)."""
+    todo, seen, held = list(objs), set(), []
+    while todo:
+        ob = todo.pop()
+        if ob is None or ob.name in seen:
+            continue
+        seen.add(ob.name)
+        todo.append(ob.parent)
+        todo += [m.object for m in ob.modifiers if m.type == "ARMATURE"]
+        ad = ob.animation_data
+        if ad is not None and (ad.action is not None or (ad.use_nla and len(ad.nla_tracks))):
+            held.append((ob.name, ad.action, getattr(ad, "action_slot", None), ad.use_nla))
+            ad.use_nla = False
+            ad.action = None
+    return held
+
+
+def _let_go(held):
+    for name, action, slot, nla in held:
+        ob = bpy.data.objects.get(name)
+        if ob is None or ob.animation_data is None:
+            continue
+        ob.animation_data.use_nla = nla
+        ob.animation_data.action = action
+        if slot is not None and hasattr(ob.animation_data, "action_slot"):
+            ob.animation_data.action_slot = slot
+    if held:
+        bpy.context.scene.frame_set(bpy.context.scene.frame_current)
+
+
+def _stand_in(co, most):
+    """(a lighter copy of a collider where it stands now, its triangles before and after). The cloth looks at every triangle of what
+    it falls on in every step: a sweater took 1.1 s a frame against a body of 47,872 and 0.2 against 3,828 (measured 2026-12-28)."""
+    ev = co.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    me = own_layers(bpy.data.meshes.new_from_object(ev))       # on 3.6 the transform would move the collider itself
+    me.transform(co.matrix_world)
+    me.calc_loop_triangles()
+    had = len(me.loop_triangles)
+    ob = bpy.data.objects.new("MifSettleStandIn", me)
+    bpy.context.scene.collection.objects.link(ob)
+    ob.hide_render = True
+    if had > most:
+        mod = ob.modifiers.new("d", "DECIMATE")
+        mod.ratio = most / had
+        light = own_layers(bpy.data.meshes.new_from_object(ob.evaluated_get(bpy.context.evaluated_depsgraph_get())))
+        ob.modifiers.clear()
+        ob.data = light
+        bpy.data.meshes.remove(me)
+    ob.data.calc_loop_triangles()
+    return ob, had, len(ob.data.loop_triangles)
+
+
+def _worn_gap(co, pts):
+    """How far the nearest twentieth of the points lies from the collider's surface, in metres; None without a surface."""
+    from mathutils.bvhtree import BVHTree   # noqa: PLC0415
+    me = co.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    if not me.polygons or not pts:
+        return None
+    mw = co.matrix_world
+    tree = BVHTree.FromPolygons([mw @ v.co for v in me.vertices], [tuple(p.vertices) for p in me.polygons])
+    far = sorted(hit[3] for hit in (tree.find_nearest(p) for p in pts) if hit[3] is not None)
+    return far[len(far) // 20] if far else None
+
+
+def fit_shell(gap):
+    """The collision distance, in metres, for cloth that starts this far from what it lies on: a third of it, 1 to 20 mm."""
+    return 0.02 if gap is None else min(0.02, max(0.001, gap / 3.0))
+
+
+def _triangles(co):
+    me = co.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    return sum(len(p.vertices) - 2 for p in me.polygons)
 
 
 def _settle_goal(obj, rows, tail):
@@ -817,6 +894,13 @@ def op_add_cloth(params):
     the boundary vertices in the lowest tenth of the height), goalWeights {min, max}, pushed per collider. Refused,
     nothing added: settle with pinGroup (the goal is the pin group), a collider that is not a mesh or is the cloth,
     frames outside 1-2000, slack outside 0-0.3, a mesh with shape keys.
+    THE FIGURE STANDS STILL (2026-12-28): the garment, the colliders and their rigs keep the pose they stand in at the scene's
+    frame while the cloth falls, whatever is keyed on them (heldStill names them), and have their animation back after. moving
+    true lets it play, for cloth that should follow a figure from one pose into another.
+    maxSeconds (default 60, to 600) and colliderTriangles (2026-12-28): a collider heavier than that is stood in for by a copy
+    thinned to it, as it stands at the scene's frame, while the cloth falls; pushOut then works against the collider itself. A
+    collider without a collision of its own gets one whose shell fits: a third of the gap the cloth starts with (its nearest
+    twentieth), 1 to 20 mm, and the cloth keeps no more distance than that (clothDistance); shells says it per collider, with a warning where a collision of its own is thicker than the gap.
 
     """
     # Checked here as well as in the core: a misspelt key must be refused before settle steps the simulation.
@@ -826,7 +910,8 @@ def op_add_cloth(params):
         return _add_cloth_core(params)
     tail = "NOTHING was added."
     if not isinstance(settle, dict) or set(settle) - _SETTLE_KEYS:
-        raise MifOpError("settle is {frames, goalByHeight, slack, colliders, pushOut, settleSpeed}, got %r. %s"
+        raise MifOpError("settle is {frames, goalByHeight, slack, colliders, pushOut, settleSpeed, maxSeconds, "
+                         "colliderTriangles, moving}, got %r. %s"
                          % (settle, tail))
     if params.get("pinGroup") is not None and settle.get("goalByHeight") is not None:
         raise MifOpError("settle.goalByHeight makes the pin group - pass it or pinGroup, not both. %s" % tail)
@@ -843,6 +928,18 @@ def op_add_cloth(params):
         raise MifOpError("settle.slack is 0-0.3 (a share of extra length). %s" % tail)
     if push is not None and (isinstance(push, bool) or not isinstance(push, (int, float)) or not push > 0):
         raise MifOpError("settle.pushOut is a clearance in metres above 0. %s" % tail)
+    most = settle.get("colliderTriangles")
+    if most is not None and (isinstance(most, bool) or not isinstance(most, int) or most < 100):
+        raise MifOpError("settle.colliderTriangles is a whole number from 100: each collider heavier than that is stood in for by a "
+                         "lighter copy while the cloth falls. %s" % tail)
+    if most is not None and not settle.get("colliders"):
+        raise MifOpError("settle.colliderTriangles thins settle.colliders, and none is given. %s" % tail)
+    seconds = settle.get("maxSeconds", 60.0)
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0.0 < seconds <= 600.0:
+        raise MifOpError("settle.maxSeconds is above 0 and at most 600 (default 60). %s" % tail)
+    if not isinstance(settle.get("moving", False), bool):
+        raise MifOpError("settle.moving is true (the keyed animation plays while the cloth falls) or false (the figure stands still, the "
+                         "default). %s" % tail)
     cols = settle.get("colliders") or []
     if not isinstance(cols, (list, tuple)) or not all(isinstance(c, str) for c in cols):
         raise MifOpError("settle.colliders is a list of mesh object names. %s" % tail)
@@ -859,7 +956,8 @@ def op_add_cloth(params):
     if settle.get("goalByHeight") is not None:
         group, wrange = _settle_goal(obj, settle["goalByHeight"], tail)
         core["pinGroup"] = group.name
-    added_cols = []
+    added_cols, stand_ins, paused, shells, near = [], [], [], [], float("inf")
+    held = [] if settle.get("moving") else _hold_still([obj] + col_objs)
     try:
         out = _add_cloth_core(core)
         mod = next(m for m in obj.modifiers if m.type == "CLOTH")
@@ -868,13 +966,52 @@ def op_add_cloth(params):
         from .ops_gnzones import _move_modifier   # noqa: PLC0415
         _move_modifier(obj, mod.name, 0)
         for co in col_objs:
+            # Blender's collision shell is 20 mm thick and the cloth keeps 15 mm more. A sweater 6 mm off the skin starts inside
+            # both, and the first step throws it out: sleeves tore through the arms. A tube 6 mm off a cylinder, 95th percentile of
+            # the stretch: 257 percent; shell 2 mm 86; shell and distance 2 mm 0.1 (measured 2026-12-28).
+            gap = _worn_gap(co, rest)
+            own = any(m.type == "COLLISION" for m in co.modifiers)
+            thick = co.collision.thickness_outer if own else 0.02
+            fit = fit_shell(gap)
+            shells.append({"collider": co.name, "gap": round(gap, 6) if gap is not None else None,
+                           "thickness": round(thick if own else fit, 6), "own": own})
+            if gap is not None:
+                near = min(near, gap)
+            if own and gap is not None and thick > gap:
+                shells[-1]["warning"] = ("the cloth starts %.1f mm from '%s', inside its own collision shell of %.1f mm: the first "
+                                         "step throws it outwards. bl_add_collision thickness %.4f"
+                                         % (gap * 1000, co.name, thick * 1000, fit))
+            if most is not None and _triangles(co) > most:
+                ob, had, has = _stand_in(co, most)
+                stand_ins.append((ob, {"collider": co.name, "triangles": had, "standIn": has}))
+                ob.modifiers.new(name="MifSettleCollision", type="COLLISION")
+                ob.collision.thickness_outer = fit
+                for m in co.modifiers:
+                    if m.type == "COLLISION":
+                        ob.collision.thickness_outer = co.collision.thickness_outer
+                        ob.collision.cloth_friction = co.collision.cloth_friction
+                        paused.append((co.name, co.collision.use))
+                        co.collision.use = False
+                continue
             if not any(m.type == "COLLISION" for m in co.modifiers):
                 added_cols.append((co, co.modifiers.new(name="MifSettleCollision", type="COLLISION").name))
+                co.collision.thickness_outer = fit
+        keep = mod.collision_settings
+        keep.distance_min = min(keep.distance_min, max(0.001, near / 3.0))
+        kept = round(keep.distance_min, 6)
         from .ops_settle import op_cloth_settle   # noqa: PLC0415
-        sp = {"object": obj.name, "maxFrames": frames, "result": "MESH", "writeAtEnd": True}
+        sp = {"object": obj.name, "maxFrames": frames, "result": "MESH", "writeAtEnd": True, "maxSeconds": float(seconds)}
         if settle.get("settleSpeed") is not None:
             sp["settleSpeed"] = settle["settleSpeed"]
         res = op_cloth_settle(sp)
+        if not res.get("written") and res.get("stoppedBecause") == "maxSeconds":
+            did = max(1, res.get("framesStepped") or 0)
+            heavy = max(((_triangles(c), c.name) for c in col_objs), default=(0, ""))
+            raise MifOpError("the settle did not write a shape: %g seconds were enough for %d of %d frames (%.2g s each). Give "
+                             "settle.maxSeconds (to 600) or fewer frames%s. The mesh is unchanged. %s"
+                             % (seconds, res.get("framesStepped") or 0, frames, res.get("elapsedSeconds", 0.0) / did,
+                                ", or settle.colliderTriangles 4000: '%s' has %d, and the cloth looks at each in every step"
+                                % (heavy[1], heavy[0]) if heavy[0] > 8000 and most is None else "", tail))
         if not res.get("written"):
             raise MifOpError("the settle did not write a shape: the cloth stopped on %s (peak speed %s m/s) - lower "
                              "frames or raise the goal weights. The mesh is unchanged. %s"
@@ -886,10 +1023,17 @@ def op_add_cloth(params):
             obj.vertex_groups.remove(group)
         raise
     finally:
+        meshes = [ob.data for ob, _row in stand_ins]
+        remove_objects([ob for ob, _row in stand_ins])          # and the view layer forgets them before the next op looks
+        for me in meshes:
+            bpy.data.meshes.remove(me)
+        for nm, use in paused:
+            bpy.data.objects[nm].collision.use = use
         for co, nm in added_cols:
             m = co.modifiers.get(nm)
             if m is not None:
                 co.modifiers.remove(m)
+        _let_go(held)
     if group is not None and group.name in obj.vertex_groups:
         obj.vertex_groups.remove(group)
     pushed = []
@@ -898,7 +1042,7 @@ def op_add_cloth(params):
         for co in col_objs:
             try:
                 pr = op_push_out_of({"object": obj.name, "collider": co.name, "offset": float(push)})
-                pushed.append({"collider": co.name, "verticesMoved": pr.get("verticesMoved", pr.get("moved")),
+                pushed.append({"collider": co.name, "verticesMoved": pr.get("verticesPushed"),
                                "remainingPenetration": pr.get("remainingPenetration")})
             except MifOpError as exc:
                 pushed.append({"collider": co.name, "skipped": str(exc)[:300]})
@@ -917,12 +1061,20 @@ def op_add_cloth(params):
         if c == 1:
             bound.update(k)
     hem = [moves[i] for i in bound if rest[i].z <= lo]
+    sim = out.get("simMesh")
+    if sim and kept is not None and kept < sim["collisionDistance"]:
+        # what it settled at, not the modifier's default: a worn garment kept 2.3 mm and was warned about 15
+        sim["collisionDistance"] = kept
+        if kept * 1000.0 <= CLOTH_SIM_RULE["collisionDistanceMm"][1]:
+            sim["warnings"] = [w for w in sim["warnings"] if not w.startswith("collision_settings.distance_min")]
     out["settle"] = {"framesStepped": res.get("framesStepped"), "stoppedBecause": res.get("stoppedBecause"),
                      "maxMove": round(max(moves), 6) if moves else 0.0,
                      "meanMove": round(sum(moves) / len(moves), 6) if moves else 0.0,
+                     "strain": res.get("strain"),
                      "hemDrift": round(sum(hem) / len(hem), 6) if hem else None, "slack": slack,
                      "goalWeights": {"min": round(wrange[0], 4), "max": round(wrange[1], 4)} if wrange else None,
                      "colliders": [c.name for c in col_objs], "collisionAdded": [c.name for c, _n in added_cols],
+                     "standIns": [row for _ob, row in stand_ins], "shells": shells, "clothDistance": kept, "heldStill": sorted(h[0] for h in held), "seconds": res.get("elapsedSeconds"),
                      "pushed": pushed, "clothRemoved": not any(m.type == "CLOTH" for m in obj.modifiers),
                      "modifiers": [m.name for m in obj.modifiers]}
     return out
@@ -2396,6 +2548,11 @@ def op_add_rigid_body_constraint(params):
         vec = [float(obj.matrix_basis[r][col]) for r in range(3)]
         length = math.sqrt(sum(v * v for v in vec)) or 1.0
         axis_world = [round(v / length, 6) + 0.0 for v in vec]
+    upright = None
+    pull = sc.gravity.length if sc.use_gravity else 0.0
+    if rbc.type == "HINGE" and pull > 1e-6 and abs(sum(a * g for a, g in zip(axis_world, sc.gravity))) / pull > 0.9999:
+        upright = ("the axis runs along gravity, so gravity alone never turns this hinge. To make it swing, push the body "
+                   "(create_force_field, its field.strength keyed with set_keyframe) or tilt the joint with rotation.")
     return {"object": obj.name, "requestedName": wanted, "nameWasSuffixed": obj.name != wanted,
             "constraintType": rbc.type, "object1": rbc.object1.name, "object2": rbc.object2.name,
             "location": [round(float(v), 6) for v in obj.location],
@@ -2414,6 +2571,7 @@ def op_add_rigid_body_constraint(params):
             "worldJointCount": len(rbw.constraints.objects),
             "pivotNote": "the constraint object's ORIGIN is the pivot - a HINGE swings about it, so "
                          "put this object on the hinge line rather than at the world origin.",
+            "axisNote": upright,
             "bakeNote": "rigid bodies are stepped forward - bake_physics before a late frame."}
 
 

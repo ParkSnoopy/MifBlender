@@ -55,7 +55,7 @@ OPS = ("ping", "resolve", "find", "tree", "create", "clone", "destroy", "reparen
        "panel_snapshot", "screenshot", "call", "watch_start", "watch_read", "query", "undo", "redo", "batch",
        "release_handle", "script_scan", "stats", "script_docs", "play_probe", "run_mode", "coverage_run",
        "debugger", "mesh_build", "set_mode", "camera", "step_physics", "voxels_read", "voxels_write",
-       "asset_read", "read_many", "person_prompt", "module_require")
+       "asset_read", "read_many", "person_prompt", "module_require", "run_setup_script")
 SCRIPT_BASE = "LuaSourceContainer"
 
 # Injected by server.py (its _listening_pid) or a suite. A port's owner is a measurement; without it the daemon's own
@@ -504,6 +504,10 @@ def _note_undo_reach(op, args, out):
     """Keep _SCRIPT_WRITE_LAST: set by an answered script write (or a batch holding one), cleared by any other answered
     write and by an undo or redo. Never raises."""
     try:
+        if op == "run_setup_script" and isinstance(out, dict):
+            if out.get("recorded") is True:
+                _SCRIPT_WRITE_LAST.clear()
+            return
         if not isinstance(out, dict) or not out.get("ok"):
             return
         if op == "undo_end" or _OPEN_GROUPS:
@@ -1535,6 +1539,22 @@ def _hidden_window_error(pid):
     return None
 
 
+def _camera_arg(camera):
+    """(camera as the plugin takes it, None), or (None, a refusal)."""
+    look = camera.get("look_at", camera.get("lookAt")) if isinstance(camera, dict) else None
+    extra = sorted(set(camera) - {"position", "look_at", "lookAt", "fov"}) if isinstance(camera, dict) else []
+    if not isinstance(camera, dict) or extra or not _vec3(camera.get("position")) or not _vec3(look):
+        return None, {"ok": False, "ran": False, "refusedRule": "type",
+                      "error": "camera is {position: [x,y,z], look_at: [x,y,z], fov: degrees (optional)}%s"
+                               % ("; unknown keys %s" % extra if extra else "")}
+    out = {"position": camera["position"], "lookAt": look}
+    if camera.get("fov") is not None:
+        if not isinstance(camera["fov"], (int, float)) or not 1 <= camera["fov"] <= 120:
+            return None, {"ok": False, "ran": False, "error": "fov is 1-120 degrees"}
+        out["fov"] = camera["fov"]
+    return out, None
+
+
 def rbx_screenshot(camera: dict = None, max_width: int = 1280, folder: str = None, name: str = None,
                    request_permission: bool = False, route: str = "auto") -> dict:
     "Roblox Studio: capture the viewport to a PNG on this machine and say whether the frame shows anything (blank: too few colors, too little luminance spread, or 60% or more of it Studio's empty viewport color). camera {position, look_at, fov?} frames a view and the person's camera is put back after. route auto uses StudioCaptureService when Studio allows it and CaptureService plus an EditableImage otherwise (on 0.748 a local plugin is not allowed the first); studio forces the first, where request_permission true asks Studio's permission."
@@ -1544,17 +1564,9 @@ def rbx_screenshot(camera: dict = None, max_width: int = 1280, folder: str = Non
     if not isinstance(max_width, int) or isinstance(max_width, bool) or not 64 <= max_width <= 4096:
         return {"ok": False, "ran": False, "error": "max_width is 64-4096 pixels"}
     if camera is not None:
-        look = camera.get("look_at", camera.get("lookAt")) if isinstance(camera, dict) else None
-        extra = sorted(set(camera) - {"position", "look_at", "lookAt", "fov"}) if isinstance(camera, dict) else []
-        if not isinstance(camera, dict) or extra or not _vec3(camera.get("position")) or not _vec3(look):
-            return {"ok": False, "ran": False, "refusedRule": "type",
-                    "error": "camera is {position: [x,y,z], look_at: [x,y,z], fov: degrees (optional)}%s"
-                             % ("; unknown keys %s" % extra if extra else "")}
-        args["camera"] = {"position": camera["position"], "lookAt": look}
-        if camera.get("fov") is not None:
-            if not isinstance(camera["fov"], (int, float)) or not 1 <= camera["fov"] <= 120:
-                return {"ok": False, "ran": False, "error": "fov is 1-120 degrees"}
-            args["camera"]["fov"] = camera["fov"]
+        args["camera"], bad = _camera_arg(camera)
+        if bad:
+            return bad
     if name is not None and not (isinstance(name, str) and all(c.isalnum() or c in "-_" for c in name) and 0 < len(name) <= 64):
         return {"ok": False, "ran": False, "error": "name goes in a file name: letters, digits, - and _"}
     pid = _STATE.get("studio") or _own_studio_pid()
@@ -1875,6 +1887,7 @@ def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool 
             out["portMarker"] = mk
             if mk["copied"]:
                 copy_source = os.path.normcase(os.path.realpath(place_file))
+            out["undoNote"] = MERGED_UNDO
         # Studio's Auto Recovery dialog comes up for any MifScratch_AutoRecovery_* file, a crashed or killed bridge
         # Studio's or a live lane's (RB2720): the bridge's own are moved the way Studio's Ignore moves them, first.
         out["recovery"] = {"archivedBeforeLaunch": L.archive_recovery(L.SCRATCH_STEM)}
@@ -2574,6 +2587,21 @@ PROOFS.update(_ledger({     # Terrain (MifBridge's scratch place: terrain is scr
                                               and (c["before"][0] if isinstance(c["before"], list) else c["before"]) is True,
                                               "GetCanUndo was true and is false"),
 }, "RB2527"))
+PROOFS.update(_ledger({     # a rule given from elsewhere is moved under the sheet and reads back by its new path (RB2283)
+    "StyleBase:SetStyleRules": _G("GetStyleRules", lambda g, c: _gained_all(g, c) and len(g) == len(c["args"][0]),
+                                  "GetStyleRules holds the rules given by name and no other, not before"),
+}, "RB2283"))
+PROOFS.update(_ledger({     # what an account asset call made, outside the place (RB2644)
+    "InsertService:LoadAsset": _R("Model"),
+    "InsertService:LoadAssetVersion": _R("Model"),
+    "InsertService:CreateMeshPartAsync": _R("MeshPart"),
+    "AssetService:LoadAssetAsync": _R("Model"),
+    "AssetService:CreateMeshPartAsync": _R("MeshPart"),
+}, "RB2644"))
+PROOFS.update(_ledger({     # the question's own answer, true for an owner; a false answer proves nothing (RB2648)
+    "MarketplaceService:UserOwnsGamePassAsync": {"by": ("return", None), "says": "the call answered true",
+                                                 "test": lambda g, c: (c["returns"] or [None])[0] is True},
+}, "RB2648"))
 PROOF_EVENT_WAIT = 2.0     # seconds an event proof reads the watch for its firing (Studio defers signals to a resume)
 
 
@@ -3143,10 +3171,12 @@ def _query_page_facts(r, page):
                               "handle (or indexedPath), never by path" % r["ambiguous"])
 
 
-def rbx_undo(past_script_write: bool = False) -> dict:
-    "Roblox Studio: step Studio's undo once and name the step (OnUndo's waypoint). In scratch mode only a MifBridge recording may be undone: a person's step is redone at once and refused not-bridge-undo. Nothing to undo answers nothingToUndo. Studio's undo does not reach a script editor write (measured on 0.748): while this server's last write was rbx_script_write (or a batch or scaffold holding one), an undo would skip it and undo the step BEFORE it - which, if that step made the script, destroys the script just written - so it is refused script-write-not-undoable, naming the script; to take a script write back, write the earlier source again (rbx_script_read before the edit, rbx_script_diff with its sha256, rbx_script_replace's own revert), or pass past_script_write true to undo that earlier step on purpose."
+def rbx_undo(past_script_write: bool = False, all_steps: bool = False) -> dict:
+    "Roblox Studio: step Studio's undo once and name the step (OnUndo's waypoint). In scratch mode only a MifBridge recording may be undone: a person's step is redone at once and refused not-bridge-undo. Nothing to undo answers nothingToUndo. Studio's undo does not reach a script editor write (measured on 0.748): while this server's last write was rbx_script_write (or a batch or scaffold holding one), an undo would skip it and undo the step BEFORE it - which, if that step made the script, destroys the script just written - so it is refused script-write-not-undoable, naming the script; to take a script write back, write the earlier source again (rbx_script_read before the edit, rbx_script_diff with its sha256, rbx_script_replace's own revert), or pass past_script_write true to undo that earlier step on purpose. In a place opened by rbx_launch(place_file=...) one undo took every write since the place opened (measured on 0.748), so there it is refused merged-undo; all_steps true takes them all back on purpose."
     if not isinstance(past_script_write, bool):
         return {"ok": False, "ran": False, "error": "past_script_write is true or false"}
+    if not isinstance(all_steps, bool):
+        return {"ok": False, "ran": False, "error": "all_steps is true or false"}
     if _SCRIPT_WRITE_LAST and not past_script_write:
         tgt = _SCRIPT_WRITE_LAST.get("target")
         return {"ok": False, "ran": False, "refusedRule": "script-write-not-undoable",
@@ -3156,6 +3186,12 @@ def rbx_undo(past_script_write: bool = False) -> dict:
                          "would undo the step before it instead. Write the earlier source back, or pass "
                          "past_script_write true to undo that earlier step on purpose"
                          % (V.join_path(tgt) if isinstance(tgt, list) else tgt)}
+    if not all_steps:
+        ping = _rbx("ping")
+        if ping.get("ok") and ping.get("launchMarked") and ping.get("scratchPlace") is False:
+            return {"ok": False, "ran": False, "refusedRule": "merged-undo", "placeName": ping.get("placeName"),
+                    "error": MERGED_UNDO + " Nothing was undone. Set the old values back, or put the writes in one "
+                             "rbx_undo_group and cancel it; all_steps true takes every write back on purpose"}
     return _rbx("undo")
 
 
@@ -3168,11 +3204,19 @@ _BATCH_TOOLS = {"rbx_create": "create", "rbx_set_props": "set_props", "rbx_destr
                 "rbx_clone": "clone", "rbx_script_write": "script_write"}
 
 
+# RB3243, reproduced five times on 0.748; the cause is not known, so rbx_launch says it and rbx_undo refuses.
+MERGED_UNDO = ("in a place opened by rbx_launch(place_file=...) every MifBridge write joins the first one's undo step: one "
+               "undo removes all of them.")
+
+
 @_reports
-def rbx_batch(ops: list) -> dict:
-    "Roblox Studio: several writes as one undo recording, all or nothing. ops is a list of {tool, args} with tool one of rbx_create, rbx_set_props, rbx_destroy, rbx_reparent, rbx_clone, rbx_script_write and args as that tool takes them. Every op is checked before the first runs; if one fails Studio cancels the recording, and the targets are read again to prove the place is as it was."
+def rbx_batch(ops: list, look: dict | bool = None) -> dict:
+    "Roblox Studio: several writes as one undo recording, all or nothing. ops is a list of {tool, args} with tool one of rbx_create, rbx_set_props, rbx_destroy, rbx_reparent, rbx_clone, rbx_script_write and args as that tool takes them. Every op is checked before the first runs; if one fails Studio cancels the recording, and the targets are read again to prove the place is as it was. look (true, or a camera as rbx_screenshot takes it) adds a screenshot after the writes."
     if not isinstance(ops, list) or not 1 <= len(ops) <= 100:
         return {"ok": False, "ran": False, "error": "ops is a list of 1-100 {tool, args}"}
+    bad = None if look is None or isinstance(look, bool) else _camera_arg(look)[1]
+    if bad:
+        return dict(bad, error="look is true, or a camera: %s. Nothing was sent." % bad["error"])
     cat, err = _catalog()
     if err:
         return err
@@ -3312,9 +3356,12 @@ def rbx_batch(ops: list) -> dict:
             bad.append({"op": i, "error": "still there"})
         elif kind == "script_write" and _sha(res.get("source")) != _sha(data):
             bad.append({"op": i, "error": "source read back differs"})
-    return {"ok": not bad, "verified": not bad, "ops": len(plan), "problems": bad, "requestId": r.get("requestId"),
-            "results": [{k: v for k, v in _obj(x).items() if k in ("path", "className", "parentPath", "stillThere")}
-                        for x in results]}
+    out = {"ok": not bad, "verified": not bad, "ops": len(plan), "problems": bad, "requestId": r.get("requestId"),
+           "results": [{k: v for k, v in _obj(x).items() if k in ("path", "className", "parentPath", "stillThere")}
+                       for x in results]}
+    if look:          # the writes stand whatever the picture does: its own ok and error say how it went
+        out["look"] = rbx_screenshot(camera=None if look is True else look)
+    return out
 
 
 # ---------------------------------------------------------------- batch 4: scripts, batch 3: diagnostics
@@ -3442,13 +3489,201 @@ def _members_runs(kw, plan):
     members["missing"] = sorted(i for i in range(len(plan)) if plan[i].get("wait") is None
                                 and i not in {r.get("i") for k in ("steps", "watches", "causes") for r in members[k]})
     members["trusted"] = all((p.get("members") or {}).get("trusted") for p in parts)
+    # Each session can get its instructions from a different source.
+    sources = ("argsFrom", "argsConflict", "testArgsType", "argsPlaceSkipped")
+    summaries = []
+    for p in parts:
+        row = {k: p.get(k) for k in ("ok", "error", "run", "refusedRule")}
+        row.update({k: p[k] for k in sources if k in p})
+        if p.get("clients"):
+            row["clients"] = [{k: c[k] for k in ("player", "nonce") + sources if k in c}
+                              for c in p["clients"] if isinstance(c, dict)]
+        summaries.append(row)
     return {"ok": all(p.get("ok") for p in parts), "kind": "members", "split": len(runs), "members": members,
-            "proved": members["proved"],
-            "runs": [{k: p.get(k) for k in ("ok", "error", "run", "refusedRule")} for p in parts]}, None
+            "proved": members["proved"], "runs": summaries}, None
+
+
+_CHECK_FIELDS = {
+    "sample": ("target", "property", "axis", "interval"),
+    "wait": ("target", "property", "axis", "interval", "op", "value"),
+    "count": ("target", "class_name"),
+    "log": (),
+    "errors": (),
+    "players": ("value",),
+}
+_CHECK_SESSION = {"checks", "run_mode", "timeout", "settle", "players", "clients", "minimize_windows",
+                  "stop_leftover", "lock_wait", "client_windows"}
+_PROBE_ARGS_MAX = 150000       # U.stageProbeArgs checks the complete attribute in Studio
+_PROBE_REPLY_MAX = D.MAX_BODY - 64 * 1024       # REPLY_MAX in the plugin
+
+
+def _probe_fields(kind, target=None, property=None, axis=None, seconds=2, interval=0.1, op=None, value=None,
+                  class_name=None, players=None):
+    """Validate one reading and translate its arguments to the plugin's names before taking the play lock."""
+    def no(why):
+        return None, {"ok": False, "ran": False, "error": why}
+
+    if type(seconds) not in (int, float) or not 0 < seconds <= PROBE_MAX_SECONDS \
+            or type(interval) not in (int, float) or not 0.02 <= interval <= 10:
+        return no("seconds is above 0 and at most %d; interval 0.02-10" % PROBE_MAX_SECONDS)
+    parts = None
+    if kind not in ("log", "errors", "players", "tests", "profile", "screenshot", "save_place", "members", "budget",
+                    "checks"):
+        parts, err = _target(target)
+        if err:
+            return None, err
+    if kind in ("sample", "wait"):
+        if not isinstance(property, str) or not property:
+            return no("%s needs property" % kind)
+        cat, err = _catalog()
+        if err:
+            return None, err
+        cls, err = _resolve(parts)
+        if err:
+            return None, err
+        # Attribute names are chosen by the place and do not appear in the catalog.
+        bad = None if property.startswith("@") else cat.read_refusal(cls, property, kind="P")
+        if bad:
+            return None, bad
+    if axis is not None and axis not in ("X", "Y", "Z"):
+        return no("axis is X, Y or Z")
+    if kind == "wait" and (op not in ("lt", "gt", "eq") or not isinstance(value, (int, float, str, bool))
+                           or isinstance(value, float) and not math.isfinite(value)):
+        return no("wait needs op lt, gt or eq and a plain value")
+    if kind == "count" and class_name is not None and (not isinstance(class_name, str) or not class_name):
+        return no("give class_name as a nonempty class name or omit it to count all descendants")
+    if kind == "players":
+        if value is not None and (type(value) is not int or value < 1):
+            return no("give value as the positive number of players to wait for")
+        value = value or players or 1
+    return dict(kind=kind, path=parts, property=property, axis=axis, seconds=seconds, interval=interval,
+                cmp=op, value=value, className=class_name), None
+
+
+def _probe_checks(checks, players):
+    def no(why):
+        return None, {"ok": False, "ran": False, "error": why}
+
+    if not isinstance(checks, list) or not 2 <= len(checks) <= 8:
+        return no("give checks as a list of 2 to 8 read-only checks, or use kind for one check")
+    names, counts, wire = set(), collections.Counter(), []
+    for i, check in enumerate(checks, 1):
+        if not isinstance(check, dict):
+            return no("check %d needs an object with kind and its arguments" % i)
+        kind = check.get("kind")
+        if not isinstance(kind, str) or kind not in _CHECK_FIELDS:
+            return no("check %s cannot run kind %r in a list. Use %s" % (
+                check.get("name") or i, kind, ", ".join(_CHECK_FIELDS)))
+        counts[kind] += 1
+        name = check.get("name", kind if counts[kind] == 1 else "%s%d" % (kind, counts[kind]))
+        if not isinstance(name, str) or not name.strip():
+            return no("give check %d a nonempty string name or omit name" % i)
+        if name in names:
+            return no("two checks are named %r. Give each a different name" % name)
+        names.add(name)
+        extra = set(check) - {"kind", "name", "seconds"} - set(_CHECK_FIELDS[kind])
+        if extra:
+            return no("check %s (%s) does not take %s. Remove it from this check" % (
+                name, kind, ", ".join(sorted(map(str, extra)))))
+        row, bad = _probe_fields(players=players, **{k: v for k, v in check.items() if k != "name"})
+        if bad:
+            return None, dict(bad, ok=False, ran=False, check=name,
+                              error="check %s: %s" % (name, bad.get("error") or "check the target and arguments"))
+        # cmp avoids the op argument of _rbx. Inside a list the staged script can use op directly.
+        row["op"] = row.pop("cmp")
+        wire.append(dict({k: v for k, v in row.items() if v is not None}, name=name))
+    try:
+        size = len(json.dumps({"checks": wire}, ensure_ascii=False, allow_nan=False,
+                              separators=(",", ":")).encode("utf-8"))
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return no("the check instructions cannot be encoded as JSON. Check the names, paths and values")
+    if size > _PROBE_ARGS_MAX:
+        return no("the checks alone need %d bytes of instructions, over the %d-byte place limit. "
+                  "Shorten the arguments or split the checks" % (size, _PROBE_ARGS_MAX))
+    return wire, None
+
+
+def _probe_options(fn):
+    # An explicit seconds=2 also belongs inside a check. Inspect the call before Python fills in defaults.
+    signature = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def call(*args, **kwargs):
+        given = signature.bind(*args, **kwargs).arguments
+        if given.get("own_studio") not in (None, False):
+            from mif_roblox import own_studio as OS
+            return OS.run(sys.modules[__name__], given["own_studio"], {k: v for k, v in given.items() if k != "own_studio"})
+        if given.get("checks") is None:
+            return fn(*args, **kwargs)
+        mixed = sorted(set(given) - _CHECK_SESSION)
+        if mixed:
+            return {"ok": False, "ran": False,
+                    "error": "omit %s with checks. Put each reading's arguments in its own check "
+                             "and run other probes separately" % ", ".join(mixed)}
+        wire, bad = _probe_checks(given["checks"], given.get("players"))
+        if bad:
+            return bad
+        return fn(**dict(given, kind="checks", checks=wire, seconds=max(c["seconds"] for c in wire)))
+    return call
+
+
+def _checks_answer(r, checks):
+    """Judge the expected names even when an older plugin or a recovered reply lost part of the answer."""
+    try:
+        size = len(json.dumps(r, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        size = None
+    if size is None or size > _PROBE_REPLY_MAX:
+        why = ("could not be encoded as JSON" if size is None else
+               "is %d bytes, over the %d-byte reply limit" % (size, _PROBE_REPLY_MAX))
+        r = {k: r[k] for k in ("nonce", "requestId", "kind", "run", "probeLeft", "probeRemoved") if k in r}
+        r.update(ok=False, refusedRule="budget",
+                 error="the combined check result %s. Shorten the window or split the checks" % why)
+    answers = _obj(r.get("results"))
+    results, unread, failed = {}, [], []
+    for check in checks:
+        name, kind = check["name"], check["kind"]
+        row = _obj(answers.get(name))
+        read = row.get("kind") == kind and type(row.get("ok")) is bool
+        if read and row["ok"]:
+            if kind == "wait":
+                read = type(row.get("met")) is bool and (not row["met"] or
+                       ("value" in row and type(row.get("at")) in (int, float)))
+            elif kind == "sample":
+                samples = row.get("samples")
+                read = isinstance(samples, list) and bool(samples) and all(
+                    isinstance(s, dict) and type(s.get("t")) in (int, float) for s in samples)
+            elif kind == "count":
+                read = type(row.get("count")) is int and row["count"] >= 0
+            elif kind == "players":
+                read = isinstance(row.get("players"), list)
+            elif kind == "log":
+                read = isinstance(r.get("logs"), list)
+            elif kind == "errors":
+                read = isinstance(r.get("errors"), list) and all(isinstance(e, dict) for e in r["errors"])
+                if read and "mapped" not in r:
+                    r["mapped"] = [dict(e, **_where(e)) for e in r["errors"]]
+        if not read:
+            unread.append(name)
+            row = {"kind": kind, "ok": False, "unread": True,
+                   "error": "no complete answer for %s. Run this check again" % name}
+        elif not row["ok"]:
+            failed.append(name)
+        results[name] = row
+    r["results"] = results
+    r["ok"] = r.get("ok") is True and not unread and not failed
+    if unread:
+        r["unread"] = unread
+        r["error"] = " ".join(filter(None, (r.get("error"), "Unread checks: %s. Run them again with the current "
+                                            "plugin" % ", ".join(unread))))
+    elif failed and not r.get("error"):
+        r["error"] = "Check the errors in results for %s" % ", ".join(failed)
+    return r
 
 
 @_reports
-def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: str = None, seconds: float = 2,  # noqa: A002
+@_probe_options
+def rbx_play_probe(kind: str = None, target: Any = None, property: str = None, axis: str = None, seconds: float = 2,  # noqa: A002
                    interval: float = 0.1, op: str = None, value: Any = None, class_name: str = None,
                    run_mode: bool = False, timeout: float = 60, settle: float = 0, players: int = None,
                    clients: bool = False, target2: Any = None, minimize_windows: bool = True,
@@ -3456,8 +3691,17 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
                    self_test: Any = None, collect: str = None, stop_leftover: bool = False, lock_wait: float = 600,
                    capture_width: int = 1280, confirm: bool = False, allow_ids: list = None, place_id: int = None,
                    frame_times: Any = None, client_windows: str = None, camera: dict = None,
-                   plan: list = None, accept_runtime_state: bool = False, budget: dict = None, restart: dict[str, str] = None) -> dict:
-    "Roblox Studio: run a play session (run mode, or a multiplayer test with players 1-8) with MifBridge's fixed probe script and return what it measured: performance and memory against a budget and a baseline (kind budget), sample a target's property every interval for seconds (axis X, Y or Z for a Vector3), wait until it is lt, gt or eq a value, count a class under the target, log the Output, collect script errors (message, stack, script), line coverage of the target script, the players who joined (value: how many to wait for), or a script profile of the play server (value: frequency in Hz, default 1000; the MifBridge plugin 0.12.0 Studio loads into the play server runs ScriptProfilerService there and returns OnNewData's JSON). Plugin 0.15.0 adds: coverage (the plugin in the play server enables ScriptContext coverage on target, reads the hits, restarts the script - or target2, the Script that requires a ModuleScript - so it compiles with coverage on, waits seconds and reads them again), fire (InputBinding:Fire(value) on target, a Scriptable binding, in the running game; target2 is what to sample with property and axis, default @character, the first player's HumanoidRootPart; the action's GetState before, at and after, its Pressed/Released/StateChanged, Fire(false) after a true) and prompt (ProximityPrompt target held for its HoldDuration with InputHoldBegin/InputHoldEnd; PromptButtonHoldBegan, PromptButtonHoldEnded, Triggered and TriggerEnded counted with the player passed). settle waits before measuring. clients true adds a fixed client probe: each client reports its player name and its own Output (writes into StarterPlayer and ReplicatedStorage, so full mode or MifBridge's scratch place). Every kind also returns the Output and ScriptContext errors seen. The probe is written into Workspace.MifScratch and removed after; play runs on a copy of the place. Before a run, a client probe or remote an earlier probe left in the place (StarterPlayerScripts.MifClientProbe, ReplicatedStorage.MifProbeEvent or MifMembersRemote) refuses it probe-left, naming them; after it, anything the probe staged that is still in the edit place (Studio had another recording open, so the removal did not run) fails the answer probe-left with probeLeft, since a save keeps it and a publish ships it. minimize_windows (default true) minimizes each play-test window the probe opens, without taking focus, so a test stays off the person's screen; testWindows says which. To test a player leaving, have that client call StudioTestService:LeaveTest(): the server sees PlayerRemoving, the client's window ends by itself and the probe still reports. Player:Kick leaves a Disconnected dialog in the client's window, which no plugin can clear, and can end the play server before the probe reports. withhold_args true (plugin 0.16.4) starts the session with no instructions on purpose, to prove the probe answers play-no-args at once instead of hanging. When the session ends before the probe reports, or its result is lost (SendTestResult timed out), the play test's own Studio logs are read: the result itself when the server printed it (recovered true, plugin 0.16.6), else the Output, errors and client logs up to the end (endedEarly), with session saying when and how each process ended (a process still running is 'still running', never ended; cutAt is when another Studio's test ending cut the server's reply channel, apart from its own client leaving). A run whose reply was cut by another Studio's test while its own test processes still run is left to finish, not ended (measured: the server plays its window to the end, prints its result and exits by itself, RB2928): the probe waits for this run's result - posted by its play server to this daemon under resultBlob, or printed in its server's log - and for the processes to exit, up to timeout plus 30 s; the answer is recovered with resultFrom (daemon or log) and cut (waitedSeconds, exitedBySelf, boundSeconds); processes still there past that bound are ended by pid, and cut.stuckPastBound and cutWarning say so. fault_store (a list of events, [] for none) puts MifBridge's DataStore stand-in at Workspace.MifScratch.DataStoreStandIn for the run: an in-memory store that, on cue, fails, stalls (seconds, then fail optional) or holds or releases a foreign lock - each event {do: fail|stall|lock|unlock, op: UpdateAsync|SetAsync|GetAsync|RemoveAsync|IncrementAsync|*, store, key, nth (the first matching call it acts on), count (how many, 0 all after), after/before (a window in seconds from the start), seconds, field (the lock field, default Lock), session}; seed {store: {key: value}} fills it first. A place reaches the stand-in only through the seam rbx_script_scaffold's save template uses (dataStores(): the stand-in in Studio when it is there, else DataStoreService); a run where the place never asked for a store fails. census {module, function (default census), per: player (function(player) for each player) or all (function() once, {owner: items})} is read after the players join and again near the end: a list is item uids, a dict of numbers is counts; the answer lists each owner's items, what changed, and fails on a uid held twice. self_test names templates made by rbx_script_scaffold (kind save, action, prompt_once, economy, scenery or warps): their SelfTest scripts run during the probe (seconds 20 or more) and every case must pass. All of these are written under Workspace.MifScratch and removed after. seconds runs up to 1800 and timeout up to seconds + settle + 600: past the daemon's 600 s call the probe waits on the late reply and on the play server's own log, and collect ('last', or a run's nonce or requestId) reads an earlier run's result again when a call ended first (run says which run). One play test on the machine at a time (RB1015, RB1040): every probe takes the machine's play-test lock for its whole test, waiting up to lock_wait seconds in turn - waiters queue by arrival beside the lock and a gone or out-of-time waiter is skipped, so later waiters never starve an earlier one (RB2135) - and run.lock says who held it, how long this run waited and its queuePosition on arrival (its runClass: short for seconds 120 or less, else soak; a short run goes ahead of a soak queued before it, and a soak is passed by at most 3 short runs that came after it, so it cannot starve: wentAheadOf and passedBy name them) (every argument check runs before the lock is waited for, so a mistyped call is refused at once; a holder whose start time cannot be read and that is not certainly gone counts as holding it, named in lockUnverifiable, until its lock is older than the longest probe), and every run carries a nonce that its server and clients echo: a result or client report with another run's nonce is dropped and counted (foreignClientReports), never taken as this run's. A test server or client of this Studio still running from an earlier probe (a cancelled call) is refused leftover-test naming its pids instead of waited on; stop_leftover true ends them by pid first. Clients report their Output when the server's window ends (plugin 0.17.4), so a line printed late in a long window is kept; since plugin 0.17.8 the window starts only once every expected client probe said it runs (clientWait: a solo client DataModel is built after the server's, measured up to 37 s on a heavy place), and a run with no client report says why (clientsWarning, clientsMissing); with clients, a connected plugin before 0.17.8 (its own version, never guessed) adds pluginWarning naming it and the restart, since a running Studio keeps the plugin it loaded (RB1970). Each list is capped on its own - the server's Output keeps its first 1000 and last 1000 lines, each client's its first 500 and last 500 - and cuts gives every list's kept and total, so server lines never crowd client lines out; the server's logs come last in the answer. kind screenshot (plugin 0.17.5) captures a play-test client's own view: value seconds after the client starts (default 5), the MifBridge plugin in that client takes it with CaptureService and sends it to this daemon, and the answer carries screenshot (file, size, and the same blank-frame check as rbx_screenshot: too few colors, too little luminance spread, or 60% or more of the frame Studio's empty viewport color, an empty Studio window), capture_width wide at most; the client is a multiplayer test window at its own size, never the device simulator's device (RB1800), and deviceSimWarning says so when the simulator has one set; the client window is put behind the person's windows without focus instead of minimized, since a minimized window captures blank. kind save_place (plugin 0.17.9) saves the place to Roblox as a new version with AssetService:SavePlaceAsync from the play server (an Edit DataModel is refused, live 0.748), the probe itself left out (not Archivable). What it saves is the play server's DataModel as it runs, not the place as edited: a part a server Script made at run time was in the saved version (RB2901), and Run mode runs every server Script and physics first, so it is refused saves-runtime-state unless accept_runtime_state is true, and the answer then carries runtimeState saying so; the edit state goes up by saving the place file (rbx_place_save, or the person's File > Save) and rbx_place_publish of that file. It needs confirm true, full mode, and the open place and its experience on the person's write-target list (roblox_write_targets.json) or named in allow_ids (refusedRule write-target); it runs in Run mode with no players, and is read back against the place asset's revision (Open Cloud, the person's key): higher is ok, exactly one higher is verified, and revisionNote says when another save landed in between. A Studio that has the place open from Roblox holds it in a cloud edit session and the save fails PlaceOngoingTeamCreateSession (RB1967): open a local copy of the place file instead (rbx_launch place_file, no edit session) and name place_id - a local file has PlaceId 0, so the plugin first gives the open place that id and its experience (DataModel:SetPlaceId and SetUniverseId; the universe read from Roblox's public place-to-universe route) once both are on the write-target list and the machine play lock is held, and puts both back to 0 when the save fails (a PlaceId read that fails is refused place-ids-unread, never taken for a local copy), and the play server saves to them (live 0.748, RB2001). The hold outlives a Studio: a save within a minute of stopping a Studio that held the place (from Roblox, or a local copy given its id) fails the same way, and one about five minutes later saves (RB2002) - the answer says to wait. Team Create on does not block it. A place already open under another id is refused place-mismatch, never retargeted. Needs plugin 0.17.10 or later, whose play server checks its own PlaceId and GameId against the ones the gate checked and saves nothing on a mismatch. frame_times (plugin 0.17.12; true for the whole window, or [from, to] seconds after the window starts) times each client's frames: the play server says when its window starts and every client keeps RenderStepped's step from then over [from, to); frameTimes gives each client's frames, median, p95, max and mean ms and physics fps, Stats' RenderCPUFrameTime and RenderGPUFrameTime per frame (renderCpuMs, renderGpuMs: Roblox's own readings, which include the waits of a capped window), and windowState, the state its test window ran in as read through the run (behind, minimized, foreground, each held for 85% of the readings, or mixed). Clients and one player are implied. client_windows behind (the default with frame_times and kind screenshot) keeps each client window under the person's windows without focus; minimized (the default otherwise) minimizes it. Measured: a test window that is not the foreground window renders at a 66.7 ms cap whether minimized, kept behind or moved off-screen (RB2105, RB2130); only a window in the foreground ran faster (24.8 ms median), and the probe never takes the foreground from the person, so frame times compare runs in the same window state, and frameWarning says when the state was minimized, mixed or foreground. camera {position, look_at, fov?} (plugin 0.17.12, kind screenshot or frame_times) is held by the probe in each client - Scriptable, set again every frame after Roblox's camera scripts - from the client's start until it reports; camera says what the client read back (position, look vector, fov, viewport, where look_at fell on screen) and whether the window capture fell inside the hold, and a capture taken before it fails, saying to raise value. kind screenshot's window capture is cropped to the 3D viewport (the window holds Studio's ribbon and panes too, RB2108); capture says the window size and the viewport box. The window is proved to be this run's own client before it is kept (windowCheck): its owner read before and after PrintWindow is the client pid, the client's command line names this daemon's edit Studio (-editpid) and the test session (-playTestSessionGuid) of a server this run saw from that Studio, which is its -parentPid, and on a port with a Studio launched for it the connected Studio is that one; anything else is refused capture-not-this-run with no screenshot, each reason in windowCheck.why, and coveredBy lists the windows above it. A client report larger than one remote call carries (RB2073) is sent in pieces after a notice of its size (plugin 0.17.12) and joined by the server; one that arrives short is named in clientsWarning and partialReports, never dropped silently. kind members (plugin 0.17.13) runs plan, a list of typed steps checked against the catalog before the session starts and run as data by the MifBridge plugin in the play server and, for steps with on client, in the first player's client: {read: [properties], target}, {call: a read function, args, target}, {watch: event, target} (from that step to the end), {cause: key|fire|hold|move_to|change_state|damage|equip|touch|remote|leave, ...} and {wait: seconds}. A target is a path that exists in Edit or a play root - @player, @character, @playergui, @camera, @mouse (client) - with child names after it and class naming what the step expects there. The answer's members lists every step's result or exact error in plan order, each watch's firings, and each cause beside the watched events that fired in its window, each with firedBefore (its firings in the 2.5 s before the cause: a Humanoid regenerating health fires about once a second); a cause's expect names the Class.Event watches it should raise, and raisedNothing is whether none of them fired (without expect, whether nothing fired); a leaving client sends its answer before LeaveTest (plugin 0.17.14); proved lists what the run proved as play-read, play-call and play-event, which the coverage record takes only from this run's own reply (its nonce, not a log). A plan over 400 reads, calls, watches and causes runs in several sessions, its watches and causes kept together in the first. Player members are counted only this way (coverage plan decision 9). Plugin 0.17.19 adds causes mouse_button {button, at|position, seconds, drag}, mouse_move, mouse_delta, pointer_action {at|position, action: {Wheel|Pinch...}}, text_input, focus, make {class, parent, name, props, near}, unequip, activate, deactivate, chat, system_message, animate (its track is root @track), remote from the server (FireClient) or unreliable, and call (one row of play_members.PLAY_CALLS, with check {prop}|{call, args} read before and after); 0.17.20 adds set {target, props}. at is a GuiObject (its centre plus the GUI inset) or a BasePart (its viewport point); a point under the topbar or the chat window is refused hits CoreGUI. Root @input is the last InputObject a client watch saw; runtime true targets a path made in play; a Class argument may name a play root; early true arms a server watch before any player joins. A cause's own members are proved as play-call-verified when their event fired in its window and not in the 2.5 s before, or its check changed. Pass client_windows behind for pointer plans: a minimized client lays out a small view (RB2562)."
+                   plan: list = None, accept_runtime_state: bool = False, budget: dict = None, restart: dict[str, str] = None,
+                   checks: list[dict[str, Any]] = None, solo: bool = False, own_studio: Any = None) -> dict:
+    "Roblox Studio: run a play probe for one kind or combine 2 to 8 read-only checks " \
+    "(sample, wait, count, log, errors or players) in one session. " \
+    "solo true, with kind screenshot, photographs a solo play test, the only one that runs as the device rbx_device_sim " \
+    "set: Studio's own window is read while it plays, the frame is the first one after the client's capture time, and " \
+    "simulatedDevice, clientViewport and clientIsDevice say whether the client was that device. " \
+    "own_studio true runs the probe in a second, hidden Studio on a copy of the saved place, so the connected Studio keeps " \
+    "answering and never enters play. It is refused while this bridge's writes are unsaved. A path to a .rbxl or .rbxlx " \
+    "file runs that file. ownStudio names the copy, its pid and port, and what was left (nothing, or ok is false). " \
+    "Roblox Studio: run a play session (run mode, or a multiplayer test with players 1-8) with MifBridge's fixed probe script and return what it measured: performance and memory against a budget and a baseline (kind budget), sample a target's property every interval for seconds (axis X, Y or Z for a Vector3), wait until it is lt, gt or eq a value, count a class under the target, log the Output, collect script errors (message, stack, script), line coverage of the target script, the players who joined (value: how many to wait for), or a script profile of the play server (value: frequency in Hz, default 1000; the MifBridge plugin 0.12.0 Studio loads into the play server runs ScriptProfilerService there and returns OnNewData's JSON). Plugin 0.15.0 adds: coverage (the plugin in the play server enables ScriptContext coverage on target, reads the hits, restarts the script - or target2, the Script that requires a ModuleScript - so it compiles with coverage on, waits seconds and reads them again), fire (InputBinding:Fire(value) on target, a Scriptable binding, in the running game; target2 is what to sample with property and axis, default @character, the first player's HumanoidRootPart; the action's GetState before, at and after, its Pressed/Released/StateChanged, Fire(false) after a true) and prompt (ProximityPrompt target held for its HoldDuration with InputHoldBegin/InputHoldEnd; PromptButtonHoldBegan, PromptButtonHoldEnded, Triggered and TriggerEnded counted with the player passed). settle waits before measuring. clients true adds a fixed client probe: each client reports its player name and its own Output (writes into StarterPlayer and ReplicatedStorage, so full mode or MifBridge's scratch place). Every kind also returns the Output and ScriptContext errors seen. The probe is written into Workspace.MifScratch and removed after; play runs on a copy of the place. Before a run, a client probe or remote an earlier probe left in the place (StarterPlayerScripts.MifClientProbe, ReplicatedStorage.MifProbeEvent or MifMembersRemote) refuses it probe-left, naming them; after it, anything the probe staged that is still in the edit place (Studio had another recording open, so the removal did not run) fails the answer probe-left with probeLeft, since a save keeps it and a publish ships it. minimize_windows (default true) minimizes each play-test window the probe opens, without taking focus, so a test stays off the person's screen; testWindows says which. To test a player leaving, have that client call StudioTestService:LeaveTest(): the server sees PlayerRemoving, the client's window ends by itself and the probe still reports. Player:Kick leaves a Disconnected dialog in the client's window, which no plugin can clear, and can end the play server before the probe reports. withhold_args true (plugin 0.16.4) starts the session with no instructions on purpose, to prove the probe answers play-no-args at once instead of hanging. When the session ends before the probe reports, or its result is lost (SendTestResult timed out), the play test's own Studio logs are read: the result itself when the server printed it (recovered true, plugin 0.16.6), else the Output, errors and client logs up to the end (endedEarly), with session saying when and how each process ended (a process still running is 'still running', never ended; cutAt is when another Studio's test ending cut the server's reply channel, apart from its own client leaving). A run whose reply was cut by another Studio's test while its own test processes still run is left to finish, not ended (measured: the server plays its window to the end, prints its result and exits by itself, RB2928): the probe waits for this run's result - posted by its play server to this daemon under resultBlob, or printed in its server's log - and for the processes to exit, up to timeout plus 30 s; the answer is recovered with resultFrom (daemon or log) and cut (waitedSeconds, exitedBySelf, boundSeconds); processes still there past that bound are ended by pid, and cut.stuckPastBound and cutWarning say so. fault_store (a list of events, [] for none) puts MifBridge's DataStore stand-in at Workspace.MifScratch.DataStoreStandIn for the run: an in-memory store that, on cue, fails, stalls (seconds, then fail optional) or holds or releases a foreign lock - each event {do: fail|stall|lock|unlock, op: UpdateAsync|SetAsync|GetAsync|RemoveAsync|IncrementAsync|*, store, key, nth (the first matching call it acts on), count (how many, 0 all after), after/before (a window in seconds from the start), seconds, field (the lock field, default Lock), session}; seed {store: {key: value}} fills it first. A place reaches the stand-in only through the seam rbx_script_scaffold's save template uses (dataStores(): the stand-in in Studio when it is there, else DataStoreService); a run where the place never asked for a store fails. census {module, function (default census), per: player (function(player) for each player) or all (function() once, {owner: items})} is read after the players join and again near the end: a list is item uids, a dict of numbers is counts; the answer lists each owner's items, what changed, and fails on a uid held twice. self_test names templates made by rbx_script_scaffold (kind save, action, prompt_once, economy, scenery or warps): their SelfTest scripts run during the probe (seconds 20 or more) and every case must pass. All of these are written under Workspace.MifScratch and removed after. seconds runs up to 1800 and timeout up to seconds + settle + 600: past the daemon's 600 s call the probe waits on the late reply and on the play server's own log, and collect ('last', or a run's nonce or requestId) reads an earlier run's result again when a call ended first (run says which run). One play test on the machine at a time (RB1015, RB1040): every probe takes the machine's play-test lock for its whole test, waiting up to lock_wait seconds in turn - waiters queue by arrival beside the lock and a gone or out-of-time waiter is skipped, so later waiters never starve an earlier one (RB2135) - and run.lock says who held it, how long this run waited and its queuePosition on arrival (its runClass: short for seconds 120 or less, else soak; a short run goes ahead of a soak queued before it, and a soak is passed by at most 3 short runs that came after it, so it cannot starve: wentAheadOf and passedBy name them) (every argument check runs before the lock is waited for, so a mistyped call is refused at once; a holder whose start time cannot be read and that is not certainly gone counts as holding it, named in lockUnverifiable, until its lock is older than the longest probe), and every run carries a nonce that its server and clients echo: a result or client report with another run's nonce is dropped and counted (foreignClientReports), never taken as this run's. A test server or client of this Studio still running from an earlier probe (a cancelled call) is refused leftover-test naming its pids instead of waited on; stop_leftover true ends them by pid first. Clients report their Output when the server's window ends (plugin 0.17.4), so a line printed late in a long window is kept; since plugin 0.17.8 the window starts only once every expected client probe said it runs (clientWait: a solo client DataModel is built after the server's, measured up to 37 s on a heavy place), and a run with no client report says why (clientsWarning, clientsMissing); with clients, a connected plugin before 0.17.8 (its own version, never guessed) adds pluginWarning naming it and the restart, since a running Studio keeps the plugin it loaded (RB1970). Each list is capped on its own - the server's Output keeps its first 1000 and last 1000 lines, each client's its first 500 and last 500 - and cuts gives every list's kept and total, so server lines never crowd client lines out; the server's logs come last in the answer. kind screenshot (plugin 0.17.5) captures a play-test client's own view: value seconds after the client starts (default 5), the MifBridge plugin in that client takes it with CaptureService and sends it to this daemon, and the answer carries screenshot (file, size, and the same blank-frame check as rbx_screenshot: too few colors, too little luminance spread, or 60% or more of the frame Studio's empty viewport color, an empty Studio window), capture_width wide at most; the client is a multiplayer test window at its own size, never the device simulator's device (RB1800), and deviceSimWarning says so when the simulator has one set; the client window is put behind the person's windows without focus instead of minimized, since a minimized window captures blank. kind save_place (plugin 0.17.9) saves the place to Roblox as a new version with AssetService:SavePlaceAsync from the play server (an Edit DataModel is refused, live 0.748), the probe itself left out (not Archivable). What it saves is the play server's DataModel as it runs, not the place as edited: a part a server Script made at run time was in the saved version (RB2901), and Run mode runs every server Script and physics first, so it is refused saves-runtime-state unless accept_runtime_state is true, and the answer then carries runtimeState saying so; the edit state goes up by saving the place file (rbx_place_save, or the person's File > Save) and rbx_place_publish of that file. It needs confirm true, full mode, and the open place and its experience on the person's write-target list (roblox_write_targets.json) or named in allow_ids (refusedRule write-target); it runs in Run mode with no players, and is read back against the place asset's revision (Open Cloud, the person's key): higher is ok, exactly one higher is verified, and revisionNote says when another save landed in between. A Studio that has the place open from Roblox holds it in a cloud edit session and the save fails PlaceOngoingTeamCreateSession (RB1967): open a local copy of the place file instead (rbx_launch place_file, no edit session) and name place_id - a local file has PlaceId 0, so the plugin first gives the open place that id and its experience (DataModel:SetPlaceId and SetUniverseId; the universe read from Roblox's public place-to-universe route) once both are on the write-target list and the machine play lock is held, and puts both back to 0 when the save fails (a PlaceId read that fails is refused place-ids-unread, never taken for a local copy), and the play server saves to them (live 0.748, RB2001). The hold outlives a Studio: a save within a minute of stopping a Studio that held the place (from Roblox, or a local copy given its id) fails the same way, and one about five minutes later saves (RB2002) - the answer says to wait. Team Create on does not block it. A place already open under another id is refused place-mismatch, never retargeted. Needs plugin 0.17.10 or later, whose play server checks its own PlaceId and GameId against the ones the gate checked and saves nothing on a mismatch. frame_times (plugin 0.17.12; true for the whole window, or [from, to] seconds after the window starts) times each client's frames: the play server says when its window starts and every client keeps RenderStepped's step from then over [from, to); frameTimes gives each client's frames, median, p95, max and mean ms and physics fps, Stats' RenderCPUFrameTime and RenderGPUFrameTime per frame (renderCpuMs, renderGpuMs: Roblox's own readings, which include the waits of a capped window), and windowState, the state its test window ran in as read through the run (behind, minimized, foreground, each held for 85% of the readings, or mixed). Clients and one player are implied. client_windows behind (the default with frame_times and kind screenshot) keeps each client window under the person's windows without focus; minimized (the default otherwise) minimizes it. Measured: a test window that is not the foreground window renders at a 66.7 ms cap whether minimized, kept behind or moved off-screen (RB2105, RB2130); only a window in the foreground ran faster (24.8 ms median), and the probe never takes the foreground from the person, so frame times compare runs in the same window state, and frameWarning says when the state was minimized, mixed or foreground. camera {position, look_at, fov?} (plugin 0.17.12, kind screenshot or frame_times) is held by the probe in each client - Scriptable, set again every frame after Roblox's camera scripts - from the client's start until it reports; camera says what the client read back (position, look vector, fov, viewport, where look_at fell on screen) and whether the window capture fell inside the hold, and a capture taken before it fails, saying to raise value. kind screenshot's window capture is cropped to the 3D viewport (the window holds Studio's ribbon and panes too, RB2108); capture says the window size and the viewport box. The window is proved to be this run's own client before it is kept (windowCheck): its owner read before and after PrintWindow is the client pid, the client's command line names this daemon's edit Studio (-editpid) and the test session (-playTestSessionGuid) of a server this run saw from that Studio, which is its -parentPid, and on a port with a Studio launched for it the connected Studio is that one; anything else is refused capture-not-this-run with no screenshot, each reason in windowCheck.why, and coveredBy lists the windows above it. A client report larger than one remote call carries (RB2073) is sent in pieces after a notice of its size (plugin 0.17.12) and joined by the server; one that arrives short is named in clientsWarning and partialReports, never dropped silently. kind members (plugin 0.17.13) runs plan, a list of typed steps checked against the catalog before the session starts and run as data by the MifBridge plugin in the play server and, for steps with on client, in the first player's client: {read: [properties], target}, {call: a read function, args, target}, {watch: event, target} (from that step to the end), {cause: key|fire|hold|move_to|change_state|damage|equip|touch|remote|leave, ...} and {wait: seconds}. A target is a path that exists in Edit or a play root - @player, @character, @playergui, @camera, @mouse (client) - with child names after it and class naming what the step expects there. The answer's members lists every step's result or exact error in plan order, each watch's firings, and each cause beside the watched events that fired in its window, each with firedBefore (its firings in the 2.5 s before the cause: a Humanoid regenerating health fires about once a second); a cause's expect names the Class.Event watches it should raise, and raisedNothing is whether none of them fired (without expect, whether nothing fired); a leaving client sends its answer before LeaveTest (plugin 0.17.14); proved lists what the run proved as play-read, play-call and play-event, which the coverage record takes only from this run's own reply (its nonce, not a log). A plan over 400 reads, calls, watches and causes runs in several sessions, its watches and causes kept together in the first. Player members are counted only this way (coverage plan decision 9). Plugin 0.17.19 adds causes mouse_button {button, at|position, seconds, drag}, mouse_move, mouse_delta, pointer_action {at|position, action: {Wheel|Pinch...}}, text_input, focus, make {class, parent, name, props, near}, unequip, activate, deactivate, chat, system_message, animate (its track is root @track), remote from the server (FireClient) or unreliable, and call (one row of play_members.PLAY_CALLS, with check {prop}|{call, args} read before and after); 0.17.20 adds set {target, props}. at is a GuiObject (its centre plus the GUI inset) or a BasePart (its viewport point); a point under the topbar or the chat window is refused hits CoreGUI. Root @input is the last InputObject a client watch saw; runtime true targets a path made in play; a Class argument may name a play root; early true arms a server watch before any player joins. A cause's own members are proved as play-call-verified when their event fired in its window and not in the 2.5 s before, or its check changed. Pass client_windows behind for pointer plans: a minimized client lays out a small view (RB2562). The self_test list also accepts names of subscription, analytics, filtered_text and config scaffolds. For config the probe sets RunConfigSelfTest on the named marker in Studio."
     if restart is not None:
         kw = locals().copy()
         kw.pop("restart")
@@ -3485,10 +3729,10 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
                   value=value, class_name=class_name, run_mode=run_mode, timeout=timeout, settle=settle, players=players,
                   clients=clients, target2=target2, minimize_windows=minimize_windows, withhold_args=withhold_args,
                   stop_leftover=stop_leftover, lock_wait=lock_wait, capture_width=capture_width, frame_times=frame_times,
-                  client_windows=client_windows, camera=camera)
+                  client_windows=client_windows, camera=camera, solo=solo)
         return DL.play_with_logic(kw, fault_store=fault_store, seed=seed, census=census, self_test=self_test)
-    if kind not in PROBE_KINDS:
-        return {"ok": False, "ran": False, "error": "kind is one of %s" % ", ".join(PROBE_KINDS)}
+    if checks is None and kind not in PROBE_KINDS:
+        return {"ok": False, "ran": False, "error": "give checks or a kind from %s" % ", ".join(PROBE_KINDS)}
     members_wire = None
     budget_run = None
     if kind in ("members", "budget"):
@@ -3549,6 +3793,9 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
         if bad:
             return bad
         run_mode, players, clients = True, None, False
+    if not isinstance(solo, bool) or solo and (kind != "screenshot" or players is not None or run_mode):
+        return {"ok": False, "ran": False, "error": "solo is true or false; true goes with kind screenshot, without players "
+                                                    "or run_mode (a solo play test has one player of its own)"}
     if not isinstance(minimize_windows, bool):
         return {"ok": False, "ran": False, "error": "minimize_windows is true or false"}
     if not isinstance(withhold_args, bool):
@@ -3557,9 +3804,10 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
         return {"ok": False, "ran": False, "error": "stop_leftover is true or false"}
     if not isinstance(lock_wait, (int, float)) or isinstance(lock_wait, bool) or not 0 <= lock_wait <= 3600:
         return {"ok": False, "ran": False, "error": "lock_wait is 0-3600 seconds"}
-    if not isinstance(seconds, (int, float)) or not 0 < seconds <= PROBE_MAX_SECONDS \
-            or not isinstance(interval, (int, float)) or not 0.02 <= interval <= 10:
-        return {"ok": False, "ran": False, "error": "seconds is above 0 and at most %d; interval 0.02-10" % PROBE_MAX_SECONDS}
+    fields, bad = _probe_fields(kind, target, property, axis, seconds, interval, op, value, class_name, players)
+    if bad:
+        return bad
+    parts = fields["path"]
     if not isinstance(settle, (int, float)) or not 0 <= settle <= 30:
         return {"ok": False, "ran": False, "error": "settle is 0-30 seconds"}
     if not isinstance(timeout, (int, float)) or not seconds + settle < timeout <= seconds + settle + 600:
@@ -3571,31 +3819,8 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
     if bad:
         return bad
     if frames is not None or cam is not None:
-        clients, players = True, players or 1
-    # every check that needs no play session runs here, before the machine's play lock is waited for (found 2026-11-22:
-    # behind a default 600 s lock_wait a mistyped axis queued for minutes and was then refused)
-    parts = None
-    if kind not in ("log", "errors", "players", "tests", "profile", "screenshot", "save_place", "members", "budget"):
-        parts, err = _target(target)
-        if err:
-            return err
-    if kind in ("sample", "wait"):
-        if not isinstance(property, str) or not property:
-            return {"ok": False, "ran": False, "error": "%s needs property" % kind}
-        cat, err = _catalog()
-        if err:
-            return err
-        cls, err = _resolve(parts)
-        if err:
-            return err
-        # "@Name" samples an attribute (GetAttribute) rather than a property; any attribute name may be asked for.
-        bad = None if property.startswith("@") else cat.read_refusal(cls, property, kind="P")
-        if bad:
-            return bad
-    if axis is not None and axis not in ("X", "Y", "Z"):
-        return {"ok": False, "ran": False, "error": "axis is X, Y or Z"}
-    if kind == "wait" and (op not in ("lt", "gt", "eq") or not isinstance(value, (int, float, str, bool))):
-        return {"ok": False, "ran": False, "error": "wait needs op lt, gt or eq and a plain value"}
+        clients, players = True, players if solo else players or 1
+    # Finish checking the arguments before waiting for the machine's play lock.
     parts2 = None
     if target2 is not None:
         parts2 = ["@character"] if target2 == "@character" else _target(target2, "target2")[0]
@@ -3621,7 +3846,13 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
             return {"ok": False, "ran": False, "error": "screenshot: seconds (%g) must leave the capture time and 10 s more (at "
                                                         "least %g)" % (seconds, at + 10)}
         value, clients = at, True
-        players = players or 1
+        fields["value"] = at
+        players = players if solo else players or 1
+    device = edit_view = None
+    if solo:
+        device, edit_view, bad = _solo_ready()
+        if bad:
+            return bad
     if kind == "ugc_validate":
         cat, err = _catalog()
         if err:
@@ -3688,7 +3919,9 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
             made_scratch = "Workspace.MifScratch"
         before = {p for p, _s in L.running()}
         t_start = time.time()
-        keeper = (_hook_call(_WindowKeeper, L, before, t_start, own=own, behind_clients=windows == "behind",
+        if solo:
+            from mif_roblox import solo_capture as SC
+        keeper = SC.SoloWatcher(L, own) if solo else (_hook_call(_WindowKeeper, L, before, t_start, own=own, behind_clients=windows == "behind",
                              capture_at=value if kind == "screenshot" else None) if minimize_windows else None)
         cut_waited = False
         # play_runs.json keeps what a queue replay needs (spec N86): run mode, players, the wait and the hold
@@ -3697,15 +3930,18 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
                    "players": players, "clients": bool(clients), "runClass": lock.get("runClass"),
                    "waitedSeconds": lock.get("waitedSeconds"), "queuePosition": lock.get("queuePosition"),
                    "lockTakenAt": round(lock_taken, 2)}
+        if checks is not None:
+            # A later collect needs the expected names even if the reply lost an entire check.
+            run_row["checks"] = [{"kind": c["kind"], "name": c["name"]} for c in checks]
         L.note_run(run_row)
         r = None
         try:
             _suite_mark(nonce=nonce, studioPid=own, tStart=t_start)
             call = min(timeout + 30, PROBE_CALL_CAP)
-            r = _rbx("play_probe", timeout=call, kind=kind, path=parts, property=property, axis=axis, seconds=seconds,
-                     interval=interval, cmp=op, value=value if kind != "players" else (value or players or 1),
-                     className=class_name, runMode=bool(run_mode), callTimeout=timeout, settle=settle, players=players,
-                     clients=bool(clients), path2=parts2, nonce=nonce, **({"withholdArgs": True} if withhold_args else {}),
+            r = _rbx("play_probe", timeout=call, **fields, runMode=bool(run_mode), callTimeout=timeout,
+                     settle=settle, players=players, clients=bool(clients), path2=parts2, nonce=nonce,
+                     **({"checks": checks} if checks is not None else {}),
+                     **({"withholdArgs": True} if withhold_args else {}),
                      **({"maxWidth": capture_width} if kind == "screenshot" else {}),
                      **({"frameFrom": frames[0], "frameTo": frames[1]} if frames is not None else {}),
                      **({"camera": cam} if cam is not None else {}),
@@ -3735,8 +3971,9 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
                                wait=30.0 if r is not None and not cut_waited else 0.0, own=own)
             released = L.release_play_lock(nonce)
             t_end = time.time()
-            L.note_run(dict(run_row, lockReleasedAt=round(t_end, 2), holdSeconds=round(t_end - lock_taken, 1),
-                            ok=bool(r.get("ok")) if isinstance(r, dict) else None))
+            run_row.update(lockReleasedAt=round(t_end, 2), holdSeconds=round(t_end - lock_taken, 1),
+                           ok=bool(r.get("ok")) if isinstance(r, dict) else None)
+            L.note_run(run_row)
         if isinstance(r.get("cut"), dict) and procs.get("endedByPid"):
             r["cut"].update(stuckPastBound=True, endedByPid=procs["endedByPid"])
             r["cutWarning"] = ("the run's reply was cut by another Studio's test and its test processes %s were still "
@@ -3749,11 +3986,17 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
         r["testWindows"] = window_report
         if not r.get("ok") and r.get("refusedRule") != "play-no-args" and (
                 r.get("refusedRule") in ("play-failed", "timeout", "foreign-result") or r.get("outcomeUnknown")):
-            r = _hook_call(_from_test_logs, L, r, own, t_start, nonce=nonce)
+            r = _hook_call(_from_test_logs, L, r, own, t_start, nonce=nonce, stream=kind == "sample" and seconds > 60)
+        solo_end = (r.get("times") or {}).get("windowEnd") if solo and isinstance(r.get("times"), dict) else None
+        # after a lost reply was read back: a recovered result brings its times too
+        hold = L.hold_split(r.pop("times", None), (r.get("clientWait") or {}).get("waitedSeconds"), lock_taken, t_end)
+        L.note_run(dict(run_row, hold=hold))
+        if checks is not None:
+            r = _checks_answer(r, checks)
         r["run"] = {"nonce": nonce, "lock": {k: lock.get(k) for k in ("waitedSeconds", "heldBy", "broken",
                                                                       "queuePosition", "queuedAhead", "skipped",
                                                                       "runClass", "wentAheadOf", "passedBy")},
-                    "lockReleased": released}
+                    "lockReleased": released, "hold": hold}
         r = _list_cuts(r, bool(clients))
         if clients and plugin_seen[1]:
             # a Studio keeps the plugin it loaded (RB1970): one before 0.17.8 starts the window without its clients and
@@ -3765,7 +4008,10 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
                 r["clientsWarning"] += "; " + r["pluginWarning"]
         if frames is not None:
             r = _frame_report(r, frames, keeper, windows)
-        if kind == "screenshot":
+        if solo:
+            r = SC.answer(r, keeper, device, edit_view, solo_end, sys.modules[__name__])
+            _screenshot_roots(r)
+        elif kind == "screenshot":
             cap = next((c.get("capture") for c in r.get("clients") or [] if isinstance(c, dict) and c.get("capture")), None)
             win = keeper.shot if keeper else None
             owner = (_capture_owner_check(win, keeper, own, L, PORT)
@@ -3807,7 +4053,7 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
                 if not shot.get("ok"):
                     r.update(ok=False, error="play client capture: %s" % shot.get("error"))
             _screenshot_roots(r, win if owner is not None and owner["ok"] else None)
-        if kind == "screenshot" or frames is not None:
+        if (kind == "screenshot" or frames is not None) and not solo:
             # a multiplayer test's client is its own window, never the simulated device (found 2026-11-23, RB1800)
             warn = _device_sim_warning()
             if warn:
@@ -4584,17 +4830,47 @@ def _result_blob_id(nonce):
     return "probe-result-%s" % nonce
 
 
-def _result_from_daemon(nonce):
-    """This run's result as its play server posted it to this daemon in parts (GET /blob), or None: none posted (a
-    plugin without the route), not all parts in yet, or another run's nonce."""
-    if not nonce:
-        return None
+def _probe_blob(bid):
     try:
-        data, _status = _fetch_blob(_result_blob_id(nonce), timeout=5.0)
-        res = json.loads(data.decode("utf-8")) if data else None
-    except Exception:  # noqa: BLE001 - no daemon, no blob, or not JSON: no result by this route
+        data, _status = _fetch_blob(bid, timeout=5.0)
+        return json.loads(data.decode("utf-8")) if data else None
+    except Exception:  # noqa: BLE001 - no daemon, no blob, or not JSON: try the log
         return None
+
+
+def _result_from_daemon(nonce):
+    """Only a finished result carrying this run's nonce can replace a lost reply."""
+    res = _probe_blob(_result_blob_id(nonce)) if nonce else None
     return res if isinstance(res, dict) and res.get("nonce") == nonce else None
+
+
+def _partial_samples(L, out, server, nonce):
+    """Compare complete prefixes. Joining the routes could hide a missing batch or duplicate a reading."""
+    batches = _probe_blob("probe-samples-%s" % nonce) if nonce else None
+    rows, warnings = [], []
+    if isinstance(batches, list):
+        for expected, batch in enumerate(batches, 1):
+            if not isinstance(batch, dict) or batch.get("nonce") != nonce:
+                warnings.append("Sample batch %d has no matching nonce. Check the server log" % expected)
+                break
+            number = batch.get("batch")
+            if type(number) is not int or number != expected:
+                warnings.append("Sample batch gap. Expected batch %d, received %r. Check the server log"
+                                % (expected, number))
+                break
+            samples = batch.get("samples")
+            if not isinstance(samples, list) or not samples or not all(
+                    isinstance(row, dict) and type(row.get("t")) in (int, float) for row in samples):
+                warnings.append("Sample batch %d is unreadable. Check the server log" % expected)
+                break
+            rows.extend(samples)
+    logged = L.samples_from_log(server, nonce, warnings) if server else []
+    if rows or logged:
+        use_log = len(logged) > len(rows)
+        out.update(ok=False, samples=logged if use_log else rows, samplesFrom="log" if use_log else "daemon")
+    if warnings:
+        out["samplesWarning"] = " ".join(warnings)
+    return out
 
 
 def _await_cut(L, r, own, t_start, nonce, deadline, every=2.0):
@@ -4651,35 +4927,44 @@ def _collect_run(which):
         return {"ok": False, "ran": False, "refusedRule": "no-run",
                 "error": "no play probe run %r is recorded for port %d" % (which, PORT)}
     brief = {k: run.get(k) for k in ("nonce", "requestId", "kind", "seconds", "tStart")}
+
+    def collected(out):
+        out = dict(out, collected=True, run=brief)
+        times = out.pop("times", None)
+        if run.get("lockTakenAt") and run.get("lockReleasedAt"):
+            out["run"] = dict(brief, hold=L.hold_split(times, (out.get("clientWait") or {}).get("waitedSeconds"),
+                                                       run["lockTakenAt"], run["lockReleasedAt"]))
+        return _list_cuts(_checks_answer(out, run["checks"]), run.get("clients")) if run.get("checks") else out
+
     if run.get("requestId"):
         got = _late_reply(run["requestId"])
         if got is not None:
             out = _match_nonce(got, run["nonce"])
-            if out.get("ok"):
-                return dict(out, collected=True, run=brief)
+            if out.get("ok") or run.get("checks") and out.get("results"):
+                return collected(out)
             # a late reply that is itself a failure (the session ended first) says less than the run's own log
     posted = _result_from_daemon(run["nonce"])
     if posted is not None:
-        return dict(posted, ok=posted.get("ok") is not False, recovered=True, resultFrom="daemon", collected=True,
-                    run=brief)
+        return collected(dict(posted, ok=posted.get("ok") is not False, recovered=True, resultFrom="daemon"))
     logs = L.test_logs(run.get("own"), run.get("tStart") or 0)
     server = next((x for x in logs if x["role"] == "server"), None)
     res = L.probe_result_from_log(server, run["nonce"])
     if res is not None:
-        return dict(res, ok=res.get("ok") is not False, recovered=True, recoveredFrom=server["file"], collected=True,
-                    run=brief)
+        return collected(dict(res, ok=res.get("ok") is not False, recovered=True, recoveredFrom=server["file"]))
+    stream = run.get("kind") == "sample" and (run.get("seconds") or 0) > 60
     if server and not any(e["event"] == "normalExit" for e in server["events"]):
         alive = [p for p, _s in L.leftover_tests(run.get("own"))]
         if alive:
-            return {"ok": False, "running": True, "run": brief, "testProcesses": alive,
-                    "error": "the run is still playing (its server has not printed a result): collect again later"}
+            out = {"ok": False, "running": True, "run": brief, "testProcesses": alive,
+                   "error": "the run is still playing (its server has not printed a result): collect again later"}
+            return _partial_samples(L, out, server, run["nonce"]) if stream else out
     out = _from_test_logs(L, {"ok": False, "refusedRule": "play-failed",
                               "error": "no reply and no printed result for this run"}, run.get("own"),
-                          run.get("tStart") or 0, run["nonce"])
-    return dict(out, collected=True, run=brief)
+                          run.get("tStart") or 0, run["nonce"], stream=stream)
+    return collected(out)
 
 
-def _from_test_logs(L, r, own, t_start, nonce=None):
+def _from_test_logs(L, r, own, t_start, nonce=None, *, stream=True):
     """A probe that got no result (the session ended first, or SendTestResult timed out: RB1015): read the play test's own
     Studio logs. When the server printed the probe's result (plugin 0.16.6), that result is the answer, marked recovered.
     Otherwise the answer keeps ok:false and carries the Output, errors and client logs gathered up to the end, and when
@@ -4693,8 +4978,9 @@ def _from_test_logs(L, r, own, t_start, nonce=None):
                     lostReply=r.get("error"), nonceChecked=True)
     logs = L.test_logs(own, t_start)
     if not logs:
-        return dict(r, session={"logsFound": 0, "why": "no play-test log of this Studio (-editpid %s) since the probe "
-                                                       "started: run mode writes no separate log, or own is unknown" % own})
+        out = dict(r, session={"logsFound": 0, "why": "no play-test log of this Studio (-editpid %s) since the probe "
+                                                      "started: run mode writes no separate log, or own is unknown" % own})
+        return _partial_samples(L, out, None, nonce) if stream else out
     alive = {p for p, _s in L.leftover_tests(own)} if own else set()
     rep = L.session_report(logs, t_start, alive=alive)
     server = next((x for x in logs if x["role"] == "server"), None)
@@ -4708,10 +4994,8 @@ def _from_test_logs(L, r, own, t_start, nonce=None):
         return out
     srv = rep["server"] or {}
     out = dict(r)
-    streamed = L.samples_from_log(server, nonce)
-    if streamed:
-        # a long sample probe printed its samples as it went (plugin 0.17.7): those up to the end are the answer's
-        out["samples"], out["samplesFrom"] = streamed, "log"
+    if stream:
+        _partial_samples(L, out, server, nonce)
     out.update(logs=srv.get("output") or [], errors=srv.get("errors") or [], session=brief,
                clients=[{"logs": c["output"], "file": c["file"]} for c in rep["clients"]],
                endedEarly=True,
@@ -5031,7 +5315,7 @@ _SCAFFOLD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,40}$")
 
 
 def rbx_script_scaffold(name: str, with_function: bool = False, kind: str = "pair", prompt: str = "favorite") -> dict:
-    "Roblox Studio: scripts from MifBridge's fixed templates, made in one undo recording (Studio's undo reaches the scripts' creation, not their source writes, so rbx_undo right after refuses script-write-not-undoable unless past_script_write true, which removes the made scripts), read back by path and sha256. kind pair (default): a server and client script pair joined by a RemoteEvent (and a RemoteFunction with with_function): ReplicatedStorage.<name>Event, ServerScriptService.<name>Server (RunContext Server) and StarterPlayer.StarterPlayerScripts.<name>Client (a LocalScript); the client fires hello, the server stores it on the remote's LastPayload attribute and acks; rbx_play_probe wait on '@LastPayload' proves the round trip. kind save: ServerScriptService.<name>Store, a ModuleScript of session-locked player saves (each load a session with its own id in the stored Lock; a save lands only over its own lock inside UpdateAsync and answers false otherwise; one write at a time per key, in order; a join waits LOCK_WAIT for another server's lock; a leave closes the profile at once, runs once, and keeps the profile on the server when every save fails, so a rejoin there takes it; flush for BindToClose waits for every save in flight; processReceipt keeps a grant and its receipt record together and answers PurchaseGranted only after the save holding them landed, NotProcessedYet for an absent player; a rewarded video ad's reward is one more receipt there, off until AD_PRODUCT (a developer product id) is set: adAvailable checks the daily cap and the cooldown, both counted in the saved record, then the AdService availability its client read and sent (GetAdAvailabilityNowAsync answers only a client, RB2947), showAd shows the ad from the server and pays nothing, and the receipt's grant and its count land in one save), with <name>Server wiring players, BindToClose, ProcessReceipt, the autosave and ReplicatedStorage.<name>AdRemote, which <name>AdClient asks before its button shows. Its test save slot is for the creator, whose account owns every pass: Store.setTestSlot(userId, on, fresh) writes only its own choice key, read once at the next join, and that session then uses a test key of its own (a new one for each fresh start) so the real save is never read or written, while Store.ownsPass answers false; the creator of a user-owned game, or TEST_SLOT_USERS, may use it. kind filtered_text: player-written text filtered on the server before anyone sees it or it is saved - <name>Text.submit(player, text) checks it is a string of 1 to MAX characters and the cooldown, filters it with the AUTHOR's user id (TextService:FilterStringAsync) and hands GetNonChatStringForBroadcastAsync's string to Text.apply; a filter that fails or errors refuses it, never shows it raw; <name>TextServer wires ReplicatedStorage.<name>TextRemote, and <name>TextClient sends a TextBox tagged <name>Input once on Enter, never per keystroke; its SelfTest runs a stand-in filter (Studio's own returns the text unchanged, RB3083), and rbx_text_filter_audit passes it. kind action: a server-checked action - the client names its target's id over ReplicatedStorage.<name>Remote, <name>Action checks the id names a live tagged target, its Health, reach plus lag allowance from the root to the target's surface, and the cooldown, spent on a miss too; one client hold loop for mouse, E, the gamepad's R2 and tagged buttons. With Action.GRID set (a table answering solid(x, y, z) over CELL-stud cells, for a game whose blocks are parts only where they touch air), the server also walks the line from the head to just inside the target in 0.2-stud steps and refuses a swing that meets another solid cell (no line of sight), or whose grid errors (line of sight unread). kind prompt_once: a favorite or notifications prompt (prompt) shown once per player when the server calls offer: never in the first 3 minutes or while a busy attribute is set, claimed and saved before the client is told, no API call when PlaceId is 0, GetFavoriteAsync in pcall. kind economy: <name>Clock, the one reader of game time (an offset a test moves, freeze for a soak, the daily reset hour and the week's first day), <name>Economy (income per second, timed boosts, offline pay at a share of the rate up to a cap, daily and weekly resets once per crossing; a tick pays income BEFORE the boosts count down, so a boost pays its whole length) and <name>EconomyServer ticking every player; its self-test is a time-warp soak: the clock held at a Sunday 20:00 UTC and stepped 10 s at a time for 8 h on a fake player, earnings against the closed form, each reset exactly once, the countdown-first order shown one tick short, offline pay and its cap. kind scenery: a tiled-texture scenery kit with no uploads - ReplicatedStorage.<name>Textures (pixel data as hex RRGGBBAA, which a build replaces), <name>Scenery (the tag convention: <name>Tex marks a part, <name>Tex=<id> its texture, <name>Top=<id> the top face's, <name>Tile=<studs> the tile; parse, decode, the average colour and an audit that fails a tagged id with no pixel data), <name>SceneryServer painting each part its texture's average colour and warning on missing ids, and <name>SceneryClient making one EditableImage per id and a Texture (Pixelated, StudsPerTileU/V the tile, ColorMapContent from Content.fromObject, RB2111) on every face but the bottom, reporting what it made over <name>SceneryReport. kind warps: rank-gated warps between separate islands - <name>Warps (AREAS and the rank each needs, islands under Workspace.<name>Islands each with an ArrivalPad; the server checks a real destination, a built area, the rank and a cooldown, then lands the character on the pad facing the area; islandGaps measures the sky between every pair of islands from their parts' extents against MIN_GAP 300), <name>WarpServer (the menu's RemoteFunction <name>WarpRemote and a ProximityPrompt on every part tagged <name>Portal with a WarpTo attribute) and <name>WarpClient (a menu that only colours what the player may not use). kind subscription: <name>Subscription, an entitlement that is Roblox's own answer - GetUserSubscriptionStatusAsync in pcall when a player joins, on Players.UserSubscriptionStatusChanged, after a purchase prompt closes and on a timer (RECHECK, or RETRY after a failed read, which is not subscribed); held for the session only and never saved; <name>SubscriptionServer wires it and the one RemoteFunction <name>SubscriptionRemote, over which <name>SubscriptionClient asks the server to prompt (never a subscriber, never after a failed read); SUBSCRIPTION_ID is a placeholder the person fills, and nothing is created or priced. The ad and subscription templates say in their comments which Roblox shapes they assume from documentation. kind analytics: <name>Analytics, the one server module that sends the game's events through AnalyticsService - an onboarding funnel from the ONBOARDING step list (LogOnboardingFunnelStepEvent, each step once per player and only as the next one), grant and spend, the currency's one source and sink functions, which run the caller's change first and send LogEconomyEvent with the ending balance only after it landed (transaction an Enum.AnalyticsEconomyTransactionType item), event for custom events looked up in the declared EVENTS table with up to 3 field values keyed Enum.AnalyticsCustomFieldKeys, and a budget of BUDGET_BASE + BUDGET_PER_PLAYER x players calls a 60 s window whose overflow is dropped and counted - with <name>AnalyticsServer sending the first step on join; its self-test puts a recorder in place of the service, so nothing is sent to Roblox. The limits it is written to (100 steps, 10 currency types, 100 custom event names, 3 custom fields, 120 + 20 x players requests a minute) are Roblox's documented ones as read on 2026-11-22, assumed and not measured; rbx_analytics_audit checks a game's scripts against the same. save, action, prompt_once, economy, scenery, warps, subscription and analytics each write a <name>...SelfTest script that does nothing unless MifBridge's probe marks the run; prove with rbx_play_probe self_test=<name> (the answer's prove line)."
+    "Roblox Studio: scripts from MifBridge's fixed templates, made in one undo recording (Studio's undo reaches the scripts' creation, not their source writes, so rbx_undo right after refuses script-write-not-undoable unless past_script_write true, which removes the made scripts), read back by path and sha256. kind pair (default): a server and client script pair joined by a RemoteEvent (and a RemoteFunction with with_function): ReplicatedStorage.<name>Event, ServerScriptService.<name>Server (RunContext Server) and StarterPlayer.StarterPlayerScripts.<name>Client (a LocalScript); the client fires hello, the server stores it on the remote's LastPayload attribute and acks; rbx_play_probe wait on '@LastPayload' proves the round trip. kind save: ServerScriptService.<name>Store, a ModuleScript of session-locked player saves (each load a session with its own id in the stored Lock; a save lands only over its own lock inside UpdateAsync and answers false otherwise; one write at a time per key, in order; a join waits LOCK_WAIT for another server's lock; a leave closes the profile at once, runs once, and keeps the profile on the server when every save fails, so a rejoin there takes it; flush for BindToClose waits for every save in flight; processReceipt keeps a grant and its receipt record together and answers PurchaseGranted only after the save holding them landed, NotProcessedYet for an absent player; a rewarded video ad's reward is one more receipt there, off until AD_PRODUCT (a developer product id) is set: adAvailable checks the daily cap and the cooldown, both counted in the saved record, then the AdService availability its client read and sent (GetAdAvailabilityNowAsync answers only a client, RB2947), showAd shows the ad from the server and pays nothing, and the receipt's grant and its count land in one save), with <name>Server wiring players, BindToClose, ProcessReceipt, the autosave and ReplicatedStorage.<name>AdRemote, which <name>AdClient asks before its button shows. Its test save slot is for the creator, whose account owns every pass: Store.setTestSlot(userId, on, fresh) writes only its own choice key, read once at the next join, and that session then uses a test key of its own (a new one for each fresh start) so the real save is never read or written, while Store.ownsPass answers false; the creator of a user-owned game, or TEST_SLOT_USERS, may use it. kind filtered_text: player-written text filtered on the server before anyone sees it or it is saved - <name>Text.submit(player, text) checks it is a string of 1 to MAX characters and the cooldown, filters it with the AUTHOR's user id (TextService:FilterStringAsync) and hands GetNonChatStringForBroadcastAsync's string to Text.apply; a filter that fails or errors refuses it, never shows it raw; <name>TextServer wires ReplicatedStorage.<name>TextRemote, and <name>TextClient sends a TextBox tagged <name>Input once on Enter, never per keystroke; its SelfTest runs a stand-in filter (Studio's own returns the text unchanged, RB3083), and rbx_text_filter_audit passes it. kind action: a server-checked action - the client names its target's id over ReplicatedStorage.<name>Remote, <name>Action checks the id names a live tagged target, its Health, reach plus lag allowance from the root to the target's surface, and the cooldown, spent on a miss too; one client hold loop for mouse, E, the gamepad's R2 and tagged buttons. With Action.GRID set (a table answering solid(x, y, z) over CELL-stud cells, for a game whose blocks are parts only where they touch air), the server also walks the line from the head to just inside the target in 0.2-stud steps and refuses a swing that meets another solid cell (no line of sight), or whose grid errors (line of sight unread). kind prompt_once: a favorite or notifications prompt (prompt) shown once per player when the server calls offer: never in the first 3 minutes or while a busy attribute is set, claimed and saved before the client is told, no API call when PlaceId is 0, GetFavoriteAsync in pcall. kind economy: <name>Clock, the one reader of game time (an offset a test moves, freeze for a soak, the daily reset hour and the week's first day), <name>Economy (income per second, timed boosts, offline pay at a share of the rate up to a cap, daily and weekly resets once per crossing; a tick pays income BEFORE the boosts count down, so a boost pays its whole length) and <name>EconomyServer ticking every player; its self-test is a time-warp soak: the clock held at a Sunday 20:00 UTC and stepped 10 s at a time for 8 h on a fake player, earnings against the closed form, each reset exactly once, the countdown-first order shown one tick short, offline pay and its cap. kind scenery: a tiled-texture scenery kit with no uploads - ReplicatedStorage.<name>Textures (pixel data as hex RRGGBBAA, which a build replaces), <name>Scenery (the tag convention: <name>Tex marks a part, <name>Tex=<id> its texture, <name>Top=<id> the top face's, <name>Tile=<studs> the tile; parse, decode, the average colour and an audit that fails a tagged id with no pixel data), <name>SceneryServer painting each part its texture's average colour and warning on missing ids, and <name>SceneryClient making one EditableImage per id and a Texture (Pixelated, StudsPerTileU/V the tile, ColorMapContent from Content.fromObject, RB2111) on every face but the bottom, reporting what it made over <name>SceneryReport. kind warps: rank-gated warps between separate islands - <name>Warps (AREAS and the rank each needs, islands under Workspace.<name>Islands each with an ArrivalPad; the server checks a real destination, a built area, the rank and a cooldown, then lands the character on the pad facing the area; islandGaps measures the sky between every pair of islands from their parts' extents against MIN_GAP 300), <name>WarpServer (the menu's RemoteFunction <name>WarpRemote and a ProximityPrompt on every part tagged <name>Portal with a WarpTo attribute) and <name>WarpClient (a menu that only colours what the player may not use). kind subscription: <name>Subscription, an entitlement that is Roblox's own answer - GetUserSubscriptionStatusAsync in pcall when a player joins, on Players.UserSubscriptionStatusChanged, after a purchase prompt closes and on a timer (RECHECK, or RETRY after a failed read, which is not subscribed); held for the session only and never saved; <name>SubscriptionServer wires it and the one RemoteFunction <name>SubscriptionRemote, over which <name>SubscriptionClient asks the server to prompt (never a subscriber, never after a failed read); SUBSCRIPTION_ID is a placeholder the person fills, and nothing is created or priced. The ad and subscription templates say in their comments which Roblox shapes they assume from documentation. kind analytics: <name>Analytics, the one server module that sends the game's events through AnalyticsService - an onboarding funnel from the ONBOARDING step list (LogOnboardingFunnelStepEvent, each step once per player and only as the next one), grant and spend, the currency's one source and sink functions, which run the caller's change first and send LogEconomyEvent with the ending balance only after it landed (transaction an Enum.AnalyticsEconomyTransactionType item), event for custom events looked up in the declared EVENTS table with up to 3 field values keyed Enum.AnalyticsCustomFieldKeys, and a budget of BUDGET_BASE + BUDGET_PER_PLAYER x players calls a 60 s window whose overflow is dropped and counted - with <name>AnalyticsServer sending the first step on join; its self-test puts a recorder in place of the service, so nothing is sent to Roblox. The limits it is written to (100 steps, 10 currency types, 100 custom event names, 3 custom fields, 120 + 20 x players requests a minute) are Roblox's documented ones as read on 2026-11-22, assumed and not measured; rbx_analytics_audit checks a game's scripts against the same. save, action, prompt_once, economy, scenery, warps, subscription, analytics, filtered_text and config each write a <name>...SelfTest script that does nothing unless MifBridge's probe marks the run; prove with rbx_play_probe self_test=<name> (the answer's prove line). For kind config, <name>Config reads Roblox experience configs through ConfigService on the server. Fill DEFAULTS with a number, string or boolean for each key. load() tries three times with growing pauses and refreshes on UpdateAvailable. get(key) returns immediately from the last good snapshot or the typed default. changed(key, callback) returns a connection with Disconnect. status() reports each source, the last successful read time and failures. <name>ConfigServer prints the fallback keys once. <name>ConfigSelfTest uses a recorder and then tries SetTestingValue, get and ClearTestingValue in Studio. A refusal is reported as not measured and fails the case. No config value is sent to a client. This template has not been run in live Studio."
     if not isinstance(name, str) or not _SCAFFOLD_NAME.match(name):
         return {"ok": False, "ran": False, "error": "name is letters, digits and _, starting with a letter"}
     if kind != "pair":
@@ -5343,8 +5627,35 @@ def _device_sim_warning():
             "that device (RB1444, RB1800): %s" % (dev, DEVICE_SIM_CLIENT_VIEW["clientViewNote"]))
 
 
+def _solo_ready():
+    """(the simulated device or None, the edit viewport under it, None), or a refusal: Studio's window must be readable
+    before a solo play test is started for its picture."""
+    pid = _own_studio_pid()
+    if not pid:
+        return None, None, {"ok": False, "ran": False, "error": "the connected Studio's process is not known, so its window "
+                                                                "cannot be read. Nothing was started"}
+    why = _hidden_window_error(pid)
+    from mif_roblox import launch as L
+    if not why:
+        state = L.WINDOW_STATE(pid) or {}
+        why = "Studio's window is minimized: it draws nothing to read" if state.get("iconic") else None
+    if why:
+        return None, None, {"ok": False, "ran": False, "pid": pid, "error": "%s. Nothing was started" % why}
+    g = rbx_call("StudioDeviceSimulatorService", "GetDeviceAsync", timeout=30)
+    if not g.get("ok"):
+        return None, None, dict(g, ran=False, error="the device simulator could not be read: %s" % g.get("error"))
+    dev = g.get("value") if isinstance(g.get("value"), str) and g.get("value") not in ("", "default") else None
+    v = rbx_get_props("Workspace.CurrentCamera", ["ViewportSize"])
+    size = (v.get("values") or {}).get("ViewportSize") if v.get("ok") else None
+    size = [size["x"], size["y"]] if isinstance(size, dict) and {"x", "y"} <= set(size) else None
+    if dev and size is None:
+        return None, None, {"ok": False, "ran": False, "error": "the edit viewport's size could not be read, so the client "
+                                                                "could not be checked against %s: %s" % (dev, v.get("error"))}
+    return dev, size, None
+
+
 def rbx_device_sim(action: str, device: str = None, width: int = None, height: int = None, verify: bool = True) -> dict:
-    "Roblox Studio: the device simulator - list devices, set a device, set a resolution (a device must be set first: Studio refuses otherwise), or stop (restore). It changes Studio's own viewport, and a SOLO play test started under it runs its client as that device (RB1800); a multiplayer test's client is not sized: it is its own test window at that window's size (RB1444, RB1800; StudioTestService:ExecuteMultiplayerTestAsync takes only a player count and test args, so a plugin cannot give its client a device). rbx_play_probe always runs a multiplayer test for kind screenshot and frame_times, so its client view is never the simulated device: set and resolution answer playProbeClientSized false and soloPlayClientSized true with clientViewNote, and rbx_play_probe adds deviceSimWarning when it runs one under a set device. With verify, each is read back through the simulator's own getters: GetDeviceAsync for set and stop (stop reads 'default'), GetResolutionAsync for a resolution. Orientation, pixel density and scaling mode are rbx_device_state's."
+    "Roblox Studio: the device simulator - list devices, set a device, set a resolution (a device must be set first: Studio refuses otherwise), or stop (restore). It changes Studio's own viewport, and a SOLO play test started under it runs its client as that device (RB1800); a multiplayer test's client is not sized: it is its own test window at that window's size (RB1444, RB1800; StudioTestService:ExecuteMultiplayerTestAsync takes only a player count and test args, so a plugin cannot give its client a device). rbx_play_probe runs a multiplayer test for kind screenshot and frame_times unless its solo is true (kind screenshot, the simulated device's picture), so without solo its client view is not the simulated device: set and resolution answer playProbeClientSized false and soloPlayClientSized true with clientViewNote, and rbx_play_probe adds deviceSimWarning when it runs one under a set device. With verify, each is read back through the simulator's own getters: GetDeviceAsync for set and stop (stop reads 'default'), GetResolutionAsync for a resolution. Orientation, pixel density and scaling mode are rbx_device_state's."
     if action not in ("list", "set", "resolution", "stop"):
         return {"ok": False, "ran": False, "error": "action is list, set, resolution or stop"}
     svc = "StudioDeviceSimulatorService"
@@ -5394,8 +5705,9 @@ MEASURED_VERTEX_FAILURE = 57397
 
 @_reports
 def rbx_mesh_preview(vertices: list, triangles: list, name: str = "MifMesh", parent: Any = "Workspace.MifScratch",
-                     position: list = None, corner_uvs: list = None, corner_normals: list = None) -> dict:
-    "Roblox Studio: show a mesh without uploading it - vertices (flat x,y,z list in studs) and triangles (flat 0-based vertex indices, 3 per face) become an EditableMesh and a MeshPart made from it (CreateMeshPartAsync with the mesh as Content), under parent. Read back: the face and vertex counts in Studio and the part's MeshSize against the vertices' own bounding box. At most 20,000 triangles, Roblox's limit for one mesh. Nothing is uploaded or saved; the mesh lives in this session."
+                     position: list = None, corner_uvs: list = None, corner_normals: list = None, bones: list = None,
+                     weights: list = None) -> dict:
+    "Roblox Studio: show a mesh without uploading it - vertices (flat x,y,z list in studs) and triangles (flat 0-based vertex indices, 3 per face) become an EditableMesh and a MeshPart made from it (CreateMeshPartAsync with the mesh as Content), under parent. Read back: the face and vertex counts in Studio and the part's MeshSize against the vertices' own bounding box. At most 20,000 triangles, Roblox's limit for one mesh. bones and weights (together, plugin 0.17.26) make it a skinned mesh: bones is [{name, parent (another bone's name, left out for a root), cframe (12 numbers) or position [x, y, z]}], the bind pose in the vertices' own space; weights is one [[bone name, weight], ...] per vertex, 1 to 4 bones whose weights are above 0 and add up to 1. They go into the EditableMesh before the part is made, every vertex's weights are read back, and Bone instances of the same names are put under the part for posing with Bone.Transform; whether the surface follows them in Edit is not measured (skin.surfaceFollowsBones says so). Nothing is uploaded or saved; the mesh lives in this session."
     if not isinstance(vertices, list) or len(vertices) % 3 or not vertices or not all(V._num(x) for x in vertices):
         return {"ok": False, "ran": False, "error": "vertices is a flat list of finite numbers, x y z per vertex"}
     n = len(vertices) // 3
@@ -5426,6 +5738,9 @@ def rbx_mesh_preview(vertices: list, triangles: list, name: str = "MifMesh", par
     centred = [vertices[i] - c[i % 3] for i in range(len(vertices))]
     if position is None:
         position = c
+    skin, err = _skin(bones, weights, n, c)
+    if err:
+        return err
     nf = len(triangles) // 3
     for nm, arr, per in (("corner_uvs", corner_uvs, 6), ("corner_normals", corner_normals, 9)):
         if arr is not None and (not isinstance(arr, list) or len(arr) != nf * per or not all(V._num(x) for x in arr)):
@@ -5436,6 +5751,16 @@ def rbx_mesh_preview(vertices: list, triangles: list, name: str = "MifMesh", par
         extra["cornerUVs"] = corner_uvs
     if corner_normals is not None:
         extra["cornerNormals"] = corner_normals
+    if skin:
+        # an older plugin would build the mesh and say nothing of the bones it ignored
+        have, older, bad = _plugin_older(SKIN_PLUGIN)
+        if bad:
+            return bad
+        if older:
+            return {"ok": False, "ran": False, "refusedRule": "plugin-version", "plugin": have,
+                    "error": "bones and weights need the Studio plugin %s or newer; the connected one is %s. Nothing was sent"
+                             % (".".join(map(str, SKIN_PLUGIN)), have)}
+        extra.update(skin)
     build = dict(parent=pparts, name=name, vertices=centred, triangles=triangles, position=position, **extra)
     r = _rbx("mesh_build", timeout=120, **build)
     made_scratch = False
@@ -5465,9 +5790,111 @@ def rbx_mesh_preview(vertices: list, triangles: list, name: str = "MifMesh", par
            # Whether a MeshPart made from an EditableMesh survives a place save is not measured (saves are not done
            # tonight): until it is, the answer says it may not.
            "persistent": False, "requestId": r.get("requestId"), "madeScratchFolder": made_scratch}
+    if skin:
+        got, more = _skin_problems(r.get("skin"), skin)
+        problems += more
+        out.update(ok=not problems, verified=not problems, skin=got)
     if problems:
         out["error"] = "; ".join(problems)
     return out
+
+
+SKIN_PLUGIN = (0, 17, 26)
+MAX_BONES_PER_VERTEX = 4
+
+
+def _skin(bones, weights, n, centre):
+    """({"bones", "weights"} as the plugin takes them, None), (None, None) for a plain mesh, or (None, the refusal). The
+    vertices are sent about their own centre, so the bind poses move with them."""
+    if bones is None and weights is None:
+        return None, None
+
+    def no(why, **kw):
+        return None, dict({"ok": False, "ran": False, "refusedRule": "skin", "error": why}, **kw)
+    if not isinstance(bones, list) or not bones or not isinstance(weights, list):
+        return no("a skinned preview takes both bones and weights")
+    rows = {}
+    for i, b in enumerate(bones):
+        if not isinstance(b, dict) or not isinstance(b.get("name"), str) or not 0 < len(b["name"]) <= 100:
+            return no("bones[%d] needs a name of 1-100 characters" % i)
+        if set(b) - {"name", "parent", "cframe", "position"}:
+            return no("bones[%d] takes name, parent, cframe or position; got %s" % (i, sorted(b)))
+        if b["name"] in rows:
+            return no("two bones are named %r: the weights name a bone, so each name is used once" % b["name"])
+        cf, pos = b.get("cframe"), b.get("position")
+        if (cf is None) == (pos is None):
+            return no("bone %r needs cframe (12 numbers) or position [x, y, z], one" % b["name"])
+        if pos is not None:
+            if not _vec3(pos):
+                return no("bone %r: position is [x, y, z]" % b["name"])
+            cf = list(pos) + [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        if not isinstance(cf, list) or len(cf) != 12 or not all(V._num(x) for x in cf):
+            return no("bone %r: cframe is 12 finite numbers, the position and the rotation's three rows" % b["name"])
+        r = [cf[3:6], cf[6:9], cf[9:12]]
+        if any(abs(sum(r[x][k] * r[y][k] for k in range(3)) - (x == y)) > 1e-3 for x in range(3) for y in range(3)):
+            return no("bone %r: the cframe's rotation is not a rotation (its rows are not at right angles and of length 1)"
+                      % b["name"])
+        rows[b["name"]] = {"parent": b.get("parent"), "cframe": [cf[k] - centre[k] for k in range(3)] + list(cf[3:])}
+    order, index = [], {}
+    left = list(rows)
+    while left:
+        ready = [x for x in left if rows[x]["parent"] is None or rows[x]["parent"] in index]
+        if not ready:
+            bad = [x for x in left if rows[x]["parent"] not in rows]
+            return no("bone %r names a parent %r that is not in bones" % (bad[0], rows[bad[0]]["parent"]) if bad else
+                      "the bones' parents go in a circle: %s" % ", ".join(sorted(left)[:6]))
+        for x in ready:
+            order.append(x)
+            index[x] = len(order)
+        left = [x for x in left if x not in index]
+    wire = []
+    for x in order:
+        cf, par = rows[x]["cframe"], rows[x]["parent"]
+        wire.append({"name": x, "parent": index[par] if par is not None else 0, "cframe": cf,
+                     "localCframe": _cf_local(rows[par]["cframe"], cf) if par is not None else cf})
+    if len(weights) != n:
+        return no("weights has %d rows for %d vertices: one per vertex" % (len(weights), n))
+    out = []
+    for i, w in enumerate(weights):
+        if not isinstance(w, list) or not 1 <= len(w) <= MAX_BONES_PER_VERTEX:
+            return no("weights[%d] is 1 to %d [bone name, weight] pairs" % (i, MAX_BONES_PER_VERTEX))
+        flat, seen = [], set()
+        for p in w:
+            if not isinstance(p, (list, tuple)) or len(p) != 2 or not isinstance(p[0], str) or p[0] not in index:
+                return no("weights[%d]: %r is not a [bone name, weight] pair of a bone in bones" % (i, p))
+            if not V._num(p[1]) or not 0 < p[1] <= 1 or p[0] in seen:
+                return no("weights[%d]: each bone is named once with a weight above 0 and at most 1" % i)
+            seen.add(p[0])
+            flat += [index[p[0]], p[1]]
+        if abs(sum(flat[1::2]) - 1) > 1e-2:
+            return no("weights[%d] adds up to %.4f, not 1: normalize them first" % (i, sum(flat[1::2])))
+        out.append(flat)
+    return {"bones": wire, "weights": out}, None
+
+
+def _cf_local(parent, child):
+    """child in parent's space (12-number CFrames: position, then the rotation's three rows)."""
+    pr, cr = [parent[3:6], parent[6:9], parent[9:12]], [child[3:6], child[6:9], child[9:12]]
+    d = [child[k] - parent[k] for k in range(3)]
+    return [sum(pr[k][x] * d[k] for k in range(3)) for x in range(3)] + [
+        sum(pr[k][x] * cr[k][y] for k in range(3)) for x in range(3) for y in range(3)]
+
+
+def _skin_problems(got, sent):
+    """(the answer's skin block, what is wrong with it) from the plugin's read back."""
+    if not isinstance(got, dict):
+        return None, ["the plugin answered nothing about the bones and weights it was sent"]
+    problems, nb = [], len(sent["bones"])
+    if got.get("bones") != nb:
+        problems.append("the mesh holds %s bones, %d were sent" % (got.get("bones"), nb))
+    if got.get("boneInstances") != nb:
+        problems.append("%s Bone instances are under the part, not %d" % (got.get("boneInstances"), nb))
+    if got.get("wrongParents"):
+        problems.append("%s bones have another parent than sent" % got["wrongParents"])
+    if got.get("weighted") != len(sent["weights"]) or got.get("wrongVertices"):
+        problems.append("%s of %d vertices were weighted and %s read back other weights (first: vertex %s)" % (
+            got.get("weighted"), len(sent["weights"]), got.get("wrongVertices"), got.get("firstWrong")))
+    return dict(got, surfaceFollowsBones="not measured: set a bone's Transform and look at a picture"), problems
 
 
 def rbx_image_preview(file: str = None, width: int = None, height: int = None, rgba_base64: str = None,
@@ -7047,6 +7474,10 @@ from mif_roblox.domain_journal import *  # noqa: E402,F401,F403 - change control
 from mif_roblox.domain_build import *  # noqa: E402,F401,F403 - larger builders: ragdolls, vehicles, user rigs, erosion, symbol renames
 from mif_roblox.domain_playtest import *  # noqa: E402,F401,F403 - play-test depth: stand-in bots and the teleport failure path
 from mif_roblox.domain_cloud2 import *  # noqa: E402,F401,F403 - Open Cloud reads with the person's key: data store backups and shapes, ordered stores, developer products, a cataloged GET
+from mif_roblox.domain_analytics import *  # noqa: E402,F401,F403 - Open Cloud metrics, dimensions and benchmarks
+from mif_roblox.domain_livelogs import *  # noqa: E402,F401,F403 - published experience errors and a post-publish watch
+from mif_roblox.domain_config import *  # noqa: E402,F401,F403 - Open Cloud experience configs, drafts and revisions
+from mif_roblox.domain_versions import *  # noqa: E402,F401,F403 - place version history, contributors and rollback copies
 from mif_roblox.domain_audit2 import *  # noqa: E402,F401,F403 - structural place audits: collisions, lights, unions, tools, prompts, attributes, counts, spawns, debug leftovers
 from mif_roblox.domain_setup import *  # noqa: E402,F401,F403 - cross-checks: badge and pass ids against the experience, a place's size, an FBX against its MeshParts
 from mif_roblox.domain_audit3 import *  # noqa: E402,F401,F403 - static reads of receipts, data store keys, teleports, leaderstats, screens and inputs
@@ -7059,7 +7490,8 @@ PACK = {
     "title": "Roblox Studio",
     "description": "Drive a live Roblox Studio through typed, read-back calls generated from Studio's own API dump: the "
                    "instance tree, create, clone, destroy, reparent, properties, selection, undo groups, script source and "
-                   "the Output. Needs the MifBridge Studio plugin, connected to the local daemon.",
+                   "the Output. Needs the MifBridge Studio plugin, connected to the local daemon. Open Cloud analytics "
+                   "reads experience metrics, daily users, retention, dimension values and benchmarks without Studio.",
     "backend": "roblox",
     "tools": sorted(TOOLS),
     "rules": [

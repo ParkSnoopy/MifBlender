@@ -21,7 +21,7 @@ Each chapter ends with a checklist and a prompt that works. Chapter 3, *The rule
 - Call `bl_status` first, then `bl_scene_info` and `bl_list_objects`: read what is there before you write.
 - `bl_describe_op` gives an op's real parameters. Never guess a parameter name or shape; `mif_help` gives a tool's traps before a destructive step new to you, or after a refusal you do not understand.
 - Read back after every write. Each tool answers with what it read from the scene; compare that with what was asked (`bl_object_info` for an object), and report what Blender returned, not what you asked for.
-- Render to check before you say it looks right: `bl_render_still` (or `bl_render_viewport`, `bl_capture_views` for several angles), and look at close-ups as well as the whole frame.
+- Look before you say it looks right: `bl_look` shows the scene from up to four sides, framed and lit for you, an object's name gives a close-up, `{at, across, from}` any spot, `frames` the animation; `run_python` takes the same words as `look`. `bl_render_still` is the picture through the camera.
 - Prefer these typed tools to `run_python`. A mistake is one undo step: `bl_undo`.
 - Batch the steps you already know. Several calls that do not wait on each other's answers (a run of modifiers, materials or transforms) go in one `bl_batch`: one round trip instead of one per step, and one undo step for all of them. It stops at the first failure and names what applied, failed and was skipped; read its `results` as you would each call's reply. A step whose input is an earlier step's answer stays a call of its own.
 
@@ -55,7 +55,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_particles_to_mesh`: Make a Blender particle system's state at the current frame into a new mesh
 - `bl_points_inside`: Count points
 - `bl_pose_coverage`: Where a Blender body shows through a garment per frame
-- `bl_push_out_for_poses`: Push a Blender garment's rest vertices out along their normals where the body ...
+- `bl_push_out_for_poses`: Push a Blender garment's rest vertices out where the body shows through in any ...
 - `bl_recipe_fit_outfit`: Fit a bought garment onto a body in one call, check it in test poses, and refuse
 - `bl_refine_hands`: Slim a MetaHuman body's chunky fingers and thumb against a measured reference ...
 - `bl_rig_audit`: Audit a Blender armature for what breaks a mirrored pose, a bind or an export

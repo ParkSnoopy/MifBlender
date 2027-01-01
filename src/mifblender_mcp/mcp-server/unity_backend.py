@@ -334,7 +334,7 @@ def _raw(port, endpoint, body=None, rid=None, read_timeout=5.0, connect_timeout=
         who = _CRED.listener_check(int(port))
         if not who.get("ok"):
             return "wrong_listener", {"pid": who.get("pid"), "reason": who.get("reason")}, {}
-    tokens = [TOKEN] if TOKEN is not None else (_CRED.bridge_tokens()[0] if _CRED is not None else ["dev"])
+    tokens = ["dev" if TOKEN is None else TOKEN] if _CRED is None else _CRED.bridge_tokens()[0] if TOKEN is None else _CRED.named_tokens(TOKEN)
     last = _TOKEN_OK.get(port)
     if last in tokens:
         tokens = [last] + [t for t in tokens if t != last]
@@ -1389,12 +1389,12 @@ def uy_volume_set(target: dict, component: str, values: dict = None, add: bool =
 
 
 def uy_bake_lighting(action: str, lightmapper: str = None) -> dict:
-    "Start, cancel or clear a lightmap bake of the active scene (clear: its baked data and lighting data asset; clearCache: the GI cache, full mode only). A bake runs in the background: poll uy_bake_status. An untitled scene is refused, because a bake writes beside the scene."
+    "Start, cancel or clear a lightmap bake of the active scene; probes bakes only URP's Adaptive Probe Volumes (clear: its baked data and lighting data asset; clearCache: the GI cache, full mode only). A bake runs in the background: poll uy_bake_status. An untitled scene is refused, because a bake writes beside the scene."
     return _unity("bake_lighting", action=action, lightmapper=lightmapper)
 
 
 def uy_bake_status() -> dict:
-    "Whether a bake is running, and what the active scene's last bake left. Read only."
+    "Whether a bake is running, and what the active scene's last bake left, loaded probe cells included. Read only."
     return _unity("bake_status")
 
 
@@ -2677,6 +2677,12 @@ def uy_model_extract(target: dict, folder: str, materials: bool = None, textures
     "Extract a model's embedded materials (and textures) into a scratch folder as editable files; the slots are remapped to them. Nothing to extract fails."
     return _unity("model_extract", target=target, folder=folder, materials=materials, textures=textures)
 
+
+def uy_model_meshes_save(target: dict, folder: str) -> dict:
+    "Save a copy of each mesh a model's import made as its own readable text .asset in a scratch folder, with its place in the model, material names and bones. The model is not touched. Needs Force Text serialization."
+    return _unity("model_meshes_save", target=target, folder=folder)
+
+
 def uy_undo(steps: int = None) -> dict:
     "Undo the editor's last undo groups, one step at a time, each named. In scratch mode only the bridge's own groups: a person's step is redone back at once and refused. Nothing to undo answers nothingToUndo."
     return _unity("undo", steps=steps)
@@ -3808,7 +3814,8 @@ def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) ->
 
 
 def mif_send_unity_to_blender(source: str, project: str = None, objects: list[str] = None, collection: str = None,
-                              cameras_and_lights: bool = None, inactive: bool = None, preview: bool = None) -> dict:
+                              cameras_and_lights: bool = None, inactive: bool = None, preview: bool = None,
+                              animations: bool = None) -> dict:
     "Unity to Blender in one call, from the project's saved files, no Unity running: a scene, prefab or model comes in with its meshes as linked copies, materials with textures, cameras and lights where Unity has them. Names what did not carry. See mif_help."
     from mif_unity_to_blender import send
     if project is None and isinstance(source, str) and not os.path.isabs(source):
@@ -3818,7 +3825,8 @@ def mif_send_unity_to_blender(source: str, project: str = None, objects: list[st
                                           "or a full path. NOTHING was placed." % source}
         project = where["project"]
     return send(BLENDER, source, project=project, objects=objects, collection=collection,
-                cameras_and_lights=cameras_and_lights is not False, inactive=bool(inactive), preview=bool(preview))
+                cameras_and_lights=cameras_and_lights is not False, inactive=bool(inactive), preview=bool(preview),
+                animations=bool(animations))
 
 
 # ------------------------------------------------------------------ 1.5 growth, batch B: pixels, fonts, asset scans, .unitypackage export, lines, trails, particle play state

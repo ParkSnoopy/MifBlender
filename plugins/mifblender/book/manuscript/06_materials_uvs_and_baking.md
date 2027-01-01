@@ -24,6 +24,8 @@ For a metal prop that has seen use, start with `bl_bake_worn_metal`, one call pe
 
 For the same wear on a live material, with no maps, `bl_set_material_properties` takes `weathering` with `edgeWear` style `chips`.
 
+**Painting on the surface.** From 1.5.9 `bl_paint_texture` sets strokes on the mesh itself, with a radius in centimeters, so one stroke keeps its width across a UV seam and writes color, roughness, metallic and height together. Its layers can stay in one file and be changed later. `look` starts you from painted steel, chrome, worn wood, rubber, concrete or cloth.
+
 ## How a material is put together
 
 A material in Blender is a small node graph. Its colors and its roughness live on the inputs of a shader node. The material tools set those inputs by name, wire textures into them, and report what they wired. For a custom graph you add the node tools from Chapter 10.
@@ -151,6 +153,8 @@ Both UV test suites have a passing record on every tested build, 5.3.0 included.
 **Packing.** `bl_uv_pack` with `stack_identical` copies one loose part's UVs onto every part that is the same piece and packs them on one place (30 identical cubes: fill 0.47 to 0.65). `margin_px` with `texture_size` is the margin in pixels. It takes `hidden_faces`, so a layout made another way can be packed with its hidden faces shrunk first: on a 4 by 4 by 0.5 m platform the underside held 40 percent of a plain pack's UV area, and with `downFacing` the visible faces went from 126.28 to 199.04 px/m at 1024 while the underside kept 0.06 percent. Every reply counts `zeroAreaUvFaces`, and every pack answers its fill and density. `bl_uv_unwrap` with `repack` runs the same options in the same call, and a repack that `bl_uv_pack` refuses undoes the unwrap. `bl_set_uv_layer` takes `duplicate` (the start of a lightmap channel) and `remove` by name. `objects` packs several meshes into one layout, each keeping its own object, so parts that share one texture need no join. `stack_mirrored` lays a part and its mirror image on one place, and `merge_small_islands` lays every island under a share of the mesh's area on one place, so small greebles share texels.
 
 **Packing, 1.5.6.** A pack that never returns used to hang the session. `pack_timeout` (5 to 600 seconds) packs in a second Blender on a copy of the mesh and stops it after that long; the pack is refused naming the object, and this Blender keeps answering with its UVs as they were. It takes one object, not `objects`. `bl_uv_unwrap` takes `objects` too, for the same unwrap on each in one call with a short row per object. `pack_fill` now brings every island to one texel density before it packs, as it always said it did. Both tools name a hidden object's flag instead of failing in edit mode, and name an object in an excluded collection; `include_excluded` true includes it for the call and excludes it again after.
+
+**Packing, 1.5.9.** With no margin given, `bl_uv_unwrap` and `bl_uv_pack` now leave less space between islands, about 8 pixels at 2048 where a pack left 45. In a test on eight meshes the middle one's unwrap filled 55 percent of the tile instead of 36, and a pack after it 82 instead of 54. A margin you give works as before. If your maps need wide borders for small mip levels, name one.
 
 ## Baking
 

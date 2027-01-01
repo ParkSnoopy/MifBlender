@@ -14,6 +14,10 @@ can be handed is a module of ordinary table types, which any analyzer reads, one
 The module returns typed values (game, workspace, script, Instance) that a one-line prefix binds over the script's
 untyped globals, and a canary the caller reads to prove the typed pass worked on that script.
 
+Both passes also declare the classes named in the script's annotations. These are local type aliases, separate from
+the values above. A class-valued property gets one more level of members, then any, so a cut cannot invent a
+missing member. The script's own type aliases take precedence.
+
 Measured on that build, and the reason for each choice here:
   - a key a sealed table type lacks is reported in strict mode only, by either solver: the typed pass is strict;
   - every class and every node of a place in one module answers "Code is too complex to typecheck", and 100 siblings
@@ -61,13 +65,15 @@ def _key(name):
     return '["%s"]' % name.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def member_type(row):
+def member_type(row, property_class=None, signal="Sig"):
     """One catalog row [kind, type, read, write, tags, params] as a Luau type."""
     kind, typ, params = row[0], row[1], row[5]
     if kind == "P":
+        if property_class and isinstance(typ, str) and typ.startswith("Class."):
+            return property_class(typ[6:])
         return _prim(typ) or "any"
     if kind == "E":
-        return "Sig"
+        return signal
     if kind != "F":
         return "any"
     args = ["self: any"]
@@ -87,6 +93,119 @@ def member_type(row):
     else:
         ret = (_prim(typ) or "any")
     return "(%s) -> %s" % (", ".join(args), ret)
+
+
+def _class_fields(members, words, skip=(), property_class=None, signal="Sig"):
+    return ["%s: %s" % (n, member_type(row, property_class, signal)) for n, (_o, row) in sorted(members.items())
+            if n in words and n != "Parent" and n not in skip and n not in KEYWORDS and _IDENT.match(n)]
+
+
+# .luaurc declares values. A type of the same name still needs a declaration in the script.
+VALUE_TYPES = frozenset(("Vector3", "CFrame", "Color3", "UDim2", "RBXScriptSignal", "RBXScriptConnection"))
+
+
+def annotation_names(source):
+    """(type names, qualified enum token triples, first code position). Keep the leading mode comments in place."""
+    from mif_roblox import save_audit
+    if ":" not in source and "type" not in source:
+        return set(), [], 0
+    toks = save_audit.tokenize(source)
+    # A string can itself contain a colon, a type name or a closing bracket.
+    words = [t.text if t.kind != "str" else '"' for t in toks] + ["", "", ""]
+    names, own, enums = set(), set(), []
+    size = len(toks)
+
+    def read_type(i):
+        # Follow a single type, including its nested fields, generic arguments and function signature.
+        depth = 0
+        while i < size:
+            w = words[i]
+            if w == "typeof" and words[i + 1] == "(":
+                # The argument is an expression. Its names belong to the value namespace.
+                i += 2
+                parens = 1
+                while i < size and parens:
+                    parens += (words[i] == "(") - (words[i] == ")")
+                    i += 1
+            elif w in ("(", "{", "[", "<"):
+                depth += 1
+                i += 1
+            elif w in (")", "}", "]", ">"):
+                if not depth:
+                    break
+                depth -= 1
+                i += 1
+            elif w == "Enum" and words[i + 1] == "." and i + 2 < size and toks[i + 2].kind == "name":
+                enums.append(toks[i:i + 3])
+                i += 3
+            else:
+                if toks[i].kind == "name" and words[i - 1] != "." and words[i + 1] not in (".", ":"):
+                    names.add(w)
+                i += 1
+            if not depth and w not in ("|", "&", "->", "...", ".") and words[i] not in (
+                    "?", "|", "&", "->", "<", ".", "..."):
+                break
+        return i
+
+    i = 0
+    while i < size:
+        w = words[i]
+        if w == "type" and i + 1 < size and toks[i + 1].kind == "name" and words[i + 2] in ("=", "<"):
+            own.add(words[i + 1])
+            i += 2
+            if words[i] == "<":
+                i = read_type(i)
+            if words[i] == "=":
+                i = read_type(i + 1)
+        elif w in (":", "::"):
+            # A method call or definition has the same colon as a parameter annotation.
+            if w == ":" and i + 1 < size and toks[i + 1].kind == "name" and words[i + 1] != "typeof" \
+                    and words[i + 2] in ("(", "{", '"'):
+                i += 1
+            else:
+                i = read_type(i + 1)
+        else:
+            if w == "local" and words[i + 1] == "Enum":
+                own.add("Enum")
+            i += 1
+    return names - own, [] if "Enum" in own else enums, toks[0].pos if toks else 0
+
+
+def annotation_types(source, scan, catalog):
+    """(one-line declarations, analyzer copy, insertion position) for the types this script uses."""
+    names, enums, start = scan
+    if not names and not enums:
+        return "", source, start
+    words = set(_WORD.findall(source))
+
+    def shape(cls, child=None):
+        fields = _class_fields(catalog.members_of(cls), words, property_class=child, signal=SIGNAL)
+        return "{ %s }" % ", ".join(["Parent: any"] + fields)
+
+    def child(typ):
+        cls = typ.rstrip("?")
+        if cls not in catalog.classes or cls == "Instance":
+            return "any"
+        return shape(cls) + ("?" if typ.endswith("?") else "")
+
+    declarations = []
+    for name in sorted(names):
+        if name in catalog.classes and _IDENT.match(name) and name not in KEYWORDS:
+            declarations.append("type %s = %s; " % (name, shape(name, child)))
+        elif name in VALUE_TYPES:
+            declarations.append("type %s = any; " % name)
+
+    # Enum.X is an imported type in Luau. A local alias cannot have a dotted name. Replace only a known enum in
+    # type position, keeping the width, comments and line breaks, and leave Enum.X values alone.
+    if enums:
+        chars = list(source)
+        for head, dot, item in enums:
+            if item.text in catalog.enums:
+                chars[head.pos:head.end] = "any "
+                chars[dot.pos:dot.end] = " "
+                chars[item.pos:item.end] = " " * (item.end - item.pos)
+        source = "".join(chars)
+    return "".join(declarations), source, start
 
 
 def literal_calls(source, call, known):
@@ -172,8 +291,7 @@ class Place:
             return name in words if _IDENT.match(name) else name in source
 
         def class_fields(cls, skip=()):
-            return ["%s: %s" % (n, member_type(row)) for n, (_o, row) in sorted(self.members(cls).items())
-                    if n in words and n != "Parent" and n not in skip and n not in KEYWORDS and _IDENT.match(n)]
+            return _class_fields(self.members(cls), words, skip)
 
         def node(nid, up, get_service=None):
             alias = "G0" if get_service else ("U%d" if up else "N%d") % nid

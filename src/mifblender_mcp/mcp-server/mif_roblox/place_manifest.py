@@ -31,15 +31,18 @@ values differently (text against bits), so a manifest carries its format and a d
 property whose type this module does not decode, or whose bytes do not come out to exactly its values, is never
 guessed: it is left out, named in the answer (undecoded), and the answer's complete is false. Measured on binary saves
 of Studio 0.748: Content (type 0x22) is one source type per instance (interleaved i32: 0 none, 1 a URI), a count and
-the URIs, then an object count and an external count (both 0 in every file read; anything else is undecoded);
-PhysicalProperties is a flag byte per instance, 2 (0 in an older file) with nothing after it where the XML says
-CustomPhysics false; AssetContentMap (0x23) is not decoded.
+the URIs, then an object count with their referents and an external count (both 0 in every file read);
+PhysicalProperties is a flag byte per instance, bit 0 custom numbers and bit 1 acoustic absorption: 2 (0 in an older
+file) with nothing after it where the XML says CustomPhysics false, 3 with six floats where a part has its own;
+AssetContentMap (0x23, Terrain's voxels) is a flag byte, a bundle asset id or entries of key and bytes. The layouts of
+the last three are rbx-dom's the internal notes, read 2026-12-28 and checked against 613 files Studio wrote here.
 Standard library only. Raises ManifestError; the tool turns it into a refusal.
 """
 import base64
 import binascii
 import hashlib
 import json
+import re
 import struct
 
 from mif_roblox import rbxl as B
@@ -56,12 +59,16 @@ LEFT_OUT = [
     {"field": "ScriptGuid", "why": "a per-script id Studio assigns; a rebuild from the same inputs gets new ones"},
     {"field": "ServerStorage.MifBridgePort", "why": "the bridge's own port marker, which differs between two copies of "
                                                     "one place opened on two ports"},
+    {"field": "ServerStorage.MifBridgeSaveCheck_<id>", "why": "the empty Folder rbx_place_save_copy proves a copy with; "
+                                                              "it stays in the copy and is not in the place"},
     {"field": "file order", "why": "rows are sorted by path, so the order a file lists children in is not hashed"},
 ]
 VOLATILE_PROPS = ("UniqueId", "HistoryId", "ScriptGuid")
 MARKER_PATH = ["ServerStorage", B.MARKER_NAME]
-DEFAULTS_NOTE = ("not filtered: a place file stores every serialized property and the bridge's catalog holds no default "
-                 "values, so every stored property is in the manifest")
+DEFAULTS_NOTE = ("not filtered: a place file stores every serialized property, and every one is in the manifest "
+                 "(changed_only leaves out those equal to a new instance's)")
+CHANGED_NOTE = ("left out: every property equal to a new instance's of its class. One with no known default is kept and "
+                "counted in withoutDefault")
 
 
 class ManifestError(ValueError):
@@ -145,7 +152,7 @@ _TYPE_NAMES = {0x01: "String", 0x02: "Bool", 0x03: "Int32", 0x04: "Float32", 0x0
                0x0E: "Vector3", 0x10: "CFrame", 0x12: "Enum", 0x13: "Ref", 0x14: "Vector3int16", 0x15: "NumberSequence",
                0x16: "ColorSequence", 0x17: "NumberRange", 0x18: "Rect", 0x19: "PhysicalProperties", 0x1A: "Color3uint8",
                0x1B: "Int64", 0x1C: "SharedString", 0x1D: "Bytecode", 0x1E: "OptionalCFrame", 0x1F: "UniqueId",
-               0x20: "Font", 0x21: "SecurityCapabilities", 0x22: "Content"}
+               0x20: "Font", 0x21: "SecurityCapabilities", 0x22: "Content", 0x23: "AssetContentMap"}
 
 
 class _Short(Exception):
@@ -206,6 +213,19 @@ def _cframes(d, pos, n):
         raise _Short("CFrame positions run past the end")
     x, y, z = (_floats(d[pos + 4 * n * k:pos + 4 * n * (k + 1)], n) for k in range(3))
     return [{"position": [x[i], y[i], z[i]], "rotation": rots[i]} for i in range(n)], pos + 12 * n
+
+
+def rotation_of(rid):
+    """The nine numbers (R00 R01 R02 R10 ...) of a binary CFrame's rotation id, or None for one that is none. id - 1 is
+    6 x the way X points + the way Y points, each 0 +X, 1 +Y, 2 +Z, 3 -X, 4 -Y, 5 -Z: that gives the angles of all 24
+    rows of rbx-dom's the internal notes table (compared 2026-12-28). A manifest keeps the id, as the file does."""
+    if isinstance(rid, bool) or not isinstance(rid, int) or not 2 <= rid <= 35:
+        return None
+    x, y = ([(1 if k < 3 else -1) if a == k % 3 else 0 for a in range(3)] for k in divmod(rid - 1, 6))
+    if any(a and b for a, b in zip(x, y)):
+        return None                                    # X and Y on one axis: not a rotation
+    z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+    return [float(c[a]) for a in range(3) for c in (x, y, z)]
 
 
 def _decode(t, d, n, shared):
@@ -301,9 +321,9 @@ def _decode(t, d, n, shared):
             pos += 1
             if flag in (0, 2):                         # no custom values (measured against the XML form)
                 out.append(None)
-            elif flag == 1:
-                f, pos = _raw_floats(d, pos, 5)
-                out.append(f)
+            elif flag in (1, 3):                       # density, friction, elasticity, their weights; 3: and absorption
+                f, pos = _raw_floats(d, pos, 5 if flag == 1 else 6)
+                out.append(f if flag == 3 else f + [1.0])   # an older file has none, which means 1
             else:
                 raise _Short("PhysicalProperties flag %d is not one this reader knows" % flag)
         _need(d, pos)
@@ -353,13 +373,46 @@ def _decode(t, d, n, shared):
             uris.append(s.decode("utf-8", "replace"))
         if pos + 8 > len(d):
             raise _Short("a Content property with no object and external counts")
-        objects, external = struct.unpack_from("<II", d, pos)
-        if objects or external or any(k not in (0, 1) for k in kinds) or sum(kinds) != count:
-            raise _Short("a Content property that holds something other than URIs (source types %s, %d object(s), "
-                         "%d external)" % (sorted(set(kinds)), objects, external))
-        _need(d, pos + 8)
-        left = iter(uris)
-        return val([None if k == 0 else {"uri": next(left)} for k in kinds])
+        (objects,) = struct.unpack_from("<I", d, pos)
+        pos += 4
+        if pos + 4 * objects + 4 > len(d):
+            raise _Short("a Content property's object referents run past the end")
+        refs = B.read_i32s(d[pos:pos + 4 * objects], objects, True) if objects else []
+        pos += 4 * objects
+        (external,) = struct.unpack_from("<I", d, pos)
+        if (external or any(k not in (0, 1, 2) for k in kinds) or kinds.count(1) != count
+                or kinds.count(2) != objects):
+            raise _Short("a Content property this reader does not know (source types %s, %d URI(s), %d object(s), "
+                         "%d external)" % (sorted(set(kinds)), count, objects, external))
+        _need(d, pos + 4)
+        left, objs = iter(uris), iter(refs)
+        return [("val", None) if k == 0 else ("val", {"uri": next(left)}) if k == 1 else ("ref", next(objs))
+                for k in kinds]
+    if t == 0x23:
+        out, pos = [], 0
+        for _ in range(n):
+            if pos >= len(d):
+                raise _Short("an AssetContentMap flag runs past the end")
+            flag, row = d[pos], {}
+            pos += 1
+            if flag & ~3:
+                raise _Short("AssetContentMap flags %d are not ones this reader knows" % flag)
+            if flag & 1:
+                s, pos = _bstr(d, pos)
+                row["bundleAssetId"] = s.decode("utf-8", "replace")
+            if flag & 2:
+                if pos + 8 > len(d):
+                    raise _Short("an AssetContentMap entry count runs past the end")
+                (count,) = struct.unpack_from("<q", d, pos)
+                pos, entries = pos + 8, {}
+                for _e in range(count):
+                    k, pos = _bstr(d, pos)
+                    b, pos = _bstr(d, pos)
+                    entries.setdefault(k.decode("utf-8", "replace"), {"sha256": _sha(b), "bytes": len(b)})
+                row["entries"] = {k: entries[k] for k in sorted(entries)}
+            out.append(row)
+        _need(d, pos)
+        return val(out)
     raise _Short("type 0x%02X is not one this reader decodes" % t)
 
 
@@ -412,10 +465,12 @@ def read_rbxl(blob):
 
 
 # ---------------------------------------------------------------- rows
-def _attributes(b):
-    """({name: value}, "decoded") when the blob holds only strings (type 0x02), booleans (0x03) and doubles (0x06) and
-    comes out to its last byte; else ({"sha256", "bytes"}, "sha256")."""
-    def fallback():
+def _attributes(b, full=False):
+    """Decode strings, booleans and doubles. A manifest hashes unreadable blobs and long strings. A flag needs the
+    actual value or the reason it could not be read."""
+    def fallback(why):
+        if full:
+            raise ManifestError(why)
         return {"sha256": _sha(b), "bytes": len(b)}, "sha256"
     if not b:
         return {}, "decoded"
@@ -424,23 +479,28 @@ def _attributes(b):
         pos, out = 4, {}
         for _ in range(n):
             name, pos = _bstr(b, pos)
+            name = name.decode("utf-8")
             t = b[pos]
             pos += 1
             if t == 0x02:
                 s, pos = _bstr(b, pos)
-                value = _small("str", s.decode("utf-8"))
+                value = s.decode("utf-8")
+                if not full:
+                    value = _small("str", value)
             elif t == 0x03:
+                if full and b[pos] not in (0, 1):
+                    raise ManifestError("attribute %s has an invalid boolean byte" % name)
                 value, pos = bool(b[pos]), pos + 1
             elif t == 0x06:
                 (value,), pos = struct.unpack_from("<d", b, pos), pos + 8
             else:
-                return fallback()
-            out[name.decode("utf-8")] = value
+                return fallback("attribute %s has type 0x%02X, which this reader does not decode" % (name, t))
+            out[name] = value
         if pos != len(b) or len(out) != n:
-            return fallback()
+            return fallback("AttributesSerialize has trailing bytes or repeated attribute names")
         return out, "decoded"
     except (_Short, struct.error, IndexError, UnicodeDecodeError):
-        return fallback()
+        return fallback("AttributesSerialize is truncated or holds invalid text")
 
 
 def _small(kind, value):
@@ -456,9 +516,8 @@ def _raw(kind, value):
     return value.encode("utf-8", "surrogatepass") if kind == "str" else value
 
 
-def rows(instances):
-    """The manifest rows of read_rbxlx's or read_rbxl's instances, sorted: {path, className, sha256, properties,
-    attributes, attributesAs, tags, script?}."""
+def _paths(instances):
+    """Paths in instance order, before the manifest sorts its rows and leaves out the port marker."""
     names = []
     for r in instances:
         nm = r["props"].get("Name")
@@ -478,6 +537,38 @@ def rows(instances):
         return paths[i]
     for i in range(len(instances)):
         path_of(i)
+    return paths
+
+
+def attribute_at(blob, path, name):
+    """One attribute from the saved instance, before long strings are shortened for the manifest."""
+    instances, undecoded = read_rbxl(blob) if blob.startswith(b"<roblox!") else read_rbxlx(blob)
+    want = list(path)
+    matches = [r for r, p in zip(instances, _paths(instances)) if p == want]
+    if not matches:
+        raise ManifestError("no instance at %s in the file" % ".".join(path))
+    if len(matches) != 1:
+        raise ManifestError("more than one instance at %s in the file" % ".".join(path))
+    row = matches[0]
+    for u in undecoded:
+        if u["className"] == row["cls"] and u["property"] == "AttributesSerialize":
+            raise ManifestError("AttributesSerialize has type %s: %s" % (u["type"], u["why"]))
+    prop = row["props"].get("AttributesSerialize")
+    attrs = {}
+    if prop is not None:
+        kind, tname, value = prop
+        if kind not in ("str", "bytes"):
+            raise ManifestError("AttributesSerialize has type %s, expected a binary string" % tname)
+        attrs, _how = _attributes(_raw(kind, value), full=True)
+    if name not in attrs:
+        raise ManifestError("no such attribute in the file: %s@%s" % (".".join(path), name))
+    return attrs[name]
+
+
+def rows(instances):
+    """The manifest rows of read_rbxlx's or read_rbxl's instances, sorted: {path, className, sha256, properties,
+    attributes, attributesAs, tags, script?}."""
+    paths = _paths(instances)
     by_ref = {}
     for i, r in enumerate(instances):
         if r["ref"] is not None:
@@ -505,12 +596,19 @@ def rows(instances):
             row["attributesAs"] = attrs_as
         if script is not None:
             row["script"] = script
-        if paths[i] == MARKER_PATH and r["cls"] == "IntValue":
+        if (paths[i] == MARKER_PATH and r["cls"] == "IntValue") or is_save_check(paths[i], r["cls"]):
             continue
         row["sha256"] = row_sha(row)
         out.append(row)
     out.sort(key=_order)
     return out
+
+
+SAVE_CHECK = re.compile(r"MifBridgeSaveCheck_[0-9a-f]{12}$")            # domain_anim_data._save_nonce_name
+
+
+def is_save_check(path, cls):
+    return cls == "Folder" and len(path) == 2 and path[0] == MARKER_PATH[0] and bool(SAVE_CHECK.match(str(path[1])))
 
 
 def _order(row):
@@ -538,10 +636,12 @@ def read(blob, ext):
     return ("rbxl" if binary else "rbxlx"), rows(instances), undecoded
 
 
-def manifest(fmt, rows_, undecoded, source=None, services=None):
+def manifest(fmt, rows_, undecoded, source=None, services=None, changed_only=False):
     """The manifest document: what out= writes and against= reads back."""
     doc = {KEY: FORMAT, "format": fmt, "sha256": place_sha(rows_), "instances": rows_, "leftOut": LEFT_OUT,
-           "undecoded": undecoded, "complete": not undecoded, "defaults": DEFAULTS_NOTE}
+           "undecoded": undecoded, "complete": not undecoded, "defaults": CHANGED_NOTE if changed_only else DEFAULTS_NOTE}
+    if changed_only:
+        doc["changedOnly"] = True
     if source:
         doc["source"] = source
     if services is not None:

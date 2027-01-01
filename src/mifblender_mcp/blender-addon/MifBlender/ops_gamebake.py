@@ -693,6 +693,28 @@ _dump(True)
 '''
 
 
+def _check_every_map(bakes, match_plan, obj, tail):
+    """Each map's own bake_texture refusal, all of them, before anything starts (found in use 2026-12-27): only names and
+    pairs were checked here, so a map with a wrong value failed after the maps before it had baked."""
+    from .ops_material import check_bake                       # noqa: PLC0415
+    bad = {}
+    for b in bakes:
+        p = dict(b["params"])
+        if match_plan is not None:
+            # the pieces of a match by loose parts are made for the job; until then the whole pair stands for them
+            p["pieces"] = match_plan.get("pieces") or [{"object": match_plan["low"], "source": match_plan["high"]}]
+            p.pop("object", None)
+        try:
+            check_bake(p)
+        except MifOpError as exc:
+            text = str(exc)
+            for end in (tail, "NOTHING was baked."):
+                text = text[:-len(end)].rstrip() if text.endswith(end) else text
+            bad.setdefault(text, []).append(b["type"])
+    if bad:
+        raise MifOpError("%s. %s" % ("; ".join("%s: %s" % (", ".join(ts), t.rstrip(".")) for t, ts in bad.items()), tail))
+
+
 def _parse_match(match, obj, params, tail):
     """bake_texture_set match, checked with nothing made: {by: LOOSE_PARTS} (object and one source, split into their
     loose parts at bake time) or {by: NAME, lowTag, highTag} (scene objects paired now). minShare (LOOSE_PARTS): the
@@ -1147,13 +1169,17 @@ def op_bake_texture_set(params):
     reject_unknown(params, _BTS_KEYS, "bake_texture_set")
     tail = "NOTHING was baked."
     if params.get("jobId") is not None:
-        extra = [k for k in params if k not in ("jobId", "cancel", "forget")]
+        # wait BESIDE jobId (2026-12-27): left over from the start, where it queues for a slot. It is no error in a status.
+        extra = [k for k in params if k not in ("jobId", "cancel", "forget", "wait")]
         if extra:
             raise MifOpError("jobId asks a job's status and takes only cancel or forget beside it (got %s). %s"
                              % (extra, tail))
         jid = take(params, "jobId", kind=str)
         cancel, forget = take_bool(params, "cancel", default=False), take_bool(params, "forget", default=False)
-        return _end_bake_job(jid, cancel, forget) if cancel or forget else _bake_set_status(jid)
+        said = _end_bake_job(jid, cancel, forget) if cancel or forget else _bake_set_status(jid)
+        if _parse_wait(params, tail):
+            said["waitNote"] = "wait queues a start for its slot; with jobId the state comes at once. Ask again until running is false."
+        return said
     if params.get("cancel") is not None or params.get("forget") is not None:
         raise MifOpError("cancel and forget end one job - pass its jobId. %s" % tail)
     if params.get("quality") is not None:
@@ -1186,10 +1212,7 @@ def op_bake_texture_set(params):
     if "NORMAL" in types:
         flat = sum(1 for p in obj.data.polygons if not p.use_smooth)
         if flat and smooth_target:
-            require_editable(obj, "shade smooth")
-            for p in obj.data.polygons:
-                p.use_smooth = True
-            obj.data.update()
+            require_editable(obj, "shade smooth")            # shaded below, once no map can be refused any more
             target_shading = {"smoothedFaces": flat, "faces": len(obj.data.polygons)}
         elif flat:
             target_shading = {"targetShading": "FLAT" if flat == len(obj.data.polygons) else "MIXED", "flatFaces": flat,
@@ -1355,6 +1378,11 @@ def op_bake_texture_set(params):
     if backend is not None:
         for b in bakes:
             b["params"]["device"] = "GPU" if backend != "NONE" else "CPU"
+    _check_every_map(bakes, match_plan, obj, tail)
+    if target_shading is not None and "smoothedFaces" in target_shading:
+        for p in obj.data.polygons:
+            p.use_smooth = True
+        obj.data.update()
     if _PLANNING:
         # objects [...]: this object's set, planned and checked exactly as one bake is, and nothing started
         return {"obj": obj, "types": types, "bakes": bakes, "orm": orm, "baked": baked, "backend": backend,
@@ -1437,10 +1465,19 @@ def op_bake_texture_set(params):
     src_in = params.get("source") if match_plan is not None else None
     mem_est = _memory_guard([bakes], mem_bytes, tail, [src_in] if isinstance(src_in, str) else src_in or [])
     _sweep_bake_set_folders()
-    sid, waited, held = _take_slot(obj.name, wait_s, series)
+    px = int(shared.get("width") or 512) * int(shared.get("height") or 512)
+    small = px <= SMALL_BAKE_PIXELS and len(types) <= SMALL_BAKE_MAPS and not shared.get("source")
+    here_if_busy = small and params.get("outOfProcess") is None and params.get("computeBackend") is None
+    sid, waited, held = _take_slot(obj.name, None if here_if_busy else wait_s, series)
     if sid is None:
-        px = int(shared.get("width") or 512) * int(shared.get("height") or 512)
-        small = px <= SMALL_BAKE_PIXELS and len(types) <= SMALL_BAKE_MAPS and not shared.get("source")
+        if here_if_busy:
+            # A SMALL BAKE IS DONE, NOT REFUSED (found 2026-12-27): the refusal named the call that would have worked, and a
+            # builder asked four times over four minutes while a long bake held the slot. outOfProcess true still insists
+            here = {k: v for k, v in params.items() if k not in ("wait", "series", "memoryLimitGB")}
+            out = op_bake_texture_set(dict(here, outOfProcess=False))
+            out["bakedHere"] = ("another job holds the machine's slot (%s), and a bake this small does not wait for it"
+                                % ", ".join(str(r.get("kind")) for r in held))
+            return out
         exc = MifOpError(childproc.busy_message("bake_texture_set", held) + (
             " Waited %.0f s for it." % waited if waited else " Pass wait true (or a number of seconds) to queue for the "
             "slot inside this call.") + (
@@ -1917,6 +1954,42 @@ _install_save_finisher()
 # The bake makes the images; this makes the material that reads them, so the send carries the look.
 _BAKED_INPUT = {"BASE_COLOR": "baseColor", "DIFFUSE": "baseColor", "ROUGHNESS": "roughness", "METALLIC": "metallic",
                 "NORMAL": "normal", "EMIT": "emissive", "ALPHA": "alpha"}
+_BAKED_IMAGE_NODES = {"Baked %s" % t for t in _BAKED_INPUT} | {"Baked ORM"}
+
+
+def has_baked_texture_set(obj):
+    """Does a material on this object read images wired by _wire_baked_material?"""
+    from .ops_handoff import _principled, _trace                # noqa: PLC0415
+    normal_name = "T_%s_%s.png" % (obj.name, _BTS_SUFFIX["NORMAL"])
+    for slot in obj.material_slots:
+        mat = slot.material
+        if mat is None or not mat.use_nodes or mat.node_tree is None:
+            continue
+        bsdf = _principled(mat)
+        if bsdf is None:
+            continue
+        # The bake names its image nodes even with a custom file pattern. Follow the links from the shader:
+        # a texture left behind by a material edit no longer carries the bake.
+        pending, seen = [bsdf], set()
+        while pending:
+            node = pending.pop()
+            if node.name in seen:
+                continue
+            seen.add(node.name)
+            if node.type == "TEX_IMAGE":
+                if node.name in _BAKED_IMAGE_NODES and node.image is not None:
+                    return True
+                continue
+            pending.extend(link.from_node for sock in node.inputs if sock.is_linked for link in sock.links)
+        # Older materials can have other node names. Only accept the object's own bake name on Normal.
+        src = _trace(bsdf.inputs.get("Normal"))
+        if src[0] == "normalmap":
+            src = src[1]
+        if src[0] == "image":
+            im = src[1]
+            if im.name == normal_name or os.path.basename(im.filepath) == normal_name:
+                return True
+    return False
 
 
 def _emission_inputs(mat):

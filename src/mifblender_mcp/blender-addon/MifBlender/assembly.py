@@ -339,14 +339,14 @@ def _said(row):
     return row[0] if row[1] is None else "%s part %d" % (row[0], row[1])
 
 
-def part_gaps(objs, max_gap=None, near_touch=None, use_eval=True, cap=50, tail="NOTHING was measured.", only=None):
+def part_gaps(objs, max_gap=None, near_touch=None, use_eval=True, cap=50, tail="NOTHING was measured.", only=None, seconds=None):
     """How far the loose parts of `objs` stand from each other, in world units.
 
     max_gap: every part whose nearest neighbour is farther, `farApart`. near_touch: pairs closer than this that neither
     touch nor overlap, `nearTouches` (True: 1 % of the smaller part's longest side), each with the move that closes the
     gap. Found 2026-12-08: lettering 18 mm behind a panel passed as near, since the floating limits are a share of the
     model's size; and a handle a few millimetres off its mug shows only in a render. only: an object's name - near pairs
-    without a part of it are not looked at."""
+    without a part of it are not looked at. seconds: stop sooner than MAX_SECONDS."""
     from .ops_query import _inside_parity                    # noqa: PLC0415
     began = time.time()
     rows = named_shells(objs, use_eval, tail)
@@ -354,7 +354,7 @@ def part_gaps(objs, max_gap=None, near_touch=None, use_eval=True, cap=50, tail="
     sizes = [max(s.hi[k] - s.lo[k] for k in range(3)) for _n, _i, s in rows]
     far, pairs, late = [], [], 0
     for i, me in enumerate(rows):
-        if time.time() - began > MAX_SECONDS:
+        if time.time() - began > (MAX_SECONDS if seconds is None else seconds):
             late = len(rows) - i
             break
         order = sorted((_box_gap(me[2], o[2]), j) for j, o in enumerate(rows) if j != i)
@@ -408,7 +408,8 @@ def part_gaps(objs, max_gap=None, near_touch=None, use_eval=True, cap=50, tail="
         if warnings:
             out["warnings"] = warnings
     if late:
-        out["notMeasured"] = {"parts": late, "why": "stopped after %d seconds - pass fewer objects" % MAX_SECONDS}
+        out["notMeasured"] = {"parts": late, "why": "stopped after %.3g seconds - pass fewer objects" % (
+            MAX_SECONDS if seconds is None else seconds)}
     return out
 
 

@@ -1454,7 +1454,12 @@ def _diff_specs(a, b, layout, names_a, names_b):
                                  "socket": (names_a.get((name, "in" if side == "inputs" else "out", i))
                                             or names_b.get((name, "in" if side == "inputs" else "out", i)))})
         for key in _ROW_KEYS:
-            if N2._norm(ra.get(key)) != N2._norm(rb.get(key)):
+            if key in ("colorRamp", "curveMapping") and isinstance(ra.get(key), dict) and isinstance(rb.get(key), dict):
+                # a spec written by hand names what it means only (and may call the stops elements)
+                differs = bool(N2._shape_differences(name, {key: rb[key]}, {key: ra[key]}))
+            else:
+                differs = N2._norm(ra.get(key)) != N2._norm(rb.get(key))
+            if differs:
                 rows.append({"kind": key, "node": name, "a": ra.get(key), "b": rb.get(key)})
         if layout:
             for key in ("location", "width"):

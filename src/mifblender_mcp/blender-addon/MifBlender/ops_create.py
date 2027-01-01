@@ -3367,8 +3367,8 @@ def op_convert_object(params):
     also = [n for n in sharers if bpy.data.objects.get(n) is not None and bpy.data.objects[n].type == target] \
         if not keep else []
     if keep:
-        note = ("keepOriginal: '%s' is unchanged, modifiers and all, and '%s' holds the converted copy."
-                % (requested, result_obj.name))
+        note = ("keepOriginal: '%s' is unchanged, modifiers and all, and '%s' holds the converted copy. rename_object "
+                "names the copy; set_object_visibility hides the original." % (requested, result_obj.name))
     else:
         note = ("converted IN PLACE - same object, same name, parent and children; the modifier stack is baked "
                 "in and gone, and there is no undo through the bridge.")
@@ -3549,6 +3549,24 @@ def _place(obj, placed):
     obj.location, obj.rotation_euler = placed
 
 
+# A COLLISION SHELL NEVER COVERS THE MODEL (FOUND 2026-12-27): a treasure chest's UCX_ hull made with create_mesh was drawn
+# as a solid white block over the finished chest, in the viewport and in renders, while create_collision_hull and the kit
+# builders draw theirs as wire and keep them out of renders. A mesh made under one of these names now gets the same. The
+# prefixes are the four the hand-off reads (ops_handoff._HULL_PREFIXES).
+_SHELL_PREFIXES = ("UCX_", "UBX_", "USP_", "UCP_")
+
+
+def _shell_as_wire(obj):
+    """Wire in the viewport and out of renders for a new mesh object named as a collision shell; {} for any other."""
+    if obj.type != "MESH" or not obj.name.startswith(_SHELL_PREFIXES):
+        return {}
+    obj.display_type = "WIRE"
+    obj.hide_render = True
+    return {"collisionShell": {"displayType": obj.display_type, "hideRender": bool(obj.hide_render),
+                               "why": "the name marks it as collision, so it is drawn as wire and left out of renders; "
+                                      "the hand-off to Unreal still carries it"}}
+
+
 def _created(obj, coll, want_type, verb, requested=None):
     """The shared postcondition: it exists, it is the RIGHT TYPE, and it is in a scene.
 
@@ -3575,7 +3593,8 @@ def _created(obj, coll, want_type, verb, requested=None):
            "requestedName": requested,
            "nameWasSuffixed": bool(requested is not None and obj.name != requested),
            "location": rnd(list(obj.location)), "rotation": rnd(list(obj.rotation_euler)),
-           **(data_name_report(obj.data, requested) if requested and obj.type != "MESH" else {})}
+           **(data_name_report(obj.data, requested) if requested and obj.type != "MESH" else {}),
+           **_shell_as_wire(obj)}
     # A COLLECTION OUTSIDE THE VIEW LAYER (1.5.4, found 2026-12-06): an object made there exists and is in a scene's data, but
     # the depsgraph never evaluates it - it does not draw or render, and transform_object's world matrix stayed at the origin
     # for 96 of them with nothing said. Same keys duplicate_object has used since its own report.
@@ -6741,7 +6760,8 @@ def op_create_mesh(params):
                                          is the active one
       vertexGroups {group: [[index, weight], ...] | [index, ...]}   a bare index means weight 1
       smooth (bool | [bool, ...])        all faces, or one per face; default flat
-      name (str)                         default "Mesh"; Blender appends .001 on a collision and the reply says so -
+      name (str)                         default "Mesh"; a name starting UCX_, UBX_, USP_ or UCP_ is a collision shell:
+                                         drawn as wire and out of renders, said in collisionShell. Blender appends .001 on a collision and the reply says so -
                                          nameWasSuffixed for the object, meshNameWasSuffixed for its mesh, and
                                          nameHeldBy names each object or mesh already holding the name, its users and
                                          whether it is an orphan (2026-10-05: a rebuild after a delete that left the

@@ -1198,8 +1198,10 @@ def write_folders(output_folder=None):
         out["checked"] = {"folder": full, "allowed": no is None, "exists": os.path.isdir(full)}
         if no is not None:
             out["checked"]["refused"] = (
-                "a file saved, rendered or exported there will be refused. Tell the user now: add %s to \"folders\" in "
-                "%s, or work under one of the folders above" % (full.replace("\\", "/"), out["setting"]))
+                "a file saved, rendered or exported there will be refused. %s add %s to \"folders\" in %s"
+                % ("Save in the work folder, %s, and tell the user where the files are; to allow this one instead, they"
+                   % out["workFolder"] if out["workFolder"] else
+                   "Tell the user now: work under one of the folders above, or", full.replace("\\", "/"), out["setting"]))
     return out
 
 
@@ -1215,7 +1217,7 @@ def refuse_outside_write_roots(path, verb="written"):
     refused = write_roots.check(path, **_write_root_args())
     if refused:
         err = MifOpError(refused["error"].replace("Nothing was written.", "NOTHING was %s." % verb))
-        err.payload = {k: refused[k] for k in ("refusedRule", "target", "writeRoots", "setting")}   # server merges it
+        err.payload = {k: refused[k] for k in ("refusedRule", "target", "writeRoots", "setting", "saveInstead")}   # server merges it
         raise err
 
 
@@ -1748,6 +1750,11 @@ def evaluated_mesh_bounds(obj):
     if obj.data.shape_keys is None and not any(m.show_viewport for m in obj.modifiers):
         return None
     mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    return mesh_vertex_bounds(mesh)
+
+
+def mesh_vertex_bounds(mesh):
+    """Local bounds and vertex count, also for a working mesh that has no object."""
     count = len(mesh.vertices)
     if not count:
         return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0
@@ -1755,6 +1762,12 @@ def evaluated_mesh_bounds(obj):
     mesh.vertices.foreach_get("co", flat)
     xs, ys, zs = flat[0::3], flat[1::3], flat[2::3]
     return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs)), count
+
+
+def mesh_local_size(mesh):
+    """The three spans of a mesh's vertices in local units."""
+    lo, hi, _count = mesh_vertex_bounds(mesh)
+    return tuple(b - a for a, b in zip(lo, hi))
 
 
 # INSTANCES ARE NOT PART OF ANY EVALUATED MESH, and every op that reads one is blind to them. MEASURED 2026-09-16 on

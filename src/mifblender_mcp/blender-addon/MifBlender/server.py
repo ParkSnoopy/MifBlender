@@ -370,8 +370,12 @@ def _builtin_op_table():
     table.update(ops_fasteners.OPS)
     from . import ops_wood                    # wood_material (2026-12-25)
     table.update(ops_wood.OPS)
+    from . import ops_boards                  # build_staves, build_strap (2026-12-28)
+    table.update(ops_boards.OPS)
     from . import ops_fidelity                # fidelity_pass (2026-12-25)
     table.update(ops_fidelity.OPS)
+    from . import ops_look                    # look (2026-12-27)
+    table.update(ops_look.OPS)
     from . import ops_longjob                 # long_job (2026-12-25)
     table.update(ops_longjob.OPS)
     from . import ops_detailbake
@@ -426,6 +430,8 @@ def _builtin_op_table():
     table.update(ops_drivers.OPS)
     from . import ops_anim2
     table.update(ops_anim2.OPS)
+    from . import ops_footlock
+    table.update(ops_footlock.OPS)
     from . import ops_anim3
     table.update(ops_anim3.OPS)
     from . import ops_anim4
@@ -999,7 +1005,8 @@ def _execute(request):
         agent = journal.clean_agent(request.get("agent"))
     seq = journal.call_start(endpoint, params, agent=agent)
     response, escaped = None, None
-    from . import mesh_check, ops_common
+    from . import childproc, mesh_check, ops_common
+    entered = childproc.main_enter()            # no helper thread runs during the call (childproc.HOLD_THREADS)
     deadline = request.get("deadline") if isinstance(request, dict) else None
     ops_common.CALL_DEADLINE[0] = (float(deadline) if isinstance(deadline, (int, float))
                                    and not isinstance(deadline, bool) and math.isfinite(deadline) else None)
@@ -1017,6 +1024,7 @@ def _execute(request):
         escaped = exc
         raise
     finally:
+        childproc.main_leave(entered)           # the bpy work is over; first, so nothing below can keep the gate shut
         ops_common.CALL_DEADLINE[0] = None
         ok = isinstance(response, dict) and response.get("ok") is True
         err = None
@@ -1788,15 +1796,43 @@ class MifBlenderServer:
         that holds the line), request_status and retries of running ids. New work is handed to the main loop
         unread, to wait its turn as before. Zero bpy calls.
         A connection it accepted when the op was NOT the one it started for (it ended in between) is handed to the main
-        loop untouched, never answered: a quick op must not be refused by a thread that raced it. Idle, it does nothing."""
+        loop untouched, never answered: a quick op must not be refused by a thread that raced it. Idle, it does nothing.
+        On the Blenders that die of a second Python thread (childproc.HOLD_THREADS) it is parked for the first SENTRY_AFTER
+        of every call, and in a longer one it wakes once a second or when a caller connects, not five times a second."""
+        from . import childproc
+        ear = mouth = None
+        if childproc.HOLD_THREADS:
+            ear, mouth = socket.socketpair()    # the next call takes it out of its select
+            ear.setblocking(False)
+            mouth.setblocking(False)
+
+        def poke():
+            try:
+                mouth.send(b"x")
+            except OSError:                     # full: it has plenty to wake for
+                pass
+
+        parker = childproc.Parker(SENTRY_AFTER, poke if mouth else None)
+        try:
+            self._sentry_loop(parker, ear)
+        finally:
+            parker.close()                      # else every later call waits for a thread that is gone
+            for s in (ear, mouth):
+                if s is not None:
+                    s.close()
+
+    def _sentry_loop(self, parker, ear):
         while self.running:
             held = self._running_op
             sock = self.socket
             if held is None or sock is None or time.monotonic() - held[1] < SENTRY_AFTER:
-                time.sleep(0.05)
+                parker.nap(0.05)
                 continue
             try:
-                readable, _, _ = select.select([sock], [], [], 0.2)
+                readable, _, _ = select.select([sock] + ([ear] if ear else []), [], [], 1.0 if ear else 0.2)
+                if ear in readable:
+                    ear.recv(4096)
+                    readable.remove(ear)
             except (OSError, ValueError):
                 time.sleep(0.05)
                 continue
@@ -1885,8 +1921,11 @@ class MifBlenderServer:
             return False
         framing.receive_framed_json(client, deadline=time.monotonic() + 5.0)    # consume the frame we peeked
         client.settimeout(5.0)
+        # EACH ANSWER HERE SAYS THAT THE CONNECTION ENDS WITH IT (2026-12-27): this thread closes it, since the main loop could not
+        # read a second question on it while the op runs. A client that kept it lost its next call to a reset when that call
+        # went out before the close arrived (6 of 30 measured, right after a status read).
         if retry is not None:
-            self._reply(client, retry)
+            self._reply(client, {**retry, "connectionEnds": True})
             return True
         if endpoint == "request_status":
             try:
@@ -1895,11 +1934,11 @@ class MifBlenderServer:
                 answer = {"ok": False, "endpoint": "request_status", "error": str(exc)}
             except (AttributeError, TypeError, ValueError) as exc:
                 answer = {"ok": False, "endpoint": "request_status", "error": "params: %s" % exc}
-            self._reply(client, answer)
+            self._reply(client, {**answer, "connectionEnds": True})
             return True
         op, since = held if held else (None, time.monotonic())
         self._reply(client, {"ok": True, "endpoint": "ping", "busy": True, "pid": os.getpid(), "background": True,
-                             "busyWith": op, "busySeconds": round(time.monotonic() - since, 1),
+                             "busyWith": op, "busySeconds": round(time.monotonic() - since, 1), "connectionEnds": True,
                              "note": "answered by the sentry thread while '%s' runs; ping's full reply returns when it ends"
                                      % op})
         return True

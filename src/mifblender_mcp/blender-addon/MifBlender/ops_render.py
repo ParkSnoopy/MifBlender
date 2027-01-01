@@ -4389,10 +4389,12 @@ def op_render_still(params):
                          "NOTHING was rendered.")
     no_gpu = drawcheck.choice(params.get("noGpu"))
     also = "BLENDER_WORKBENCH" if params.get("silhouette") else None
-    with drawcheck.engine(bpy.context.scene, no_gpu, also=also) as instead:
+    from .ops_look import KeptPose        # noqa: PLC0415
+    with KeptPose(bpy.context.scene) as pose, drawcheck.engine(bpy.context.scene, no_gpu, also=also) as instead:
         out = _render_still(params)
     if instead is not None:
         out.update(instead)
+    out.update(pose.reply)
     return out
 
 
@@ -4845,6 +4847,8 @@ def _render_still(params):
     # here stayed on the scene for every later render and the saved file. The reply's resolution and samples above are
     # this render's; settingsRestored names each with the value it was put back to.
     out["settingsRestored"] = _restore_still_settings(sc, still_before) or None
+    from .ops_datablock import missing_images   # noqa: PLC0415
+    out.update(missing_images())
     # THE SCENE READ BACK after an override (camera, a review or debug mode): what the render changed for itself must be
     # gone - engine, camera, colour management, view-layer overrides, every slot's material, object colours, datablocks.
     if fp_before is not None:

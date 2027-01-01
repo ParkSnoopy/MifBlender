@@ -24,6 +24,9 @@ Hidden or NotScriptable) and a typed tool reached it with a read-back. Each way 
                     a member a members-plan cause called in the running game (the cause's own, play_members.CAUSE_PROVES,
                     or a PLAY_CALLS row), proven by an event that fired in the cause's window and not just before it, or by
                     a check read before and after that changed
+    play-fixture    a member only a Luau function reaches (a callback, a function that takes one, a registered test's
+                    result), used by one of callback_fixtures' fixed scripts in a play test and proven by the value it left,
+                    read back in the same trusted run (record_fixtures; no public tool claims it)
 An unverified write, a refusal, a failure and a watch that saw nothing count nothing. "Written and read back" (WRITTEN)
 is reported beside the one number: a property counts on a read alone, so the second number says how much was written. The record is
 kept per Studio build in the machine's coverage folder (below). Every live suite run and every agent session on this machine adds
@@ -87,7 +90,7 @@ READ_RETRY_SECONDS = 5.0      # a record held open by another process (a replace
 FORMAT = 2                    # 1 (no field): P1's machine-wide record; 2: writer stamp, last good copy, the hows below
 HOWS = ("read", "write", "write-same", "call", "call-verified", "event",
         "composite-read", "composite-write", "composite-call", "composite-event", "play-read", "play-call", "play-event",
-        "play-call-verified")
+        "play-call-verified", "play-fixture")
 WRITTEN = ("write", "call-verified", "composite-write", "play-call-verified")      # "written and read back"
 COMPOSITE_HOWS = ("read", "write", "call", "event")
 DECLINED_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "roblox_declined.json")
@@ -602,6 +605,32 @@ def note(tool, args, kwargs, out, answered=None, ops=None):
             return False                     # whoever merges it reports the new member
     except Exception:  # noqa: BLE001 - coverage is a record, never a reason a tool fails
         return False
+
+
+def record_fixtures(r, token):
+    """Record what a run of callback_fixtures proved, from the run's own trusted answer. -> the members taken, [] when no
+    running Studio answered."""
+    from mif_roblox import callback_fixtures as CF
+    T = _T()
+    cat, err = T._catalog()
+    studio = None if err else live_studio()
+    if not studio:
+        return []
+    from mif_roblox import catalog as C
+    found = {}
+    for key in CF.proofs(r, token):
+        owner, row = cat.find_member(*key.split(".", 1))
+        if row is not None and C.is_counted(row):
+            found["%s.%s" % (owner, key.split(".", 1)[1])] = CF.HOW
+    if found:
+        _run_add(found)
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        members = {k: {"first": now, "last": now, "how": [how]} for k, how in found.items()}
+        try:
+            record(studio["version"], members)
+        except OSError:                      # as in note(): kept beside the record, never dropped
+            _leave_pending(_path(studio["version"]), members)
+    return sorted(found)
 
 
 def _run_add(found):

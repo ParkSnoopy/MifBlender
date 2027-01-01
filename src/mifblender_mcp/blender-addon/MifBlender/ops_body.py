@@ -1320,6 +1320,11 @@ def op_build_body(params):
     try:
         bm.from_mesh(me)
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        # ONE NUMBERING ON EVERY MACHINE: Blender finds the edges of a mesh of 1000 faces and more in parallel, their order goes with
+        # the number of threads, and the subdivision numbers its new vertices by them. The same figure from two PCs had the same
+        # counts and other numbers, and whatever goes vertex for vertex between them tore (2026-12-28).
+        nv = len(bm.verts)
+        bm.edges.sort(key=lambda e: min(e.verts[0].index, e.verts[1].index) * nv + max(e.verts[0].index, e.verts[1].index))
         bm.to_mesh(me)
     finally:
         bm.free()

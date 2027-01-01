@@ -146,6 +146,15 @@ def can_draw():
     return state()["canDraw"] is not False
 
 
+def software():
+    """True when this Blender would draw with a driver that runs on the processor: a background one on Linux with no graphics
+    device. EEVEE works there and is slow: a 200 x 100 picture of two boxes took 15 to 25 s, Cycles on the same processor
+    under one (2026-12-27). Asked by a quick look, which may pick its engine; a render keeps the one it was given."""
+    if not (bpy.app.background and sys.platform.startswith("linux")):
+        return False
+    return not any(os.path.exists(p) for p in ("/dev/dri", "/dev/nvidia0", "/dev/kfd", "/dev/dxg"))
+
+
 def choice(value):
     """A noGpu parameter, checked."""
     got = "cycles" if value is None else value

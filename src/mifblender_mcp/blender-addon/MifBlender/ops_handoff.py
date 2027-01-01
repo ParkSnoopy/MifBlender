@@ -3246,8 +3246,9 @@ def op_uefn_check(params):
         if hull_names:
             not_written["collisionHulls"] = hull_names
         if left or hull_names:
-            not_written["why"] = ("a glTF holds LOD0 only - no LOD chain an importer reads as LODs - and a UCX_ hull is "
-                                  "an FBX importer convention; export .fbx to carry them.")
+            not_written["why"] = ("this check writes LOD0 only into a glTF; export .fbx to carry them. export_scene profile unreal "
+                                  "names levels and hulls the way Unreal's glTF import looks for them, read in the engine's "
+                                  "source and not yet seen in UEFN.")
         if rigs:
             in_file = set(rb.get("animations") or [])
             out["animations"] = [{"rig": rg["rig"], "action": a, "file": written["file"]}

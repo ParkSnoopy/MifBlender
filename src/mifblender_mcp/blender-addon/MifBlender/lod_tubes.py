@@ -17,7 +17,7 @@ import bmesh
 import bpy
 
 from .ops_common import own_layers
-from .ops_common import loose_part_labels, remove_objects
+from .ops_common import loose_part_labels, mesh_local_size, remove_objects
 
 LONG = 3.0                      # design choice: length over thickness from which a round part is a tube, not a disc or a ball
 ROUND = 2.0                     # design choice: widest over narrowest reach from a cut's middle that still reads as round
@@ -143,6 +143,9 @@ def _only(me, faces, keep, name):
         bm.faces.ensure_lookup_table()
         bmesh.ops.delete(bm, geom=[f for f in bm.faces if bool(faces[f.index]) != keep], context="FACES")
         bm.to_mesh(out)
+    except Exception:
+        bpy.data.meshes.remove(out)
+        raise
     finally:
         bm.free()
     return out
@@ -151,8 +154,8 @@ def _only(me, faces, keep, name):
 def _collapsed(me, ratio):
     """A new mesh: me collapsed to `ratio` of its triangles."""
     ob = bpy.data.objects.new("MifLodTube", me)
-    bpy.context.scene.collection.objects.link(ob)
     try:
+        bpy.context.scene.collection.objects.link(ob)
         mod = ob.modifiers.new("MifLOD", "DECIMATE")
         mod.decimate_type, mod.ratio = "COLLAPSE", ratio
         dg = bpy.context.evaluated_depsgraph_get()
@@ -175,17 +178,22 @@ class Keeper:
         self.min_sides = min_sides
         self.tubes, self.left_out = find(me, min_sides)
         self.triangles = _count(me)
+        self.source = me                         # the caller keeps LOD0 alive until close()
         self.parts, self.rest = [], None
         if not self.tubes:
             return
         every = np.zeros(len(me.polygons), dtype=bool)
-        for i, t in enumerate(self.tubes):
-            mine = np.zeros(len(me.polygons), dtype=bool)
-            mine[t["faces"]] = True
-            every |= mine
-            self.parts.append(_only(me, mine, True, "MifLodTube%d" % i))
-        if not every.all():
-            self.rest = _only(me, every, False, "MifLodRest")
+        try:
+            for i, t in enumerate(self.tubes):
+                mine = np.zeros(len(me.polygons), dtype=bool)
+                mine[t["faces"]] = True
+                every |= mine
+                self.parts.append(_only(me, mine, True, "MifLodTube%d" % i))
+            if not every.all():
+                self.rest = _only(me, every, False, "MifLodRest")
+        except Exception:
+            self.close()
+            raise
 
     def sides(self, i, me):
         co, tri, _f, _e = _arrays(me)
@@ -194,53 +202,87 @@ class Keeper:
     def build(self, ratio, name, sharpen):
         """The LOD mesh at `ratio`, and its report row. sharpen(mesh, degrees) marks hard edges: on a tube only the turns no
         ring of eight sides makes (45 degrees), so a kept trunk still shades round."""
-        made, under, raised = [], [], 0
+        import numpy as np                                   # noqa: PLC0415
+        made, under, raised, grown = [], [], 0, []
+        extra_rest = None
         try:
             for i, src in enumerate(self.parts):
                 want = min(self.min_sides, self.tubes[i]["sides"])
-                got = _collapsed(src, ratio)
-                if self.sides(i, got) < want:
-                    raised += 1
+                made.append(_collapsed(src, ratio))
+                searched = self.sides(i, made[-1]) < want
+                if searched:
                     lo, hi = ratio, 1.0
-                    bpy.data.meshes.remove(got)
-                    got = src.copy()
+                    bpy.data.meshes.remove(made.pop())
+                    made.append(src.copy())
                     for _ in range(_TRIES):
                         mid = (lo + hi) / 2.0
                         trial = _collapsed(src, mid)
-                        if self.sides(i, trial) >= want:
-                            hi = mid
-                            bpy.data.meshes.remove(got)
-                            got = trial
-                        else:
-                            lo = mid
+                        try:
+                            if self.sides(i, trial) >= want:
+                                hi = mid
+                                trial, made[-1] = made[-1], trial
+                            else:
+                                lo = mid
+                        finally:
                             bpy.data.meshes.remove(trial)
+                got = made[-1]
+                # A bent board can pass the roundness test. Judge the final candidate against its own LOD0,
+                # allowing the same absolute error across a thin edge as along the board.
+                before, after = mesh_local_size(src), mesh_local_size(got)
+                if any(b - a > 0.01 * max(before) for a, b in zip(before, after)):
+                    grown.append(i)
+                    bpy.data.meshes.remove(made.pop())
+                    continue
+                raised += int(searched)
                 sharpen(got, 60.0)
-                made.append(got)
                 n = self.sides(i, got)
                 if n < want:
                     under.append({"part": self.tubes[i]["part"], "sides": n})
             spent = sum(_count(m) for m in made)
-            if self.rest is not None:
-                rest = _count(self.rest)
+            plain = self.rest
+            if grown:
+                # Give the original faces back to the common collapse, including when every tube grew.
+                if made:
+                    kept = np.zeros(len(self.source.polygons), dtype=bool)
+                    for i, t in enumerate(self.tubes):
+                        if i not in grown:
+                            kept[t["faces"]] = True
+                    extra_rest = _only(self.source, kept, False, "MifLodRest")
+                    plain = extra_rest
+                else:
+                    plain = self.source
+            if plain is not None:
+                rest = _count(plain)
                 share = (self.triangles * ratio - spent) / max(1, rest)
-                made.append(_collapsed(self.rest, min(1.0, max(_REST_FLOOR, share))))
+                made.append(_collapsed(plain, min(1.0, max(_REST_FLOOR, share))))
                 sharpen(made[-1], None)
             bm = bmesh.new()
+            out = None
             try:
                 for m in made:
                     bm.from_mesh(m)
                 out = made[0].copy()
                 out.name = name
                 bm.to_mesh(out)
+                out.update()
+            except Exception:
+                if out is not None:
+                    bpy.data.meshes.remove(out)
+                raise
             finally:
                 bm.free()
-            out.update()
         finally:
             for m in made:
                 bpy.data.meshes.remove(m)
+            if extra_rest is not None:
+                bpy.data.meshes.remove(extra_rest)
         row = {"count": len(self.tubes), "minSides": self.min_sides, "keptRound": raised, "triangles": spent}
         if under:
-            row["underMinSides"] = under[:50]
+            row.update(underMinSides=under[:50], underMinSidesTotal=len(under), underMinSidesTruncated=len(under) > 50)
+        if grown:
+            row.update(grownParts=[self.tubes[i]["part"] for i in grown[:50]], grownPartsTotal=len(grown),
+                       grownPartsTruncated=len(grown) > 50,
+                       growthNote="These LOD0 parts grew by over 1% of their longest side and were collapsed with the rest.")
         return out, row
 
     def close(self):

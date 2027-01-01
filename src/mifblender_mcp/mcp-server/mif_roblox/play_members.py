@@ -45,6 +45,10 @@ a cause may carry expect, the "Class.Event" names of this plan's watches it shou
     make {class, parent, name, props, near}  either  Instance.new(class) with props, under parent (a play root path, a path
                             that exists in Edit, or a runtime path); near [x, y, z] puts a part at that offset in the
                             character's HumanoidRootPart frame. Destroyed at the end of the window
+    navigate {point|near|target, within, seconds}  client  (plugin 0.17.26) the player's own character walked there by W,
+                            A, S and D presses chosen from the camera's view, a Space when it stands still 1.5 s (3 at
+                            most); it ends within studs away (flat, default 4) or fails after seconds (default 10) naming
+                            how near it came. move_to is the server's Humanoid:MoveTo; this is the player's own input
     unequip {}              server  the character's Humanoid:UnequipTools
     call {target, method, args, check}  either  one member of PLAY_CALLS (an opt-in list, never a blind call) with typed
                             args; check {prop} or {call, args} on target (or check.target) is read before and after
@@ -53,6 +57,10 @@ a cause may carry expect, the "Class.Event" names of this plan's watches it shou
 
 A step may give "runtime": true with class: its target is a path from a service that only exists in play (made by a make
 cause, or by Roblox: TextChatService.TextChannels), not resolved in Edit; the plugin waits for it in play and checks IsA.
+There is no touch-screen cause: VirtualInput has no touch member, and the only one that sends touches
+(VirtualInputManager:SendTouchEvent) is closed to a plugin (RobloxScriptSecurity). The touch cause is a part touching the
+character. screen_touch, tap and swipe are refused saying so.
+
 An argument of a Class.* parameter may name a play root (@player ...): the plugin resolves it in play.
 
 What a step proved goes to the coverage record (spec "members proven inside a play test count"): a property read whose
@@ -77,11 +85,14 @@ CAUSES = {"key": ("client",), "fire": ("server", "client"), "hold": ("server", "
           "pointer_action": ("client",), "text_input": ("client",), "focus": ("client",), "make": ("server", "client"),
           "unequip": ("server",), "call": ("server", "client"),
           "activate": ("server", "client"), "deactivate": ("server", "client"), "chat": ("client",),
-          "system_message": ("client",), "animate": ("server", "client"), "set": ("server", "client")}
+          "system_message": ("client",), "animate": ("server", "client"), "set": ("server", "client"),
+          "navigate": ("client",)}          # plugin 0.17.26
+NO_TOUCH = ("screen_touch", "tap", "swipe", "pinch")
 CAUSES_PLUGIN = {c: (0, 17, 19) for c in ("mouse_button", "mouse_move", "mouse_delta", "pointer_action", "text_input",
                                           "focus", "make", "unequip", "call", "activate", "deactivate", "chat",
                                           "system_message", "animate")}
 CAUSES_PLUGIN["set"] = (0, 17, 20)
+CAUSES_PLUGIN["navigate"] = (0, 17, 26)
 MAX_STEPS = 2000
 MAX_UNITS_PER_RUN = 400        # props + calls + watches + causes in one play session; a larger plan runs in parts
 REMOTE_NAME = "MifMembersRemote"
@@ -102,6 +113,7 @@ _POINTER = ("UserInputService.PointerAction", "Mouse.WheelForward", "Mouse.Wheel
             "GuiObject.MouseWheelBackward")
 CAUSE_PROVES = {
     "key": {"VirtualInput.SendKey": _KEY, "UserInputService.CreateVirtualInput": _KEY},
+    "navigate": {"VirtualInput.SendKey": _KEY, "UserInputService.CreateVirtualInput": _KEY},
     "mouse_button": {"VirtualInput.SendMouseButton": _MOUSE, "UserInputService.CreateVirtualInput": _MOUSE},
     "mouse_move": {"VirtualInput.SendMousePosition": _MOVE},
     "mouse_delta": {"VirtualInput.SendMouseDelta": _MOVE},
@@ -377,6 +389,10 @@ def _point(cat, step, i, resolve, w, need=True):
 
 def _cause(cat, step, i, side, resolve, w, read_only=lambda _n, _o=None: False):
     c = step["cause"]
+    if c in NO_TOUCH:
+        return None, _bad(i, "no plugin can send a touch: VirtualInput has no touch member and VirtualInputManager:"
+                             "SendTouchEvent is closed to plugins. mouse_button presses the same buttons with the pointer",
+                          rule="no-touch-input")
     if c not in CAUSES:
         return None, _bad(i, "cause is one of %s" % ", ".join(sorted(CAUSES)))
     if side not in CAUSES[c]:
@@ -524,6 +540,34 @@ def _cause(cat, step, i, side, resolve, w, read_only=lambda _n, _o=None: False):
         if why:
             return None, _bad(i, "move_to %s: %s" % (key, why), rule="type")
         w[key] = p
+    elif c == "navigate":
+        given = [k for k in ("point", "near", "target") if step.get(k) is not None]
+        if len(given) != 1:
+            return None, _bad(i, "navigate needs point (in the world), near (an offset in the character's frame) or target "
+                                 "(a part or model), one")
+        within, secs = step.get("within", 4), step.get("seconds", 10)
+        if not isinstance(within, (int, float)) or isinstance(within, bool) or not 1 <= within <= 50:
+            return None, _bad(i, "within (how near is there, in studs) is 1-50")
+        if not isinstance(secs, (int, float)) or isinstance(secs, bool) or not 1 <= secs <= 60:
+            return None, _bad(i, "seconds (the longest it may walk) is 1-60")
+        w.update(within=within, seconds=secs)
+        if given[0] != "target":
+            p, why = V.encode("Vector3", step[given[0]], cat.enums)
+            if why:
+                return None, _bad(i, "navigate %s: %s" % (given[0], why), rule="type")
+            w[given[0]] = p
+            return w, None
+        parts = V.split_path(step["target"])
+        if not parts or parts[0].startswith("@"):
+            return None, _bad(i, "navigate target is the path of a part or a model")
+        if step.get("runtime") is True:
+            w["runtime"] = True
+        else:
+            cls, err = resolve(parts)
+            if err or not cat.is_a(cls, "PVInstance"):
+                return None, _bad(i, "navigate needs a part or a model; %s is %s" % (
+                    V.join_path(parts), cls or (err or {}).get("error")), rule="wrong-class")
+        w["target"] = parts
     elif c == "change_state":
         s = step.get("state")
         if s not in (cat.enums.get("HumanoidStateType") or []):

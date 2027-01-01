@@ -6,7 +6,7 @@
  "pages": {
   "blender": {
    "units": "Blender units, right-handed, +Z up. Check unitSettings for scene scale. Locations are [x,y,z], rotations are radians. A cube's size is its full edge.",
-   "workflow": "Start with status and check writeFolders. Inspect the open file, selection and existing names. Use the actual name returned by creation. Compare the object transform and bounds after moving it. Check mesh quality before delivery. Saving normally writes a copy. Check filepath, sessionFilepath and purgedOrphans.",
+   "workflow": "Start with status and check writeFolders. Inspect the open file, selection and existing names. Use the actual name returned by creation. A prop of several parts is built with bl_batch, one part or row of parts a call: bl_create_primitive, bl_transform_object, bl_add_modifier and bl_create_mesh rows. Compare the object transform and bounds after moving it. Check mesh quality before delivery. Saving normally writes a copy. Check filepath, sessionFilepath and purgedOrphans.",
    "calls": [
     {
      "tool": "bl_status",

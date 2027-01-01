@@ -1270,18 +1270,31 @@ def op_create_udim_image(params):
 
 # --------------------------------------------------------------------------------------------- paint_texture
 
-_PAINT_KEYS = ("image", "material", "input", "object", "uvMap", "layers", "symmetry", "palette", "base")
-_PAINT_LAYER_KEYS = ("fill", "mask", "opacity", "blend", "tiles", "name", "growPx")
+_PAINT_KEYS = ("image", "material", "input", "object", "uvMap", "layers", "symmetry", "palette", "base", "maps",
+               "heightRangeCm", "greenChannel", "paddingPx", "layerFile", "changes", "render", "changedGuides", "overwrite", "look",
+               "see")
+_PAINT_LAYER_KEYS = ("fill", "mask", "opacity", "blend", "tiles", "name", "growPx", "hidden")
+_PAINT_FOLDER_KEYS = ("name", "layers", "mask", "opacity", "growPx", "hidden")
+_PAINT_FOLDER_DEEP = 8
 _PAINT_GROW_MAX = 64
-_PAINT_MASK_KINDS = ("faces", "vertexGroup", "uvBox", "strokes", "image", "text")
+_PAINT_MASK_KINDS = ("faces", "vertexGroup", "uvBox", "strokes", "image", "text", "sources")
 _PAINT_TEXT_KEYS = {"body", "font", "size", "sizePx", "at", "uvBox", "faces", "up", "offset", "rotation", "align", "spacing",
                     "wordSpacing", "lineSpacing", "weight", "margin", "wear", "wearSizePx", "seed"}
 _PAINT_TEXT_SUPER = 8               # samples per texel and axis, for the letters' edges (a design choice)
 _PAINT_TEXT_MIN_PX = 7              # below this many texels per em-height the letters are not readable (a design choice)
 _PAINT_BLENDS = ("MIX", "MULTIPLY", "ADD", "ERASE_ALPHA")
+_PAINT_MAPS = ("color", "roughness", "metallic", "height", "normal")
+_PAINT_SURFACE_KEYS = ("points", "radiusCm", "strength", "falloff", "tip", "space", "spacingCm", "lengthCm", "scatterCm",
+                       "rotation", "align", "rotationVariation", "spacingVariation", "sizeVariation", "strengthVariation", "seed", "depthCm",
+                       "wrapAngle")
+_PAINT_TURNED = ("CHIP", "SPONGE", "SPATTER")    # tips with no up: turned at random unless told otherwise
 _PAINT_NOTES = {
-    "brush": "a stroke is a layer's mask: mask {strokes: [{points [[u, v], ...], radiusPx, strength, falloff}]}",
-    "color": "a layer's fill: {color: [r, g, b(, a)]}, {color: '<palette name>'} or {image: name}",
+    "brush": "a stroke is a layer's mask: mask {strokes: [{points [[u, v], ...], radiusPx, strength, falloff}]} in the image, "
+             "or {strokes: [{points [[x, y, z], ...], radiusCm, tip, seed, ...}]} on the surface of object",
+    "color": "a layer's fill: {color: [r, g, b(, a)]}, {color: '<palette name>'} or {image: name}; with maps also roughness, "
+             "metallic and heightCm",
+    "seed": "seed belongs to a surface stroke: mask {strokes: [{points, radiusCm, tip, seed}]}",
+    "tip": "tip belongs to a surface stroke: mask {strokes: [{points, radiusCm, tip}]}",
     "filepath": "paint_texture paints in memory; save_image writes the image to disk",
 }
 
@@ -1350,9 +1363,41 @@ def _paint_grow(np, m, r):
     return out
 
 
-def _paint_parse_layer(i, lay, ctx, tail):
+def _paint_flatten(layers, ctx, tail, where="layers", around=()):
+    """The layers with their folders opened: [(where, layer, the folders around it as parsed)], bottom first."""
+    out = []
+    for i, lay in enumerate(layers):
+        at = "%s[%d]" % (where, i)
+        if not isinstance(lay, dict) or "layers" not in lay:
+            out.append((at, lay, around))
+            continue
+        bad = sorted(set(lay) - set(_PAINT_FOLDER_KEYS))
+        if bad:
+            raise MifOpError("%s is a folder (it has layers) and takes %s, not %s. %s"
+                             % (at, ", ".join(_PAINT_FOLDER_KEYS), ", ".join(bad), tail))
+        if not isinstance(lay["layers"], list):
+            raise MifOpError("%s.layers takes a list of layers, got %r. %s" % (at, lay["layers"], tail))
+        if len(around) >= _PAINT_FOLDER_DEEP:
+            raise MifOpError("%s: folders go %d deep. %s" % (at, _PAINT_FOLDER_DEEP, tail))
+        ctx["folders"] = ctx.get("folders", 0) + 1
+        ctx["layer"] = 1000000 + ctx["folders"]          # an unseeded stroke of its mask varies by this
+        f = _paint_parse_common(at, lay, ctx, tail)
+        f["name"] = lay.get("name") or "folder %d" % ctx["folders"]
+        out += _paint_flatten(lay["layers"], ctx, tail, at + ".layers", around + (f,))
+    return out
+
+
+def _paint_leaves(layers):
+    """Every layer in a list that may hold folders, whatever else is wrong with it."""
+    for lay in layers if isinstance(layers, list) else ():
+        if isinstance(lay, dict) and "layers" in lay:
+            yield from _paint_leaves(lay["layers"])
+        else:
+            yield lay
+
+
+def _paint_parse_layer(i, where, lay, ctx, tail):
     """One layer checked whole - every refusal here fires before a pixel is written."""
-    where = "layers[%d]" % i
     if not isinstance(lay, dict):
         raise MifOpError("%s must be an object {fill, mask, opacity, blend, tiles}, got %r. %s" % (where, lay, tail))
     bad = sorted(set(lay) - set(_PAINT_LAYER_KEYS))
@@ -1365,15 +1410,29 @@ def _paint_parse_layer(i, lay, ctx, tail):
         raise MifOpError("%s: ERASE_ALPHA takes no fill - it lowers the alpha under the mask. %s" % (where, tail))
     if erase:
         fill = {"color": [0.0, 0.0, 0.0, 1.0]}
-    if not isinstance(fill, dict) or len(fill) != 1 or next(iter(fill)) not in ("color", "image"):
+    data = {}
+    if ctx["maps"] and isinstance(fill, dict) and not erase:
+        data = _paint_parse_data(where, fill, blend_of=str(lay.get("blend", "MIX")).upper(), ctx=ctx, tail=tail)
+        fill = {k: v for k, v in fill.items() if k not in _PAINT_DATA_FILL} or None
+    if fill is None and data:
+        pass
+    elif not isinstance(fill, dict) or len(fill) != 1 or next(iter(fill)) not in ("color", "image"):
+        asked = sorted(set(fill) & set(_PAINT_DATA_FILL)) if isinstance(fill, dict) else []
+        if asked and not ctx["maps"]:
+            raise MifOpError("%s.fill.%s goes into a map of its own - pass maps {color, roughness, metallic, normal, height: image "
+                             "names}, or material alone for the images wired into it. %s" % (where, asked[0], tail))
         raise MifOpError("%s.fill takes exactly one of {color: [r, g, b(, a)] | palette name} or {image: name}, got %r. "
                          "%s" % (where, fill, tail))
     # A STRING OR NOTHING: a mapping or a list went into the reply's layer name as it came (2026-10-28, the version
     # matrix's corrupted-value pass).
     if lay.get("name") is not None and not isinstance(lay["name"], str):
         raise MifOpError("%s.name is text, got %r. %s" % (where, lay["name"], tail))
-    out = {"name": lay.get("name") or "layer %d" % i}
-    if "color" in fill:
+    out = {"name": lay.get("name") or "layer %d" % i, **({"data": data} if data else {})}
+    if fill is not None and ctx["maps"] and "color" not in ctx["maps"]:
+        raise MifOpError("%s paints color and maps has no color image (it has %s). %s" % (where, ", ".join(ctx["maps"]), tail))
+    if fill is None:
+        pass
+    elif "color" in fill:
         out["color"] = _paint_color(fill["color"], ctx["palette"], where + ".fill.color", tail)
     else:
         src = _get_image(fill["image"], tail)
@@ -1381,14 +1440,36 @@ def _paint_parse_layer(i, lay, ctx, tail):
             raise MifOpError("%s.fill.image '%s' is %dx%d and the canvas is %dx%d - resize_image makes them match. %s"
                              % (where, src.name, src.size[0], src.size[1], ctx["size"][0], ctx["size"][1], tail))
         out["fillImage"] = src
-    op = lay.get("opacity", 1.0)
-    if isinstance(op, bool) or not isinstance(op, (int, float)) or not 0.0 <= float(op) <= 1.0:
-        raise MifOpError("%s.opacity takes 0-1, got %r. %s" % (where, op, tail))
-    out["opacity"] = float(op)
     blend = str(lay.get("blend", "MIX")).upper()
     if blend not in _PAINT_BLENDS:
         raise MifOpError("%s.blend '%s' is not one of %s. %s" % (where, blend, ", ".join(_PAINT_BLENDS), tail))
     out["blend"] = blend
+    out.update(_paint_parse_common(where, lay, ctx, tail))
+    tiles = lay.get("tiles")
+    if tiles is not None:
+        on_mesh = out["mask"] is not None and out["mask"][0] == "strokes" and all("tip" in st for st in out["mask"][1])
+        if not on_mesh and (out["mask"] is None or out["mask"][0] not in ("faces", "vertexGroup", "sources")):
+            raise MifOpError("%s.tiles limits a mesh mask (faces, vertexGroup or surface strokes) to the faces whose UVs sit in those "
+                             "tiles; a %s mask is drawn in the image's own 0-1 square. %s"
+                             % (where, out["mask"][0] if out["mask"] else "missing", tail))
+        if not isinstance(tiles, list) or not tiles or any(isinstance(t, bool) or not isinstance(t, int)
+                                                           or not 1001 <= t <= 2000 for t in tiles):
+            raise MifOpError("%s.tiles takes a list of UDIM tile numbers (1001-2000), got %r. %s" % (where, tiles, tail))
+        out["tiles"] = sorted(set(tiles))
+    return out
+
+
+def _paint_parse_common(where, lay, ctx, tail):
+    """What a layer and a folder both have: name, opacity, hidden, growPx and mask."""
+    if lay.get("name") is not None and not isinstance(lay["name"], str):
+        raise MifOpError("%s.name is text, got %r. %s" % (where, lay["name"], tail))
+    if lay.get("hidden") is not None and not isinstance(lay["hidden"], bool):
+        raise MifOpError("%s.hidden takes true or false, got %r. %s" % (where, lay["hidden"], tail))
+    out = {"where": where, "hidden": bool(lay.get("hidden"))}
+    op = lay.get("opacity", 1.0)
+    if isinstance(op, bool) or not isinstance(op, (int, float)) or not 0.0 <= float(op) <= 1.0:
+        raise MifOpError("%s.opacity takes 0-1, got %r. %s" % (where, op, tail))
+    out["opacity"] = float(op)
     grow = lay.get("growPx", 0)
     if isinstance(grow, bool) or not isinstance(grow, int) or not 0 <= grow <= _PAINT_GROW_MAX:
         raise MifOpError("%s.growPx takes a whole number of pixels 0-%d, got %r. %s" % (where, _PAINT_GROW_MAX, grow,
@@ -1406,16 +1487,35 @@ def _paint_parse_layer(i, lay, ctx, tail):
                              % (where, ", ".join(_PAINT_MASK_KINDS), mask, tail))
         kind, val = next(iter(mask.items()))
         out["mask"] = (kind, _paint_parse_mask(where, kind, val, ctx, tail))
-    tiles = lay.get("tiles")
-    if tiles is not None:
-        if out["mask"] is None or out["mask"][0] not in ("faces", "vertexGroup"):
-            raise MifOpError("%s.tiles limits a mesh mask (faces or vertexGroup) to the faces whose UVs sit in those "
-                             "tiles; a %s mask is drawn in the image's own 0-1 square. %s"
-                             % (where, out["mask"][0] if out["mask"] else "missing", tail))
-        if not isinstance(tiles, list) or not tiles or any(isinstance(t, bool) or not isinstance(t, int)
-                                                           or not 1001 <= t <= 2000 for t in tiles):
-            raise MifOpError("%s.tiles takes a list of UDIM tile numbers (1001-2000), got %r. %s" % (where, tiles, tail))
-        out["tiles"] = sorted(set(tiles))
+    return out
+
+
+_PAINT_DATA_FILL = ("roughness", "metallic", "heightCm")
+
+
+def _paint_parse_data(where, fill, blend_of, ctx, tail):
+    """The parts of a fill that go into data maps: roughness and metallic 0-1, heightCm (up is positive)."""
+    out = {}
+    for key in _PAINT_DATA_FILL:
+        if fill.get(key) is None:
+            continue
+        v, lim = fill[key], (-100.0, 100.0) if key == "heightCm" else (0.0, 1.0)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lim[0] <= float(v) <= lim[1]:
+            raise MifOpError("%s.fill.%s takes a number %g to %g, got %r. %s" % (where, key, lim[0], lim[1], v, tail))
+        if key != "heightCm" and key not in ctx["maps"]:
+            raise MifOpError("%s paints %s and maps has no %s image (it has %s). %s"
+                             % (where, key, key, ", ".join(ctx["maps"]), tail))
+        out[key] = float(v)
+    if "heightCm" in out:
+        if "normal" not in ctx["maps"] and "height" not in ctx["maps"]:
+            raise MifOpError("%s paints heightCm and maps has neither a normal nor a height image to take it (it has %s). %s"
+                             % (where, ", ".join(ctx["maps"]), tail))
+        if "normal" in ctx["maps"] and ctx.get("object") is None:
+            raise MifOpError("%s.fill.heightCm becomes slopes in the normal map, which needs the size of a texel on the mesh - "
+                             "pass object. %s" % (where, tail))
+        if blend_of == "MULTIPLY":
+            raise MifOpError("%s.fill.heightCm is set (MIX) or added (ADD); MULTIPLY has no meaning in centimeters. %s"
+                             % (where, tail))
     return out
 
 
@@ -1638,6 +1738,8 @@ def _paint_text(np, w, h, txt, obj, uv_name, where, tail):
 def _paint_parse_mask(where, kind, val, ctx, tail):
     if kind == "text":
         return _paint_parse_text(where, val, ctx, tail)
+    if kind == "sources":
+        return _paint_parse_sources(where + ".mask.sources", val, ctx, tail)
     if kind in ("faces", "vertexGroup"):
         obj = ctx.get("object")
         if obj is None:
@@ -1677,6 +1779,12 @@ def _paint_parse_mask(where, kind, val, ctx, tail):
         sw = "%s.mask.strokes[%d]" % (where, j)
         if isinstance(st, list):
             st = {"points": st}
+        if isinstance(st, dict) and "radiusCm" in st:
+            strokes.append(_paint_parse_surface_stroke(sw, j, st, ctx, tail))
+            continue
+        if isinstance(st, dict) and "radiusPx" not in st and set(st) & (set(_PAINT_SURFACE_KEYS) - {"points", "strength", "falloff"}):
+            raise MifOpError("%s has %s, which belong to a stroke on the surface - give it radiusCm and points [[x, y, z], ...]. %s"
+                             % (sw, ", ".join(sorted(set(st) - {"points", "strength", "falloff"})), tail))
         if not isinstance(st, dict) or sorted(set(st) - {"points", "radiusPx", "strength", "falloff"}):
             raise MifOpError("%s takes {points, radiusPx, strength, falloff}, got %r. %s" % (sw, st, tail))
         pts = st.get("points")
@@ -1695,6 +1803,356 @@ def _paint_parse_mask(where, kind, val, ctx, tail):
             raise MifOpError("%s.falloff takes SMOOTH, LINEAR or CONSTANT, got %r. %s" % (sw, fall, tail))
         strokes.append({"points": pts, "radius": float(rad), "strength": float(stren), "falloff": fall})
     return strokes
+
+
+def _paint_parse_sources(where, val, ctx, tail):
+    """The parts of a mask {sources: [...]}, checked: what is read off the mesh, and strokes that add to it or take away."""
+    from . import surfacemask as SM   # noqa: PLC0415
+    if ctx.get("object") is None:
+        raise MifOpError("%s are read off a mesh - pass object (and uvMap, default the active one). %s" % (where, tail))
+    if not isinstance(val, list) or not val:
+        raise MifOpError("%s takes a list [{type: %s, mode, ...}], got %r. %s" % (where, " | ".join(SM.TYPES), val, tail))
+    out = []
+    for j, src in enumerate(val):
+        at = "%s[%d]" % (where, j)
+        kind = str(src.get("type")).upper() if isinstance(src, dict) else None
+        if kind not in SM.TYPES:
+            raise MifOpError("%s takes {type: %s, ...}, got %r. %s" % (at, " | ".join(SM.TYPES), src, tail))
+        bad = sorted(set(src) - set(SM.COMMON) - set(SM.TYPES[kind]))
+        if bad:
+            raise MifOpError("%s: %s has no %s. It takes %s. %s" % (at, kind, ", ".join(bad), ", ".join(SM.TYPES[kind] + SM.COMMON[1:]),
+                                                                  tail))
+
+        def pair(key, default, lo, hi):
+            """[a, b] with a below b."""
+            v = src.get(key, default)
+            if not isinstance(v, (list, tuple)) or len(v) != 2 or any(isinstance(q, bool) or not isinstance(q, (int, float)) for q in v) \
+                    or not lo <= v[0] < v[1] <= hi:
+                raise MifOpError("%s.%s takes [a, b] with %g <= a < b <= %g, got %r. %s" % (at, key, lo, hi, v, tail))
+            return float(v[0]), float(v[1])
+
+        def vec(key):
+            v = src[key]
+            if not isinstance(v, (list, tuple)) or len(v) != 3 or any(isinstance(q, bool) for q in v):
+                raise MifOpError("%s.%s takes [x, y, z], got %r. %s" % (at, key, v, tail))
+            return finite_floats(list(v), "%s.%s" % (at, key))
+
+        def num(key, default, lo, hi, whole=False):
+            v = src.get(key, default)
+            if isinstance(v, bool) or not isinstance(v, int if whole else (int, float)) or not lo <= v <= hi:
+                raise MifOpError("%s.%s takes %s%g to %g, got %r. %s" % (at, key, "a whole number " if whole else "", lo, hi, v, tail))
+            return v
+        mode = str(src.get("mode") or ("ADD" if kind == "STROKES" else "MULTIPLY")).upper()
+        if mode not in SM.MODES:
+            raise MifOpError("%s.mode takes %s, got %r. %s" % (at, ", ".join(SM.MODES), src["mode"], tail))
+        if j == 0 and mode in ("SUBTRACT", "BREAK"):
+            raise MifOpError("%s takes away from nothing - the first source is what the others work on. %s" % (at, tail))
+        if src.get("invert") is not None and not isinstance(src["invert"], bool):
+            raise MifOpError("%s.invert takes true or false, got %r. %s" % (at, src["invert"], tail))
+        one = {"type": kind, "mode": mode, "amount": float(num("amount", 1.0, 0.0, 1.0)), "invert": bool(src.get("invert")),
+               "levels": pair("levels", None, 0.0, 1.0) if src.get("levels") is not None else None,
+               "soft": float(num("soft", SM.BREAK_SOFT, 0.01, 1.0))}
+        if src.get("soft") is not None and mode != "BREAK":
+            raise MifOpError("%s.soft is how wide the rim of a broken mask is and goes with mode BREAK, not %s. %s" % (at, mode, tail))
+        if kind in ("EDGE", "CAVITY"):
+            if src.get("corner") is not None and not isinstance(src["corner"], bool):
+                raise MifOpError("%s.corner takes true or false, got %r. %s" % (at, src["corner"], tail))
+            one["corner"] = (1 if kind == "EDGE" else -1) if src.get("corner") else 0
+            one.update(width=float(num("widthCm", 0.5, 1e-3, 1000.0)),
+                       bend=pair("bendDeg", [4, 17] if one["corner"] else [15, 60], 0.0, 720.0))
+        elif kind == "FACING":
+            one.update(direction=vec("direction") if src.get("direction") is not None else [0.0, 0.0, 1.0],
+                       angle=pair("angleDeg", [30, 60], 0.0, 180.0))
+            if not any(abs(q) > 1e-9 for q in one["direction"]):
+                raise MifOpError("%s.direction has no length. %s" % (at, tail))
+        elif kind == "HEIGHT":
+            if src.get("heightCm") is None:
+                raise MifOpError("%s: HEIGHT needs heightCm [full up to, none from]. %s" % (at, tail))
+            base = str(src.get("from") or "BOTTOM").upper()
+            if base not in ("BOTTOM", "WORLD"):
+                raise MifOpError("%s.from takes BOTTOM (the mesh's lowest point) or WORLD (z = 0), got %r. %s" % (at, src["from"], tail))
+            one.update(height=pair("heightCm", None, -1e7, 1e7), base=base)
+        elif kind == "DISTANCE":
+            if (src.get("object") is None) == (src.get("point") is None) or src.get("distanceCm") is None:
+                raise MifOpError("%s: DISTANCE needs distanceCm [full up to, none from] and object or point, one of them. %s" % (at, tail))
+            one["distance"] = pair("distanceCm", None, 0.0, 1e6)
+            if src.get("point") is not None:
+                one["point"] = vec("point")
+            else:
+                other = bpy.data.objects.get(src["object"]) if isinstance(src["object"], str) else None
+                if other is None or other.type != "MESH" or not len(other.data.polygons):
+                    raise MifOpError("%s.object: no mesh object with faces named %r. %s" % (at, src["object"], tail))
+                if other == ctx["object"]:
+                    raise MifOpError("%s.object is the painted object itself. %s" % (at, tail))
+                one["object"] = other
+        elif kind == "NOISE":
+            if src.get("sizeCm") is None:
+                raise MifOpError("%s: NOISE needs sizeCm, from one blob to the next. %s" % (at, tail))
+            one.update(size=float(num("sizeCm", None, 1e-3, 1e5)), octaves=num("octaves", 3, 1, 8, True),
+                       seed=num("seed", 0, 0, 2 ** 31 - 1, True), levels=one["levels"] or (None if mode == "BREAK" else (0.35, 0.65)),
+                       stretch=vec("stretch") if src.get("stretch") is not None else [1.0, 1.0, 1.0])
+            if not all(1e-3 <= q <= 1e3 for q in one["stretch"]):
+                raise MifOpError("%s.stretch takes [x, y, z], each 0.001 to 1000, got %r. %s" % (at, src["stretch"], tail))
+        else:
+            strokes = src.get("strokes")
+            if not isinstance(strokes, list) or not strokes:
+                raise MifOpError("%s: STROKES needs strokes, a list. %s" % (at, tail))
+            parsed = []
+            for k, st in enumerate(strokes):
+                if not isinstance(st, dict) or "radiusCm" not in st:
+                    raise MifOpError("%s.strokes[%d] is a stroke on the surface {points [[x, y, z], ...], radiusCm, ...}, got %r. %s"
+                                     % (at, k, st, tail))
+                parsed.append(_paint_parse_surface_stroke("%s.strokes[%d]" % (at, k), k, st, ctx, tail))
+            one["strokes"] = parsed
+        out.append(one)
+    return out
+
+
+def _paint_corner_normals(np, S, obj):
+    """The normals the mesh is shaded with, per triangle corner, in the scene's axes."""
+    me = obj.data
+    nor = np.empty(len(me.loops) * 3, dtype=np.float32)
+    if "calc_normals_split" in me.bl_rna.functions:      # 3.6 - 4.0, where corner_normals is there and holds zeros
+        me.calc_normals_split()
+        me.loops.foreach_get("normal", nor)
+    else:
+        me.corner_normals.foreach_get("vector", nor)
+    turn = np.linalg.inv(np.array(obj.matrix_world, dtype=np.float64)[:3, :3])
+    n = nor.reshape(-1, 3).astype(np.float64)[S.loops] @ turn       # the inverse, transposed, on column vectors
+    return n / np.maximum(np.linalg.norm(n, axis=2, keepdims=True), 1e-12)
+
+
+def _paint_sources(np, ctx, obj, uv_name, w, h, sources, tiles, sym, where, tail):
+    """The mask of a layer whose mask is read off the mesh: (mask [h, w], a row per source)."""
+    from . import surfacebrush as SB, surfacemask as SM   # noqa: PLC0415
+    S = _paint_surface_of(np, ctx, obj, uv_name, w, h, tiles, tail)
+    cm = 100.0 * float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    m, rows = None, []
+    for j, src in enumerate(sources):
+        kind = src["type"]
+        drawn = on = None
+        if kind in ("EDGE", "CAVITY"):
+            if S.bends is None:
+                S.bends, S.piece = SM.edge_bends(np, S.co, S.vids)
+            if len(S.bends[0]) > SM.PIECES_MAX:
+                raise MifOpError("%s.mask.sources[%d]: '%s' has %d bent edges and %d is the most this walks through - paint a lighter mesh "
+                                 "with the same UVs. %s" % (where, j, obj.name, len(S.bends[0]), SM.PIECES_MAX, tail))
+            what = (src["width"], src["corner"])
+            if what not in S.bent:
+                S.bent[what] = SM.bend(np, S, *S.bends, *what)
+            v = S.bent[what]
+            v = SM.ramp(np, v if kind == "EDGE" or src["corner"] else -v, src["bend"][1], src["bend"][0])
+        elif kind == "FACING":
+            v = SM.ramp(np, SM.facing(np, S, _paint_corner_normals(np, S, obj), src["direction"]), *src["angle"])
+        elif kind == "HEIGHT":
+            v = SM.ramp(np, S.P[:, 2] + (S.origin[2] if src["base"] == "WORLD" else 0.0), *src["height"])
+        elif kind == "DISTANCE":
+            if "point" in src:
+                d = S.P - (np.array(src["point"]) * cm - S.origin).astype(np.float32)
+                d = np.sqrt((d * d).sum(axis=1))
+            else:
+                other = src["object"]
+                other.data.calc_loop_triangles()
+                ids = np.empty(len(other.data.loop_triangles) * 3, dtype=np.int32)
+                other.data.loop_triangles.foreach_get("vertices", ids)
+                co = np.empty(len(other.data.vertices) * 3, dtype=np.float32)
+                other.data.vertices.foreach_get("co", co)
+                co = SB.moved(np, co.reshape(-1, 3).astype(np.float64), np.array(other.matrix_world, dtype=np.float64)) * cm - S.origin
+                if len(ids) // 3 > SM.PIECES_MAX:
+                    raise MifOpError("%s.mask.sources[%d]: '%s' has %d triangles and %d is the most this walks through. %s"
+                                     % (where, j, other.name, len(ids) // 3, SM.PIECES_MAX, tail))
+                d = SM.distance(np, S, co[ids.reshape(-1, 3)], src["distance"][1])
+            v = SM.ramp(np, np.minimum(d, 1e9), *src["distance"])
+        elif kind == "NOISE":
+            # only where it can change something: worn edges are a tenth of a part, and noise is the dearest source
+            on = np.nonzero(m > 0)[0] if m is not None and src["mode"] != "ADD" else None
+            v = SM.noise(np, S.P if on is None else S.P[on], src["size"], src["octaves"], src["seed"], src["stretch"])
+            if src["levels"] is None:
+                v = SM.evened(np, v)
+        else:
+            drawn, _prof, _idx, facts = _paint_surface(np, ctx, obj, uv_name, w, h, src["strokes"], tiles, sym,
+                                                       "%s.mask.sources[%d]" % (where, j), tail)
+            v = np.clip(drawn.ravel()[S.tex], 0.0, 1.0)
+        if src["levels"] is not None:
+            v = SM.ramp(np, v, src["levels"][1], src["levels"][0])
+        v = (1.0 - v if src["invert"] else v) * src["amount"]
+        rows.append({"type": kind, "mode": src["mode"], "meanStrength": round(float(v.mean()), 6) if len(v) else 0.0,
+                     "reachedShare": round(float((v > 0).mean()), 6) if len(v) else 0.0, **({"surface": facts} if drawn is not None else {})})
+        if on is not None:
+            m = m.copy()                                 # it may be the edge mask kept for the next layer
+            m[on] = SM.combine(np, m[on], v, src["mode"], src["soft"])
+        else:
+            m = v if m is None else SM.combine(np, m, v, src["mode"], src["soft"])
+    field = np.zeros(w * h, dtype=np.float32)
+    SB._raise_to(np, S, field, S.tex, m.astype(np.float32))
+    if S.pad is not None and len(S.pad[0]):
+        field[S.pad[0]] = field[S.pad[1]]
+    return field.reshape(h, w), rows
+
+
+def _paint_parse_surface_stroke(sw, j, st, ctx, tail):
+    """A stroke on the mesh, checked: points [x, y, z], sizes in centimeters, a tip and how its marks vary."""
+    from . import surfacebrush as SB   # noqa: PLC0415
+    if ctx.get("object") is None:
+        raise MifOpError("%s has radiusCm, a stroke on a mesh - pass object (and uvMap, default the active one). %s" % (sw, tail))
+    bad = sorted(set(st) - set(_PAINT_SURFACE_KEYS))
+    if bad:
+        raise MifOpError("%s has no %s. A surface stroke takes %s. %s" % (sw, ", ".join(bad), ", ".join(_PAINT_SURFACE_KEYS), tail))
+    pts = st.get("points")
+    if (not isinstance(pts, list) or not pts or any(not isinstance(q, list) or len(q) != 3
+                                                    or any(isinstance(c, bool) for c in q) for q in pts)):
+        raise MifOpError("%s.points takes [[x, y, z], ...] on the mesh (one point is a dab), got %r. %s" % (sw, pts, tail))
+    pts = [finite_floats(list(q), sw + ".points") for q in pts]
+
+    def num(key, default, lo, hi):
+        v = st.get(key)
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= float(v) <= hi:
+            raise MifOpError("%s.%s takes %g to %g, got %r. %s" % (sw, key, lo, hi, v, tail))
+        return float(v)
+
+    def word(key, default, allowed):
+        v = str(st.get(key) or default).upper()
+        if v not in allowed:
+            raise MifOpError("%s.%s takes %s, got %r. %s" % (sw, key, ", ".join(allowed), st[key], tail))
+        return v
+    tip, image = st.get("tip"), None
+    if isinstance(tip, dict):
+        if set(tip) != {"image"}:
+            raise MifOpError("%s.tip takes a name (%s) or {image: name}, got %r. %s" % (sw, ", ".join(SB.TIPS[:-1]), tip, tail))
+        image, tip = _get_image(tip["image"], tail), "IMAGE"
+        if not image.size[0] or image.source == "TILED":
+            raise MifOpError("%s.tip.image '%s' has no pixels to read (0x0 or tiled). %s" % (sw, image.name, tail))
+    else:
+        tip = word("tip", "ROUND", SB.TIPS[:-1])
+    out = {"tip": tip, "tipImage": image, "points": pts, "radiusCm": num("radiusCm", None, 1e-4, 10000.0),
+           "strength": num("strength", 1.0, 1e-6, 1.0), "space": word("space", "WORLD", ("WORLD", "LOCAL")),
+           "align": word("align", "PATH", ("PATH", "UP")), "scatter": num("scatterCm", 0.0, 0.0, 10000.0),
+           "rotation": num("rotation", 0.0, -360.0, 360.0),
+           "rotationVariation": num("rotationVariation", 180.0 if tip in _PAINT_TURNED else 0.0, 0.0, 180.0),
+           "spacingVariation": num("spacingVariation", 0.0, 0.0, 1.0), "sizeVariation": num("sizeVariation", 0.0, 0.0, 0.95),
+           "strengthVariation": num("strengthVariation", 0.0, 0.0, 1.0),
+           "wrapAngle": num("wrapAngle", 80.0, 5.0, 170.0), "spacing": num("spacingCm", None, 1e-4, 10000.0),
+           "length": num("lengthCm", None, 1e-4, 100000.0)}
+    if out["radiusCm"] is None:
+        raise MifOpError("%s.radiusCm takes 0.0001 to 10000, got None. %s" % (sw, tail))
+    if st.get("falloff") is not None and tip != "ROUND":
+        raise MifOpError("%s.falloff shapes the ROUND tip; %s has an edge of its own. %s" % (sw, tip, tail))
+    out["falloff"] = word("falloff", "SMOOTH", ("SMOOTH", "LINEAR", "CONSTANT"))
+    if out["length"] is not None and tip not in SB.SWEPT:
+        raise MifOpError("%s.lengthCm is the length of one %s mark; %s has none. %s" % (sw, " / ".join(SB.SWEPT), tip, tail))
+    one_mark = len(pts) > 1 and out["spacing"] is None and (tip in SB.SWEPT or tip == "ROUND")
+    if one_mark:
+        idle = [k for k in ("lengthCm", "scatterCm", "rotation", "rotationVariation", "spacingVariation", "sizeVariation",
+                             "strengthVariation", "align")
+                if st.get(k) is not None]
+        if idle:
+            raise MifOpError("%s: %s along a path is one unbroken mark, so %s would do nothing - spacingCm sets marks of their own "
+                             "along it. %s" % (sw, tip, ", ".join(idle), tail))
+    seed = st.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2 ** 31):
+        raise MifOpError("%s.seed takes a whole number 0-2147483647, got %r. %s" % (sw, seed, tail))
+    # without a seed the stroke's place in the list decides, so two alike strokes differ and the same call repeats itself
+    out["seed"] = [seed] if seed is not None else [0, 1 + j, 1 + ctx["layer"]]
+    deep = num("depthCm", None, 1e-4, 10000.0)
+    out["depthAuto"] = deep is None
+    out["depth"] = deep if deep is not None else out["radiusCm"] * (0.5 if out["wrapAngle"] < 90.0 else 1.0)
+    return out
+
+
+def _paint_surface_of(np, ctx, obj, uv_name, w, h, tiles, tail):
+    """The mesh's texels with their places, worked out once a call."""
+    from . import surfacebrush as SB   # noqa: PLC0415
+    bpy.context.view_layer.update()      # matrix_world is the old one until then, after a move in the same call or batch
+    cm = 100.0 * float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    key = tuple(tiles) if tiles else None
+    S = ctx["surfaces"].get(key)
+    if S is None:
+        S = ctx["surfaces"][key] = SB.Surface(np, obj, uv_name, w, h, tiles, cm)
+        if not len(S.tex):
+            raise MifOpError("no face of '%s' has a texel of its own in '%s'%s - uv_unwrap first. %s"
+                             % (obj.name, uv_name, " on those tiles" if tiles else "", tail))
+        S.pad = S.pads(ctx["padding"]) if ctx["padding"] else None
+        S.bends, S.bent = None, {}
+    return S
+
+
+def _paint_surface(np, ctx, obj, uv_name, w, h, strokes, tiles, sym, where, tail):
+    """The surface strokes of one layer: (mask, depth profile, the texels they touched, reply row). Both fields are dense, in
+    image order; the texels past the islands' borders carry their island's value."""
+    from . import surfacebrush as SB   # noqa: PLC0415
+    S = _paint_surface_of(np, ctx, obj, uv_name, w, h, tiles, tail)
+    cm = 100.0 * float(bpy.context.scene.unit_settings.scale_length or 1.0)
+    mask, prof = np.zeros(w * h, dtype=np.float32), np.zeros(w * h, dtype=np.float32)
+    mw = np.array(obj.matrix_world, dtype=np.float64)
+    inv = np.linalg.inv(mw) if sym else None
+    row = {"marks": 0, "stamps": 0, "lengthCm": 0.0, "snapCm": 0.0, "marksOffSurface": 0, "marksWithoutTexel": 0}
+    todo, gaps = [], []
+    for j, st in enumerate(strokes):
+        pts = np.array(st["points"], dtype=np.float64)
+        if st["space"] == "LOCAL":
+            pts = SB.moved(np, pts, mw)
+        sets = [pts]
+        if sym:
+            loc = SB.moved(np, pts, inv)
+            loc[:, "XYZ".index(sym)] *= -1.0
+            sets.append(SB.moved(np, loc, mw))
+        rng = np.random.default_rng(st["seed"])
+        plan = dict(st, radius=st["radiusCm"], lattice=rng.random((64, 64)))
+        if st["tipImage"] is not None:
+            if st["tipImage"].name not in ctx["tips"]:
+                ctx["tips"][st["tipImage"].name] = SB.tip_levels(np, _pixels_of(np, st["tipImage"]))
+            plan["image"] = ctx["tips"][st["tipImage"].name]
+        for at in sets:
+            try:
+                marks, facts = SB.plan_stroke(np, S, plan, rng, list(at * cm - S.origin))
+            except SB.OffSurface as e:
+                raise MifOpError("%s.mask.strokes[%d].points[%d]%s is %.3g cm off '%s' (more than %.3g cm) - give points on the mesh "
+                                 "as it is without its modifiers, in space WORLD or LOCAL. %s"
+                                 % (where, j, e.args[0], " mirrored" if at is not pts else "", e.args[1], obj.name, e.args[2], tail))
+            if facts["stamps"] > SB.MARKS_MAX or row["marks"] + len(marks) > SB.MARKS_MAX:
+                raise MifOpError("%s.mask.strokes[%d] makes %d marks and %d is the most one layer takes - a larger spacingCm. %s"
+                                 % (where, j, max(facts["stamps"], len(marks)), SB.MARKS_MAX, tail))
+            todo += marks
+            gaps += facts["gaps"] if st["scatter"] == 0 else []
+            row["marks"] += len(marks)
+            row["stamps"] += facts["stamps"]
+            row["lengthCm"] += facts["length"]
+            row["snapCm"] = max(row["snapCm"], facts["snapCm"])
+            row["marksOffSurface"] += facts["off"]
+    touched, row["marksWithoutTexel"], taus, thin = SB.paint_marks(np, S, todo, mask, prof)
+    if not touched:
+        raise MifOpError("%s.mask.strokes reached no texel of '%s' (%d marks) - radiusCm is far below a texel, or the points lie on "
+                         "faces outside the UV tile. %s" % (where, obj.name, row["marks"], tail))
+    flag = np.zeros(w * h, dtype=bool)
+    for t in touched:
+        flag[t] = True
+    if S.pad is not None and len(S.pad[0]):
+        to, src = S.pad
+        hit = flag[src]
+        to, src = to[hit], src[hit]
+        mask[to], prof[to] = mask[src], prof[src]
+        flag[to] = True
+        row["paddedTexels"] = int(len(to))
+    both = int(flag[S.stacked].sum()) if len(S.stacked) else 0
+    tau = float(np.median(taus))
+    row.update(lengthCm=round(row["lengthCm"], 4), snapCm=round(row["snapCm"], 5), texelCm=round(tau, 6),
+               texelsPerCm=round(1.0 / tau, 3), sharedTexels=both,
+               # strokes of one spacing: the mean; of several: the smallest and the largest
+               **({"spacingCm": round(float(np.mean(gaps)), 5) if max(gaps) - min(gaps) <= 0.1 * max(gaps)
+                   else [round(min(gaps), 5), round(max(gaps), 5)]} if gaps else {}))
+    notes = []
+    if both:
+        notes.append("%d painted texels hold two places of the mesh (stacked or mirrored UV islands), so the paint shows on both" % both)
+    if thin:
+        notes.append("%d of %d marks are narrower than 1.5 texels (a texel is %.3g cm here), so they come out faint - a larger "
+                     "image, more UV area, or a repeating detail map for hair-fine lines" % (thin, row["marks"], tau))
+    if row["marksOffSurface"]:
+        notes.append("%d scattered marks fell beside the mesh and were left out" % row["marksOffSurface"])
+    if notes:
+        row["warnings"] = notes
+    return mask.reshape(h, w), prof.reshape(h, w), np.nonzero(flag)[0], row
 
 
 def _paint_tris(np, obj, uv_name, face_ids, tiles):
@@ -1801,8 +2259,295 @@ def _pixels_of(np, img):
     return a.reshape(img.size[1], img.size[0], 4)
 
 
+def _paint_wired(mat, tail):
+    """The images a material reads for color, roughness, metallic and normal, with the channel a Separate node picks:
+    {role: (image, channel or None)}."""
+    from .ops_material import principled_socket   # noqa: PLC0415
+    tree = mat.node_tree if mat.use_nodes else None
+    bsdf = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if tree else None
+    if bsdf is None:
+        raise MifOpError("material '%s' has no Principled BSDF to read maps from - pass maps. %s" % (mat.name, tail))
+    out = {}
+    for role, which in (("color", "baseColor"), ("roughness", "roughness"), ("metallic", "metallic"), ("normal", "normal")):
+        sock = principled_socket(bsdf, which)
+        todo, seen = [(sock, None)] if sock is not None else [], 0
+        while todo and seen < 8 and role not in out:
+            seen += 1
+            cur, ch = todo.pop(0)
+            for link in cur.links if cur.is_linked else ():
+                node = link.from_node
+                if node.type == "TEX_IMAGE" and node.image is not None:
+                    out[role] = (node.image, "A" if link.from_socket.name == "Alpha" else ch)
+                    break
+                if node.type in ("SEPARATE_COLOR", "SEPRGB"):
+                    ch = {"Red": "R", "R": "R", "Green": "G", "G": "G", "Blue": "B", "B": "B"}.get(link.from_socket.name, ch)
+                todo.extend((i, ch) for i in node.inputs if i.is_linked)
+    return out
+
+
+def _paint_maps_of(params, tail):
+    """The canvases of a call that paints several maps at once: {role: (image, channel or None)}, or None for a call that
+    paints one image."""
+    raw = params.get("maps")
+    if raw is None:
+        layers = params.get("layers")
+        wants = any(isinstance(lay, dict) and isinstance(lay.get("fill"), dict) and set(lay["fill"]) & set(_PAINT_DATA_FILL)
+                    for lay in _paint_leaves(layers))
+        if not wants or params.get("material") is None or params.get("input") is not None or params.get("image") is not None:
+            return None
+        name = take(params, "material", default=None, kind=str)
+        mat = bpy.data.materials.get(name)
+        if mat is None:
+            have = sorted(m.name for m in bpy.data.materials)[:25]
+            raise MifOpError("no material named '%s'. Present: %s. %s" % (name, ", ".join(have) or "(none)", tail))
+        fills = [lay.get("fill") if isinstance(lay, dict) and isinstance(lay.get("fill"), dict) else {}
+                 for lay in _paint_leaves(params["layers"])]
+        need = {"color": any("color" in f or "image" in f for f in fills), "normal": any("heightCm" in f for f in fills),
+                "roughness": any("roughness" in f for f in fills), "metallic": any("metallic" in f for f in fills)}
+        out = {role: v for role, v in _paint_wired(mat, tail).items() if need[role]}
+        if not out:
+            raise MifOpError("no Image Texture feeds material '%s' - set_material_texture or create_image with material + input "
+                             "wires one, or pass maps. %s" % (name, tail))
+    else:
+        if any(params.get(k) is not None for k in ("image", "material", "input", "base")):
+            raise MifOpError("maps names every canvas itself - leave out image, material, input and base. %s" % tail)
+        if not isinstance(raw, dict) or not raw or set(raw) - set(_PAINT_MAPS):
+            raise MifOpError("maps takes {%s: image name, or {image, channel R|G|B|A} for a packed map}, got %r. %s"
+                             % (", ".join(_PAINT_MAPS), raw, tail))
+        out = {}
+        for role, val in raw.items():
+            ch = None
+            if isinstance(val, dict):
+                if set(val) - {"image", "channel"} or role in ("color", "normal"):
+                    raise MifOpError("maps.%s takes %s, got %r. %s" % (role, "an image name" if role in ("color", "normal") else
+                                                                       "an image name or {image, channel}", val, tail))
+                ch, val = val.get("channel"), val.get("image")
+                if ch is not None and ch not in ("R", "G", "B", "A"):
+                    raise MifOpError("maps.%s.channel takes R, G, B or A, got %r. %s" % (role, ch, tail))
+            if not isinstance(val, str):
+                raise MifOpError("maps.%s takes an image name, got %r. %s" % (role, val, tail))
+            out[role] = (_get_image(val, tail), ch)
+    used = {}
+    for role, (img, ch) in out.items():
+        if img.source == "TILED":
+            raise MifOpError("'%s' (%s) is a tiled (UDIM) image and Python reaches its first tile's pixels only - paint each tile's "
+                             "image. %s" % (img.name, role, tail))
+        if not img.size[0] or not img.size[1]:
+            raise MifOpError("'%s' (%s) has no pixels (0x0 - a missing file?). %s" % (img.name, role, tail))
+        for c in (ch,) if ch else ("R", "G", "B"):
+            if (img.name, c) in used:
+                raise MifOpError("maps.%s and maps.%s would both write channel %s of '%s' - name a channel for each part of a packed "
+                                 "map. %s" % (used[(img.name, c)], role, c, img.name, tail))
+            used[(img.name, c)] = role
+    sizes = {tuple(img.size) for img, _ch in out.values()}
+    if len(sizes) > 1:
+        raise MifOpError("the maps differ in size (%s) - resize_image makes them match. %s"
+                         % (", ".join("%s %dx%d" % (i.name, i.size[0], i.size[1]) for i, _c in out.values()), tail))
+    return out
+
+
+def _paint_maps(np, maps, parsed, ctx, obj, uv_name, w, h, sym, green, height_range, tail):
+    """Every layer into every map its fill names, through one mask; the painted height then laid over the normal map. Only the
+    texels a layer touches are computed. Nothing is written before the last layer is done."""
+    from . import surfacebrush as SB   # noqa: PLC0415
+    flat = {}
+    for img, _ch in maps.values():
+        if img.name not in flat:
+            flat[img.name] = ctx["start"][img.name] if ctx["start"] else _pixels_of(np, img).reshape(-1, 4)
+    clamp = {img.name: not img.is_float for img, _ch in maps.values()}
+    cols = {role: [0, 1, 2] if ch is None else ["RGBA".index(ch)] for role, (_i, ch) in maps.items()}
+    wants_h = any("heightCm" in lay.get("data", {}) for lay in parsed)
+    H = H0 = None
+    if wants_h:
+        bpy.context.view_layer.update()  # the size of a texel is read off matrix_world
+        if "height" in maps:
+            H0 = (flat[maps["height"][0].name][:, cols["height"][0]] - 0.5) * (2.0 * height_range)
+            H = H0.copy()
+        else:
+            H = np.zeros(w * h, dtype=np.float32)
+    rows, changed, h_idx = [], {}, []
+    for lay in parsed:
+        m, prof, idx, facts = _paint_layer_mask(np, lay, ctx, obj, uv_name, w, h, sym, tail)
+        m = np.clip(m, 0.0, 1.0).ravel()
+        if idx is None:
+            idx = np.nonzero(m > 0)[0]
+        a = m[idx] * lay["opacity"]
+        blend, data = lay["blend"], lay.get("data", {})
+        wrote = []
+
+        def mix(role, old, new, alpha):
+            changed[role] = changed.get(role, 0) + int((alpha > 0).sum())
+            wrote.append(role)
+            if blend == "MIX":
+                return old * (1.0 - alpha) + new * alpha
+            if blend == "MULTIPLY":
+                return old * (1.0 - alpha) + old * new * alpha
+            return old + new * alpha
+        if blend == "ERASE_ALPHA":
+            if "color" not in maps:
+                raise MifOpError("layer '%s' erases alpha and maps has no color image. %s" % (lay["name"], tail))
+            px = flat[maps["color"][0].name]
+            px[idx, 3] = px[idx, 3] * (1.0 - a)
+            changed["color"] = changed.get("color", 0) + int((a > 0).sum())
+            wrote.append("color")
+        elif "color" in lay or "fillImage" in lay:
+            px = flat[maps["color"][0].name]
+            src = (np.broadcast_to(np.array(lay["color"], dtype=np.float32), (len(idx), 4)) if "color" in lay
+                   else _pixels_of(np, lay["fillImage"]).reshape(-1, 4)[idx])
+            ac = a * src[:, 3]
+            old = px[idx]
+            new = np.empty_like(old)
+            new[:, :3] = mix("color", old[:, :3], src[:, :3], ac[:, None])
+            new[:, 3] = ac + old[:, 3] * (1.0 - ac) if blend == "MIX" else old[:, 3]
+            px[idx] = np.clip(new, 0.0, 1.0) if clamp[maps["color"][0].name] else new
+        for role in ("roughness", "metallic"):
+            if role in data:
+                px = flat[maps[role][0].name]
+                # one column at a time: a packed map's other channels are other maps
+                val = np.clip(mix(role, px[idx, cols[role][0]], np.float32(data[role]), a), 0.0, 1.0)
+                for c in cols[role]:
+                    px[idx, c] = val
+        if "heightCm" in data:
+            ah = (np.clip(prof.ravel()[idx], 0.0, 1.0) * lay["opacity"]) if prof is not None else a
+            H[idx] = H[idx] * (1.0 - ah) + data["heightCm"] * ah if blend == "MIX" else H[idx] + data["heightCm"] * ah
+            h_idx.append(idx)
+            wrote.append("height")
+        covered = int((m > 0).sum())
+        rows.append({"name": lay["name"], "blend": blend, "opacity": lay["opacity"], "mask": lay["mask"][0] if lay["mask"] else None,
+                     "coveragePx": covered, "coverageShare": round(covered / float(w * h), 6),
+                     "meanStrength": round(float(m.mean()), 6), "tiles": lay.get("tiles"), "maps": wrote, **facts})
+    out = {"changedPx": changed}
+    if wants_h:
+        flag = np.zeros(w * h, dtype=bool)
+        for i in h_idx:
+            flag[i] = True
+        touched = np.nonzero(flag)[0]
+        delta = H if H0 is None else H - H0
+        out["heightCm"] = [round(float(delta[touched].min()), 5), round(float(delta[touched].max()), 5)] if len(touched) else [0, 0]
+        warn = []
+        if "height" in maps:
+            img, _ch = maps["height"]
+            v = 0.5 + H[touched] / (2.0 * height_range)
+            over = int(((v < 0) | (v > 1)).sum())
+            for c in cols["height"]:
+                flat[img.name][touched, c] = np.clip(v, 0.0, 1.0)
+            changed["height"] = int(len(touched))
+            out["heightRangeCm"] = height_range
+            if over:
+                warn.append("%d texels are higher or lower than heightRangeCm %g and were cut off there" % (over, height_range))
+            if not img.is_float:
+                warn.append("'%s' holds 256 heights, %.3g cm apart - create_image with float true holds them all"
+                            % (img.name, 2.0 * height_range / 255.0))
+        if "normal" in maps:
+            surfaces = ctx["surfaces"]
+            S = surfaces.get(None) or next(iter(surfaces.values()), None)
+            if S is None:
+                S = SB.Surface(np, obj, uv_name, w, h, None, 100.0 * float(bpy.context.scene.unit_settings.scale_length or 1.0))
+                S.pad = S.pads(ctx["padding"]) if ctx["padding"] else None
+            i, red, grn = SB.slopes(np, S, delta, touched)
+            if S.pad is not None and len(S.pad[0]):
+                where = np.full(w * h, -1, dtype=np.int32)
+                where[i] = np.arange(len(i), dtype=np.int32)
+                src = where[S.pad[1]]
+                hit = src >= 0
+                i, red, grn = (np.concatenate([i, S.pad[0][hit]]), np.concatenate([red, red[src[hit]]]),
+                               np.concatenate([grn, grn[src[hit]]]))
+            steep = (np.abs(red) > 1e-6) | (np.abs(grn) > 1e-6)
+            i, red, grn = i[steep], red[steep], grn[steep]
+            px = flat[maps["normal"][0].name]
+            if len(i):
+                px[i, :3] = SB.tilt_normals(np, px[i, :3], red, grn, green == "DIRECTX")
+                out["steepestDeg"] = round(math.degrees(math.atan(float(np.sqrt(red * red + grn * grn).max()))), 2)
+            changed["normal"] = int(len(i))
+        if warn:
+            out["warnings"] = warn
+    done = set()
+    for role, (img, _ch) in maps.items():
+        if (role in changed or ctx["start"]) and img.name not in done:
+            done.add(img.name)
+            img.pixels.foreach_set(flat[img.name].ravel())
+            img.update()
+    return rows, out
+
+
+def _paint_layer_mask(np, lay, ctx, obj, uv_name, w, h, sym, tail):
+    """One layer's mask: (mask [h, w], depth profile or None, the texels it touches when they are known, facts for the row)."""
+    mirrored, text_row, prof, idx, surface, source_rows = 0, None, None, None, None, None
+    if lay["mask"] is None:
+        m = np.ones((h, w), dtype=np.float32)
+    else:
+        kind, val = lay["mask"]
+        if kind == "faces":
+            faces = list(val)
+            if sym:
+                extra = _paint_mirror_faces(obj, faces, sym)
+                mirrored = len(extra)
+                faces += extra
+            uvs, vids = _paint_tris(np, obj, uv_name, faces, lay.get("tiles"))
+            m = _paint_raster(np, w, h, uvs, np.ones(vids.shape, dtype=np.float32))
+        elif kind == "vertexGroup":
+            wts = np.zeros(len(obj.data.vertices), dtype=np.float32)
+            for v in obj.data.vertices:
+                for g in v.groups:
+                    if g.group == val:
+                        wts[v.index] = g.weight
+            uvs, vids = _paint_tris(np, obj, uv_name, range(len(obj.data.polygons)), lay.get("tiles"))
+            m = _paint_raster(np, w, h, uvs, wts[vids] if len(vids) else np.zeros((0, 3)))
+        elif kind == "uvBox":
+            boxes = [val]
+            if sym:
+                boxes.append([1.0 - val[2], val[1], 1.0 - val[0], val[3]])
+            m = np.zeros((h, w), dtype=np.float32)
+            xs = (np.arange(w) + 0.5) / w
+            ys = (np.arange(h) + 0.5) / h
+            for b in boxes:
+                m = np.maximum(m, np.outer((ys >= b[1]) & (ys <= b[3]), (xs >= b[0]) & (xs <= b[2])))
+        elif kind == "strokes":
+            on_mesh = [st for st in val if "tip" in st]
+            flat = [st for st in val if "tip" not in st]
+            if on_mesh:
+                m, prof, idx, surface = _paint_surface(np, ctx, obj, uv_name, w, h, on_mesh, lay.get("tiles"), sym,
+                                                       lay["where"], tail)
+                if flat:
+                    drawn = _paint_strokes(np, w, h, flat, bool(sym))
+                    m, prof, idx = np.maximum(m, drawn), np.maximum(prof, drawn), None
+            else:
+                m = _paint_strokes(np, w, h, val, bool(sym))
+        elif kind == "sources":
+            m, source_rows = _paint_sources(np, ctx, obj, uv_name, w, h, val, lay.get("tiles"), sym, lay["where"], tail)
+        elif kind == "text":
+            m, text_row = _paint_text(np, w, h, val, obj, uv_name, lay["where"], tail)
+        else:
+            mp = _pixels_of(np, val)
+            m = (0.2126 * mp[..., 0] + 0.7152 * mp[..., 1] + 0.0722 * mp[..., 2]).astype(np.float32)
+    facts = {"mirroredFaces": mirrored, **({"text": text_row} if text_row else {}), **({"surface": surface} if surface else {}),
+             **({"sources": source_rows} if source_rows else {})}
+    if lay.get("growPx"):
+        before = int((m > 0).sum())
+        m = _paint_grow(np, m, lay["growPx"])
+        prof = _paint_grow(np, prof, lay["growPx"]) if prof is not None else None
+        idx = None
+        facts.update(growPx=lay["growPx"], grownPx=int((m > 0).sum()) - before)
+    for f in lay.get("folders", ()):
+        # a folder's mask and opacity hold back each layer in it; the mask is worked out once
+        if f["mask"] is not None:
+            if "drawn" not in f:
+                f["drawn"] = np.clip(_paint_layer_mask(np, f, ctx, obj, uv_name, w, h, sym, tail)[0], 0.0, 1.0).astype(np.float32)
+            m = m * f["drawn"]
+            prof = prof * f["drawn"] if prof is not None else None
+        if f["opacity"] < 1.0:
+            m = m * f["opacity"]
+            prof = prof * f["opacity"] if prof is not None else None
+    if lay.get("folders"):
+        facts["folder"] = [f["name"] for f in lay["folders"]]
+    if lay.get("seen") is not None:
+        lay["seen"]["mask"] = m
+    return m, prof, idx, facts
+
+
 def op_paint_texture(params):
-    """Paint an image in layers - fills through masks of faces, a vertex group, a UV box, brush strokes or an image.
+    """Paint an image in layers - fills through masks of faces, a vertex group, a UV box, brush strokes or an image - or a set
+    of maps at once (color, roughness, metallic, normal, height), with strokes laid on the mesh in centimeters.
 
     THE GAP (spec, "Paint a texture through Blender's own tools, in layers", 2026-10-06): nothing painted an image -
     dynamic paint is a physics wetmap and bake_texture only bakes. A skin edit is a stack: a fill over the whole mesh,
@@ -1822,7 +2567,8 @@ def op_paint_texture(params):
                                        axis; strokes and uvBox mirror across the middle of the UV tile (a symmetric
                                        unwrap)
       layers [{fill {color | image}, mask {faces [i] | 'all' | vertexGroup | uvBox [u0, v0, u1, v1] |
-              strokes [{points [[u, v]], radiusPx 4, strength 1, falloff SMOOTH|LINEAR|CONSTANT}] | image | text {...}},
+              strokes [{points [[u, v]], radiusPx 4, strength 1, falloff SMOOTH|LINEAR|CONSTANT} | {points [[x, y, z]],
+              radiusCm, tip, ...}] | image | text {...}},
               opacity 0-1, blend MIX|MULTIPLY|ADD|ERASE_ALPHA, tiles [1001], growPx, name}]   bottom first; no mask paints the
                                        whole image; a vertexGroup mask is the weight; tiles keeps a mesh mask to faces
                                        whose UVs sit in those tiles; growPx (0-64) dilates the layer's mask that
@@ -1836,12 +2582,99 @@ def op_paint_texture(params):
       lineSpacing (1); weight (-0.1 to 0.1 em) thickens or thins the strokes; wear (0-0.95) takes that share of the paint
       away in patches of wearSizePx (0.04 em), by seed}. The row's text says the size in texels, edgeTexels (partly covered) and
       cutOffShare. symmetry leaves a text alone.
+    A STROKE ON THE SURFACE has radiusCm: {points [[x, y, z], ...] on the mesh, radiusCm, tip, ...}. It goes over UV borders with one
+      width, wherever the islands lie, does not reach the back of a thin wall, and the texels just past an island's border are
+      padded (paddingPx, 8). Points are on object without its modifiers, space WORLD (default) or LOCAL; the leg between two
+      points follows the surface. One point is a dab.
+      tip           ROUND (falloff SMOOTH | LINEAR | CONSTANT), SCRATCH, BRISTLE, DRIP: one unbroken mark along the path; with
+                    spacingCm, or from one point, marks of their own, lengthCm long (a DRIP runs down). CHIP, SPONGE,
+                    SPATTER and {image: name} (luminance x alpha, over 2 x radiusCm): stamps, spacingCm apart along the path.
+                    The built-in tips are computed for every mark anew, so no two are alike and their edges are as sharp as
+                    the texture allows
+      scatterCm     moves each mark up to this far to the side; rotation (degrees) turns it against the path (align PATH) or
+                    against up (align UP); rotationVariation (CHIP, SPONGE and SPATTER 180), spacingVariation,
+                    sizeVariation and strengthVariation 0-1 vary it, by seed: the same seed gives the same pixels
+      wrapAngle     how far round a corner a mark goes: the largest angle between the mark's face and a texel's (80 degrees;
+                    100 takes in the side of a square edge); depthCm how far above and below the mark's plane it reaches
+                    (half the radius; the radius from wrapAngle 90)
+      The row's surface says the marks, the stamps and their measured spacingCm, texelsPerCm, snapCm (how far the points were
+      off the mesh) and sharedTexels (painted texels that stacked or mirrored UVs show in two places).
+    mask sources [{type, mode, ...}] READS THE MASK OFF THE MESH, in centimeters, with no baked map: the first is the ground, each next one
+      is worked in by mode MULTIPLY (default), ADD (the stronger one counts), SUBTRACT or BREAK (a soft mask becomes a hard, ragged
+      one: a NOISE eats it from its faint side, as paint wears off an edge; soft 0.01-1, 0.08, widens the rim: 0.5 for dirt); amount 0-1, invert and levels [lo, hi] (stretched
+      to 0-1) shape each.
+      EDGE, CAVITY  outward or inward bends: bendDeg [15, 60] is the bend, in degrees within widthCm (0.5) of the texel, from
+                    nothing to full, the middle of that ball weighing most. A rounded edge counts like a sharp one when
+                    widthCm is well above its rounding; on a strip narrower than twice widthCm the two rims meet and
+                    all of it wears. corner true: only what bends a second way too (22.5 at the corner of a
+                    cube, 0 along any edge; bendDeg [4, 17])
+      FACING        faces turned to direction ([0, 0, 1], up): angleDeg [30, 60], full within the first, none past the second
+      HEIGHT        heightCm [full up to, none from] above the mesh's lowest point, or from WORLD above z = 0
+      DISTANCE      distanceCm [full up to, none from] to another mesh object or a point
+      NOISE         blobs sizeCm apart, octaves (3), seed, levels [0.35, 0.65] (with BREAK none: evened out), stretch [x, y, z] (longer along an axis of the scene:
+                    grain); it runs on over UV borders
+      STROKES       strokes on the surface, to paint more (ADD, its default) or take some away by hand (SUBTRACT)
+    maps {color, roughness, metallic, normal, height: image name, or {image, channel R|G|B|A} for a packed map} paints them all
+      through one mask: fill {color | image, roughness 0-1, metallic 0-1, heightCm (down is negative)}, any of them. material
+      alone, with such a fill, takes the images wired into it, a packed map's channel included. Painted heights become slopes
+      added to the normal map (greenChannel OPENGL | DIRECTX); a height image holds them as 0.5 + height / (2 x
+      heightRangeCm) (1). MIX sets the height, ADD adds to it.
+    A FOLDER is a layer with layers: {name, layers [...], mask, opacity, growPx, hidden}. Its mask and opacity hold back every layer in
+      it. hidden true leaves a layer or a folder out.
+    layerFile (a .json path) KEEPS THE LAYERS, and the maps are made from it. With layers (and maps or material, object) it is
+      written and painted; with changes, or alone, the maps are painted again from their pixels below the first layer, so one
+      changed layer leaves the texels outside it as they were (changedFromBeforePx counts the others).
+      changes [{do: ADD, layer {...}, folder, to} | {do: SET, layer 'name', set {opacity 0.5, mask null, ...}} | {do: REMOVE | HIDE |
+              SHOW, layer} | {do: MOVE, layer, to 0-n (0 the bottom), folder 'name' | null}], one after another
+      look          in place of layers: PAINTED_STEEL, CHROME, WORN_WOOD, RUBBER, CONCRETE, CLOTH, or another layer file, whose layers are
+                    copied with their sizes in cm; what belongs to its own object (strokes, faces, pictures) is left out and
+                    named in lookLeftOut
+      render false  only writes the changes; without changes it lists the file (fileLayers) and changes nothing
+      changedGuides a map or a picture the layers read that is another one than at the last render (baked again, painted by hand) is
+                    refused until this says ACCEPT (it is the new ground) or KEEP (the stored one is)
+      overwrite     true lets layers replace the ones in a file that is there; the maps' own ground is kept
+      The pixels below the layers and every picture they read are stored beside the file in <name>_pixels, by checksum, so the maps
+      can be made in a new session. A stroke without a seed is given one.
+    see {folder, name 'seen', layer, closeCm 40, sizePx 512, samples 16} WRITES PICTURES of the result (needs object), in a scene of their
+      own: <name>_sides.png (FRONT, RIGHT, BACK over LEFT, TOP, BOTTOM), <name>_spot.png, closeCm wide, where the layer paints
+      most, and the layer's mask alone in white on black from the same places, <name>_layerSides.png and
+      <name>_layerSpot.png, blue where the object is not. layer is a layer's name, by default the top one shown.
     Colours are written as the image stores them: for an 8-bit sRGB image, the value a colour picker shows. A tiled
     image is refused (Python reaches its first tile only). The image is painted in memory; save_image writes it.
     """
     reject_unknown(params, _PAINT_KEYS, "paint_texture", notes=_PAINT_NOTES)
+    see = None
+    if params.get("see") is not None:
+        from . import paintsee   # noqa: PLC0415
+        see = paintsee.parse(params["see"], params, "NOTHING was painted.")
+        params = {k: v for k, v in params.items() if k != "see"}
+
+    def paint(call, start=None, only_check=False):
+        return _paint_call(call, start, only_check, see)
+    idle = [k for k in ("changes", "render", "changedGuides", "overwrite", "look") if params.get(k) is not None]
+    if idle and params.get("layerFile") is None:
+        raise MifOpError("%s belong%s to a layer file - pass layerFile. NOTHING was painted."
+                         % (", ".join(idle), "s" if len(idle) == 1 else ""))
+    if params.get("layerFile") is not None:
+        from .paintfile import paint_file   # noqa: PLC0415
+        out = paint_file(params, paint, _paint_maps_of, _paint_wired)
+    else:
+        out = paint(params)
+    if see is not None:
+        import numpy as np   # noqa: PLC0415
+        try:
+            out["seen"] = paintsee.pictures(np, see)
+        except Exception as exc:  # noqa: BLE001 - the painting is done and stays; only its pictures are missing
+            out["seen"] = {"files": {}, "error": "the maps ARE painted, the pictures failed: %s" % str(exc)[:300]}
+    return out
+
+
+def _paint_call(params, start=None, only_check=False, see=None):
+    """The painting itself. start {image: pixels} is what the layers go onto, in place of what the images hold; only_check stops
+    after the last refusal that needs no painting."""
     tail = "NOTHING was painted."
-    img = _paint_image_of(params, tail)
+    maps = _paint_maps_of(params, tail)
+    img = _paint_image_of(params, tail) if maps is None else next(iter(maps.values()))[0]
     if img.source == "TILED":
         raise MifOpError("'%s' is a tiled (UDIM) image and Python reaches its first tile's pixels only - paint each "
                          "tile's image, then create_udim_image loads them as one. %s" % (img.name, tail))
@@ -1883,58 +2716,50 @@ def op_paint_texture(params):
             raise MifOpError("base '%s' is %dx%d and the canvas is %dx%d - resize_image makes them match. %s"
                              % (base.name, base.size[0], base.size[1], w, h, tail))
     layers = params.get("layers")
-    if not isinstance(layers, list) or not layers:
+    if not isinstance(layers, list) or not (layers or start is not None or only_check):
         raise MifOpError("layers takes a non-empty list [{fill, mask, opacity, blend, tiles}], bottom first. %s" % tail)
-    ctx = {"object": obj, "palette": palette, "size": (w, h)}
-    parsed = [_paint_parse_layer(i, lay, ctx, tail) for i, lay in enumerate(layers)]
+    pad = params.get("paddingPx")
+    if pad is not None and (isinstance(pad, bool) or not isinstance(pad, int) or not 0 <= pad <= _PAINT_GROW_MAX):
+        raise MifOpError("paddingPx takes a whole number of texels 0-%d, got %r. %s" % (_PAINT_GROW_MAX, pad, tail))
+    green = str(take(params, "greenChannel", default="OPENGL", kind=str)).upper()
+    if green not in ("OPENGL", "DIRECTX"):
+        raise MifOpError("greenChannel takes OPENGL (green up) or DIRECTX, got %r. %s" % (green, tail))
+    height_range = take_float(params, "heightRangeCm", default=1.0)
+    if not 0.0 < height_range <= 1000.0:
+        raise MifOpError("heightRangeCm takes above 0 up to 1000, got %r. %s" % (height_range, tail))
+    if params.get("greenChannel") is not None and "normal" not in (maps or {}):
+        raise MifOpError("greenChannel says how a normal map is stored and no normal map is painted. %s" % tail)
+    if params.get("heightRangeCm") is not None and "height" not in (maps or {}):
+        raise MifOpError("heightRangeCm scales maps.height and none is given. %s" % tail)
+    ctx = {"object": obj, "palette": palette, "size": (w, h), "maps": maps, "surfaces": {}, "tips": {},
+           "padding": 8 if pad is None else pad, "start": start}
+    parsed = []
+    for i, (where, lay, folders) in enumerate(_paint_flatten(layers, ctx, tail)):
+        ctx["layer"] = i
+        parsed.append(_paint_parse_layer(i, where, lay, ctx, tail))
+        parsed[-1]["folders"] = folders
+    if maps is None and pad is not None and not any(lay["mask"] and (lay["mask"][0] == "sources" or lay["mask"][0] == "strokes"
+                                                    and any("tip" in st for st in lay["mask"][1])) for lay in parsed):
+        raise MifOpError("paddingPx pads surface strokes (radiusCm) and no layer has one. %s" % tail)
 
+    if see is not None:
+        from .paintsee import choose   # noqa: PLC0415
+        choose(see, parsed, obj, tail)
+        see.update(object=obj, uvMap=uv_name, maps=maps or {"color": (img, None)}, green=green, heightRangeCm=height_range, w=w, h=h)
+    if only_check:
+        return {"uvMap": uv_name}
+    parsed = [lay for lay in parsed if not lay["hidden"] and not any(f["hidden"] for f in lay["folders"])]
     import numpy as np   # noqa: PLC0415 - after every refusal
+    if maps is not None:
+        rows, more = _paint_maps(np, maps, parsed, ctx, obj, uv_name, w, h, sym, green, height_range, tail)
+        return {"maps": {role: dict({"image": i.name}, **({"channel": ch} if ch else {})) for role, (i, ch) in maps.items()},
+                "size": [w, h], "layers": rows, "symmetry": sym, "uvMap": uv_name, "route": "numpy", **more,
+                "note": "painted in memory; save_image writes each map"}
     canvas = _pixels_of(np, base if base is not None else img).copy()
     clamp = not img.is_float
     rows = []
     for lay in parsed:
-        mirrored, text_row = 0, None
-        if lay["mask"] is None:
-            m = np.ones((h, w), dtype=np.float32)
-        else:
-            kind, val = lay["mask"]
-            if kind == "faces":
-                faces = list(val)
-                if sym:
-                    extra = _paint_mirror_faces(obj, faces, sym)
-                    mirrored = len(extra)
-                    faces += extra
-                uvs, vids = _paint_tris(np, obj, uv_name, faces, lay.get("tiles"))
-                m = _paint_raster(np, w, h, uvs, np.ones(vids.shape, dtype=np.float32))
-            elif kind == "vertexGroup":
-                wts = np.zeros(len(obj.data.vertices), dtype=np.float32)
-                for v in obj.data.vertices:
-                    for g in v.groups:
-                        if g.group == val:
-                            wts[v.index] = g.weight
-                uvs, vids = _paint_tris(np, obj, uv_name, range(len(obj.data.polygons)), lay.get("tiles"))
-                m = _paint_raster(np, w, h, uvs, wts[vids] if len(vids) else np.zeros((0, 3)))
-            elif kind == "uvBox":
-                boxes = [val]
-                if sym:
-                    boxes.append([1.0 - val[2], val[1], 1.0 - val[0], val[3]])
-                m = np.zeros((h, w), dtype=np.float32)
-                xs = (np.arange(w) + 0.5) / w
-                ys = (np.arange(h) + 0.5) / h
-                for b in boxes:
-                    m = np.maximum(m, np.outer((ys >= b[1]) & (ys <= b[3]), (xs >= b[0]) & (xs <= b[2])))
-            elif kind == "strokes":
-                m = _paint_strokes(np, w, h, val, bool(sym))
-            elif kind == "text":
-                m, text_row = _paint_text(np, w, h, val, obj, uv_name, "layers[%d]" % len(rows), tail)
-            else:
-                mp = _pixels_of(np, val)
-                m = (0.2126 * mp[..., 0] + 0.7152 * mp[..., 1] + 0.0722 * mp[..., 2]).astype(np.float32)
-        grown = 0
-        if lay.get("growPx"):
-            before = int((m > 0).sum())
-            m = _paint_grow(np, m, lay["growPx"])
-            grown = int((m > 0).sum()) - before
+        m, _prof, _idx, facts = _paint_layer_mask(np, lay, ctx, obj, uv_name, w, h, sym, tail)
         src = (np.broadcast_to(np.array(lay["color"], dtype=np.float32), (h, w, 4)) if "color" in lay
                else _pixels_of(np, lay["fillImage"]))
         a = np.clip(m, 0.0, 1.0) * lay["opacity"] * src[..., 3]
@@ -1955,8 +2780,7 @@ def op_paint_texture(params):
         rows.append({"name": lay["name"], "blend": blend, "opacity": lay["opacity"],
                      "mask": lay["mask"][0] if lay["mask"] else None, "coveragePx": covered,
                      "coverageShare": round(covered / float(w * h), 6), "meanStrength": round(float(m.mean()), 6),
-                     "mirroredFaces": mirrored, "tiles": lay.get("tiles"), **({"text": text_row} if text_row else {}),
-                     **({"growPx": lay["growPx"], "grownPx": grown} if lay.get("growPx") else {})})
+                     "tiles": lay.get("tiles"), **facts})
     img.pixels.foreach_set(canvas.ravel())
     img.update()
     out = {"image": img.name, "size": [w, h], "layers": rows, "base": base.name if base is not None else None,

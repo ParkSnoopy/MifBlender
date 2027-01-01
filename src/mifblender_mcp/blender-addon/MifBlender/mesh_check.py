@@ -7,6 +7,8 @@ off the finished mesh by one measuring function.
 One door, as game_ready_build: server._execute calls before() and finish(), so no op carries its own copy. A batch is
 checked once, at its end. `check: false` beside an op's params turns it off for the call; set_game_ready_on_build
 check:false for the session.
+
+run_python has a door of its own (script_marks, script_report): a line a mesh, the fault first.
 """
 import bpy
 
@@ -83,7 +85,8 @@ def _num(v):
 
 def measure(obj, max_verts=MAX_VERTS):
     """{object, watertight, boundaryEdges, nonManifoldEdges, shells, genus, volumeCm3, sizeCm, faces} of a mesh object, as
-    it stands in the file (modifiers not applied). genus and the volume only of a closed mesh."""
+    it stands in the file (modifiers not applied). genus and the volume only of a closed mesh.
+    doubledFaces counts extra copies on the same vertices, in either winding. They prevent a watertight verdict."""
     from .ops_mesh import _cm_per_unit                                  # noqa: PLC0415
     me = obj.data
     nv, ne, nf, nl = len(me.vertices), len(me.edges), len(me.polygons), len(me.loops)
@@ -112,7 +115,22 @@ def measure(obj, max_verts=MAX_VERTS):
     following[last] = start
     uses = np.bincount(le, minlength=ne)
     boundary, wire, many = int((uses == 1).sum()), int((uses == 0).sum()), int((uses > 2).sum())
-    row["watertight"] = not (boundary or wire or many)
+    # An importer drops the second copy even when every edge has exactly two uses. Compare sorted corner
+    # indices in batches of equal width, so a triangle and a quad never share a key.
+    doubled = 0
+    by_width = np.argsort(total, kind="stable")
+    for ids in np.split(by_width, np.nonzero(np.diff(total[by_width]))[0] + 1):
+        if len(ids) < 2:
+            continue
+        width = int(total[ids[0]])
+        if width < 3:
+            continue
+        corners = np.sort(lv[start[ids, None] + np.arange(width)], axis=1)
+        keys = corners.view(np.dtype((np.void, width * corners.itemsize))).ravel()
+        doubled += len(ids) - len(np.unique(keys))
+    if doubled:
+        row["doubledFaces"] = doubled
+    row["watertight"] = not (boundary or wire or many or doubled)
     row["boundaryEdges"], row["nonManifoldEdges"] = boundary, many
     if wire:
         row["looseEdges"] = wire
@@ -162,7 +180,7 @@ def measure(obj, max_verts=MAX_VERTS):
     return row
 
 
-def near_misses(obj, shells=2, budget=MAX_NEAR_VERTS):
+def near_misses(obj, shells=2, budget=MAX_NEAR_VERTS, seconds=None):
     """[{to, gapMm, move, (part)}] of the parts of obj that stand off a neighbour, or off another of its own parts, by under
     1 % of the smaller one's size and do not touch: a handle 0.3 mm off its mug looks joined in the numbers and in most
     views. move (world units) closes it. [] when nothing is near, or there is too much to read for a one-line check."""
@@ -173,7 +191,12 @@ def near_misses(obj, shells=2, budget=MAX_NEAR_VERTS):
     def box(o):
         pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
         return [min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)]
-    left = budget - len(obj.data.vertices)
+    dg = bpy.context.evaluated_depsgraph_get()
+
+    def drawn(o):                                                        # what is compared is the mesh its modifiers leave
+        me = o.evaluated_get(dg).data
+        return len(me.vertices) if me is not None and hasattr(me, "vertices") else len(o.data.vertices)
+    left = budget - drawn(obj)
     if left < 0 or not obj.data.polygons or obj.hide_get():
         return []
     lo, hi = box(obj)
@@ -184,7 +207,7 @@ def near_misses(obj, shells=2, budget=MAX_NEAR_VERTS):
         a, b = box(o)
         gap = sum(max(0.0, a[k] - hi[k], lo[k] - b[k]) ** 2 for k in range(3)) ** 0.5
         if gap <= 0.01 * min(size, max(b[k] - a[k] for k in range(3))):
-            near.append((gap, len(o.data.vertices), o.name, o))
+            near.append((gap, drawn(o), o.name, o))
     take = [obj]
     for _gap, count, _name, o in sorted(near, key=lambda r: r[:3])[:MAX_NEAR]:
         if count <= left:
@@ -193,7 +216,7 @@ def near_misses(obj, shells=2, budget=MAX_NEAR_VERTS):
     if len(take) == 1 and shells < 2:                                   # one piece with nothing beside it
         return []
     out = []
-    for r in assembly.part_gaps(take, None, True, only=obj.name).get("nearTouches") or []:
+    for r in assembly.part_gaps(take, None, True, only=obj.name, seconds=seconds).get("nearTouches") or []:
         here, there = (r["a"], r["b"]) if r["a"]["object"] == obj.name else (r["b"], r["a"])
         sign = 1.0 if r["fix"]["move"] == here else -1.0
         row = {"to": there["object"], "gapMm": _num(r["gapMm"]), "move": [_num(sign * v) for v in r["fix"]["by"]]}
@@ -240,6 +263,175 @@ def rows(was, limit=MAX_ROWS):
     if len(changed) > MAX_MEASURED:
         more["notMeasured"] = len(changed) - MAX_MEASURED
     return out[:limit], more
+
+
+# ONE LINE ABOUT EACH MESH A SCRIPT CHANGED, THE FAULT FIRST (2026-12-27). run_python read counts back since 2026-12-09
+# ({faces, parts, edgesNotOnTwoFaces}); in nine measured builds nobody acted on one, and a prop went out with 396 open edges
+# that its own script had printed twice. A bare count says neither whether it is a fault nor where. Now: what is wrong, where,
+# and the call that mends it; a sheet's own border is said to be one; parts that hover are named; a mesh that only moved
+# is looked at for that alone.
+SCRIPT_ROWS = 12
+SCRIPT_SECONDS = 0.3          # for the whole report: a build calls run_python ten times and more
+SCRIPT_HASHED = 3000000       # vertices read for "has it moved", one script
+SCRIPT_OPENINGS = 20000       # faces of a mesh whose openings are looked for
+
+
+def script_marks():
+    """{object name: (mesh, counts, checksum of its points, its place)}, before a script and after it."""
+    import zlib                                                          # noqa: PLC0415
+    import numpy as np                                                   # noqa: PLC0415
+    marks, points, left = {}, {}, SCRIPT_HASHED
+    for o in bpy.data.objects:
+        me = o.data if o.type == "MESH" else None
+        if me is None:
+            continue
+        key = me.as_pointer()
+        if key not in points:
+            nv, crc = len(me.vertices), None
+            if 0 < nv <= left and me.library is None:
+                left -= nv
+                co = np.empty(nv * 3, dtype=np.float32)
+                me.vertices.foreach_get("co", co)
+                crc = zlib.crc32(co.tobytes())
+            points[key] = (key, nv, len(me.edges), len(me.polygons), len(me.loops), crc)
+        place = tuple(round(v, 6) for r in o.matrix_basis for v in r)
+        marks[o.name] = (points[key], place, o.parent.name if o.parent is not None else None)
+    return marks
+
+
+def _long(v):
+    """A length in cm as a person writes it."""
+    return "%.4g cm" % v if v >= 1.0 else "%.3g mm" % (v * 10.0)
+
+
+def script_line(row, openings=(), near=(), triangles=None):
+    """(the line, True when something in it is a fault)."""
+    name, bad = row["object"], []
+    if openings:
+        first = openings[0]
+        bad.append("%d OPENING%s in a part that is otherwise closed, the largest %s across at %s (bl_fill_mesh_loop closes one that is not meant)" % (
+            len(openings), "S" if len(openings) > 1 else "", first["said"], first["at"]))
+    if row.get("insideOut"):
+        bad.append("FACES POINT INWARD (bl_recalc_normals)")
+    elif row.get("flippedEdges"):
+        bad.append("neighboring faces disagree which side is out along %d edges (bl_recalc_normals)" % row["flippedEdges"])
+    if row.get("nonManifoldEdges"):
+        bad.append("%d edges join more than two faces" % row["nonManifoldEdges"])
+    if row.get("doubledFaces"):
+        bad.append("%d doubled faces may leave holes on import (bl_mesh_quality)" % row["doubledFaces"])
+    for r in near[:2]:
+        who = "part %d" % r["part"] if "part" in r else "it"
+        to = ("its part %d" % r["toPart"] if r["to"] == name and "toPart" in r else r["to"])
+        bad.append("%s HOVERS %.3g mm from %s: move by %s" % (who, r["gapMm"], to, r["move"]))
+    if len(near) > 2:
+        bad.append("%d more near misses" % (len(near) - 2))
+    fault = bool(bad)
+    if "skipped" in row:
+        return "%d faces, not measured (%s)" % (row["faces"], row["skipped"]), False
+    if not row["faces"]:
+        return "no faces, %d vertices" % row.get("vertices", 0), False
+    tail = []
+    if row.get("watertight"):
+        tail.append("closed")
+    elif row.get("boundaryEdges") and not openings:
+        tail.append("open: %d border edges" % row["boundaryEdges"])
+    elif row.get("boundaryEdges"):
+        tail.append("%d open edges" % row["boundaryEdges"])
+    loose = [("%d loose %s" % (row[k], word)) for k, word in (("looseEdges", "edges"), ("looseVerts", "vertices")) if row.get(k)]
+    tail += loose
+    tail.append("%d part%s" % (row["shells"], "" if row["shells"] == 1 else "s"))
+    if triangles is not None:
+        tail.append("%d triangles" % triangles)
+    if row.get("sizeCm"):
+        tail.append(" x ".join("%.4g" % v for v in row["sizeCm"]) + " cm")
+    if row.get("volumeCm3") and row["volumeCm3"] >= 0.01:
+        tail.append("%.4g cm3" % row["volumeCm3"])
+    return "; ".join(bad + [", ".join(tail)]), fault
+
+
+def script_report(was, limit=SCRIPT_ROWS, seconds=SCRIPT_SECONDS):
+    """{meshesChanged: {object: line}, meshesToCheck: [names], meshesMore: ...}, the faults first; {} when no mesh changed. Never
+    raises: a read-back must not fail the script it describes."""
+    if was is None:
+        return {}
+    import time                                                          # noqa: PLC0415
+    began = time.perf_counter()
+
+    def spent():
+        return time.perf_counter() - began > seconds
+    try:
+        from . import to_decide                                          # noqa: PLC0415
+        from .ops_handoff import _HULL_PREFIXES                          # noqa: PLC0415
+        from .ops_mesh import _cm_per_unit                                # noqa: PLC0415
+        shaped, moved, seen = [], [], set()
+        for name, sig in script_marks().items():
+            old = was.get(name)
+            if old == sig or name.startswith(_HULL_PREFIXES):
+                continue
+            if old is not None and old[0] == sig[0]:
+                moved.append(name)
+            elif sig[0][0] not in seen:                                  # objects sharing one mesh answer once
+                seen.add(sig[0][0])
+                shaped.append(name)
+        if not shaped and not moved:
+            return {}
+        bpy.context.view_layer.update()
+        shown = {o.name for o in bpy.context.view_layer.objects}
+        found, unread, cm = [], [], _cm_per_unit()
+        for name in shaped:
+            if spent():
+                unread.append(name)
+                continue
+            obj = bpy.data.objects[name]
+            row = measure(obj)
+            holes = []
+            if row.get("boundaryEdges") and row["faces"] <= SCRIPT_OPENINGS and not spent():
+                holes = to_decide._surface(obj, obj.matrix_world)[0]
+                for h in holes:
+                    h["said"] = _long(h["across"] * cm)
+            found.append([name, row, holes, [], len(obj.data.loops) - 2 * len(obj.data.polygons)])
+        # what hovers is looked for last, in what time is left: the parts built or moved, each beside its neighbors
+        by_name, not_near = {f[0]: f for f in found}, 0
+        for name in [f[0] for f in found] + moved:
+            left = seconds - (time.perf_counter() - began)
+            if left <= 0:
+                not_near += 1
+                continue
+            if name not in shown:
+                continue
+            f = by_name.get(name)
+            try:
+                close = near_misses(bpy.data.objects[name], f[1].get("shells", 2) if f else 1, budget=6000, seconds=left)
+            except Exception:                                            # noqa: BLE001 - too many parts to compare, say
+                not_near += 1
+                continue
+            if f:
+                f[3] = close
+            elif close:
+                obj = bpy.data.objects[name]
+                found.append([name, measure(obj), [], close, len(obj.data.loops) - 2 * len(obj.data.polygons)])
+        lines = [(name,) + script_line(row, holes, close, tris) for name, row, holes, close, tris in found]
+        lines.sort(key=lambda r: not r[2])
+        out = {}
+        if lines:
+            out["meshesChanged"] = {name: said for name, said, _bad in lines[:limit]}
+        bad = [name for name, _said, b in lines if b]
+        if bad:
+            out["meshesToCheck"] = bad[:limit]
+        more = {}
+        if len(lines) > limit:
+            more["changedToo"] = len(lines) - limit
+            if len(bad) > limit:
+                more["withFaults"] = len(bad) - limit
+        if unread:
+            more["notMeasured"] = "%d meshes: the read-back's %.1f s are spent" % (len(unread), seconds)
+        if not_near:
+            more["notCheckedForGaps"] = not_near
+        if more:
+            out["meshesMore"] = more
+        return out
+    except Exception as exc:                                             # noqa: BLE001
+        return {"meshesChangedError": "%s: %s" % (type(exc).__name__, str(exc)[:200])}
 
 
 def finish(was, response):

@@ -26,11 +26,15 @@ import struct
 import tempfile
 from typing import Any
 
+from mif_roblox import kit as K
 from mif_roblox import png as P
 from mif_roblox import values as V
 
 __all__ = []
 
+# Unmeasured in Studio. rbx_mesh_preview gives AddBone the bind CFrame in the mesh's own space.
+BONE_CFRAMES_IN_MESH_SPACE = True
+WEIGHT_ROW = struct.Struct("<4H4f")
 PART_LIMIT = 2000
 CHECK_LIMIT = 200           # objects whose size is read back from Blender
 PART_PROPS = ("Name", "Size", "CFrame", "Color", "Transparency", "Material", "Shape", "MeshId", "MeshSize", "TextureID",
@@ -150,11 +154,12 @@ def shape_mesh(kind, size):
     return None
 
 
-def unpack_mesh(blob, nv, nf, has_uv, has_normal):
-    """asset_read's mesh blob as (positions, triangles, uvs or None, normals or None), one row per distinct corner."""
+def unpack_mesh(blob, nv, nf, has_uv, has_normal, skinned=False):
+    """Mesh geometry, the source vertex of each distinct corner when skinned, and the weight bytes."""
     want = nv * 12 + nf * 72
-    if len(blob) != want:
+    if len(blob) < want or (not skinned and len(blob) != want):
         raise ValueError("the mesh came as %d bytes; %d vertices and %d triangles are %d" % (len(blob), nv, nf, want))
+    source = []
     n = nf * 3
     p = struct.unpack_from("<%df" % (nv * 3), blob, 0)
     ix = struct.unpack_from("<%dI" % n, blob, nv * 12)
@@ -171,8 +176,53 @@ def unpack_mesh(blob, nv, nf, has_uv, has_normal):
             pos.append(p[3 * ix[k]:3 * ix[k] + 3])
             uvs.append(key[1])
             nor.append(key[2])
+            if skinned:
+                source.append(ix[k])
         tri.append(at)
-    return pos, tri, (uvs if has_uv else None), (nor if has_normal else None)
+    return (pos, tri, uvs if has_uv else None, nor if has_normal else None), source, memoryview(blob)[want:]
+
+
+def _joint_matrix(frame, unit):
+    """A rigid CFrame in glTF columns, with both axes of the rotation turned just as in turned_quaternion."""
+    r, p = frame
+    s = (-1, 1, -1)
+    return [s[i] * r[i][j] * s[j] if i < 3 else 0.0 for j in range(3) for i in range(4)] + [
+        s[i] * p[i] * unit for i in range(3)] + [1.0]
+
+
+def _bind_pose(bones, unit):
+    """Local joint nodes and inverse mesh-space bind matrices, both in the plugin's bone order."""
+    if not isinstance(bones, list) or not 1 <= len(bones) <= 65536:
+        raise ValueError("the skin needs 1 to 65536 bones")
+    children = [[] for _ in range(len(bones) + 1)]  # -1 collects all the roots
+    frames = []
+    for i, b in enumerate(bones):
+        if not isinstance(b, dict) or not isinstance(b.get("name"), str):
+            raise ValueError("bone %d has no name" % i)
+        parent, cf = b.get("parent"), b.get("cframe")
+        if type(parent) is not int or not -1 <= parent < len(bones):
+            raise ValueError("bone %d has an invalid parent" % i)
+        if not isinstance(cf, list) or len(cf) != 12 or not all(V._num(x) for x in cf):
+            raise ValueError("bone %d needs a CFrame of 12 finite numbers" % i)
+        children[parent].append(i)
+        frames.append(K.cf_from_components(cf))
+    order = children[-1][:]
+    for i in order:
+        order.extend(children[i])
+    if len(order) != len(bones):
+        raise ValueError("the bone parents go in a circle")
+    nodes, inverse = [None] * len(bones), [None] * len(bones)
+    for i in order:
+        b, local = bones[i], frames[i]
+        parent = b["parent"]
+        if parent != -1:
+            if BONE_CFRAMES_IN_MESH_SPACE:
+                local = K.cf_mul(K.cf_inverse(frames[parent]), frames[i])
+            else:
+                frames[i] = K.cf_mul(frames[parent], local)
+        nodes[i] = {"name": b["name"], "matrix": _joint_matrix(local, unit)}
+        inverse[i] = _joint_matrix(K.cf_inverse(frames[i]), unit)
+    return nodes, children, inverse
 
 
 # ---------------------------------------------------------------- pictures
@@ -236,10 +286,12 @@ class Glb:
 
     def floats(self, rows, kind):
         flat = [x for r in rows for x in r]
-        n = {"VEC2": 2, "VEC3": 3}[kind]
-        row = {"bufferView": self.view(struct.pack("<%df" % len(flat), *flat), 34962), "componentType": 5126, "count": len(rows), "type": kind}
+        data = struct.pack("<%df" % len(flat), *flat)
+        row = {"bufferView": self.view(data, None if kind == "MAT4" else 34962), "componentType": 5126,
+               "count": len(rows), "type": kind}
         if kind == "VEC3":
-            packed = struct.unpack("<%df" % len(flat), struct.pack("<%df" % len(flat), *flat))
+            n = 3
+            packed = struct.unpack("<%df" % len(flat), data)
             row["min"], row["max"] = [min(packed[i::n]) for i in range(n)], [max(packed[i::n]) for i in range(n)]
         return self.add("accessors", row)
 
@@ -258,6 +310,45 @@ class Glb:
         ind = self.add("accessors", {"bufferView": self.view(struct.pack("<%dI" % len(tri), *tri), 34963), "componentType": 5125,
                                      "count": len(tri), "type": "SCALAR"})
         return {"attributes": out, "indices": ind}
+
+    def bind(self, prim, bones, unit, nv, source, tail):
+        """Bind the shared geometry once. Count unweighted vertices before a UV or normal seam splits them."""
+        nodes, children, inverse = _bind_pose(bones, unit)
+        if len(tail) != nv * WEIGHT_ROW.size:
+            raise ValueError("the weights came as %d bytes for %d vertices, expected %d" %
+                             (len(tail), nv, nv * WEIGHT_ROW.size))
+        root = children[-1][0]
+        joints, weights, missing = [], [], 0
+        for i, row in enumerate(WEIGHT_ROW.iter_unpack(tail)):
+            ids, amounts = row[:4], row[4:]
+            if max(ids) >= len(bones) or not all(math.isfinite(w) and w >= 0 for w in amounts):
+                raise ValueError("vertex %d has an invalid bone index or weight" % i)
+            total = sum(amounts)
+            if not total:
+                missing += 1
+                ids, amounts = (root, 0, 0, 0), (1.0, 0.0, 0.0, 0.0)
+            else:
+                amounts = tuple(w / total for w in amounts)
+            joints.append(ids)
+            weights.append(amounts)
+        data = b"".join(struct.pack("<4H", *joints[i]) for i in source)
+        attrs = prim["attributes"]
+        attrs["JOINTS_0"] = self.add("accessors", {"bufferView": self.view(data, 34962), "componentType": 5123,
+                                                  "count": len(source), "type": "VEC4"})
+        attrs["WEIGHTS_0"] = self.floats([weights[i] for i in source], "VEC4")
+        return {"nodes": nodes, "children": children, "inverse": self.floats(inverse, "MAT4"), "missing": missing}
+
+    def skin(self, rig, name, placement):
+        """Each placement owns its joints. The inverse binds stay relative to the armature's root."""
+        joints = [self.add("nodes", dict(node)) for node in rig["nodes"]]
+        for joint, children in zip(joints, rig["children"]):
+            if children:
+                self.doc["nodes"][joint]["children"] = [joints[i] for i in children]
+        root = self.add("nodes", dict(placement, name=name + "_Armature",
+                                     children=[joints[i] for i in rig["children"][-1]]))
+        self.doc["scenes"][0]["nodes"].append(root)
+        return self.add("skins", {"name": name + "_Skin", "skeleton": root, "joints": joints,
+                                  "inverseBindMatrices": rig["inverse"]})
 
     def picture(self, name, w, h, rgba):
         img = self.add("images", {"name": name, "mimeType": "image/png", "bufferView": self.view(P.encode_rgba(w, h, rgba))})
@@ -279,6 +370,7 @@ class _Send:
     def __init__(self, unit, textures):
         self.unit, self.textures = unit, textures
         self.glb, self.not_carried, self.warnings = Glb(), {}, []
+        self.skeletons = []
         self.shapes, self.images, self.materials, self.meshes = {}, {}, {}, {}
 
     def skip(self, why, name):
@@ -289,7 +381,8 @@ class _Send:
 
     def asset(self, kind, reach, prop):
         T = _T()
-        r = T._rbx("asset_read", kind=kind, target=list(reach), prop=prop, timeout=180)
+        r = T._rbx("asset_read", kind=kind, target=list(reach), prop=prop, timeout=180,
+                   **({"skin": True} if kind == "mesh" else {}))
         if not r.get("ok"):
             return None, None, r.get("error") or "no answer"
         blob, status = T._fetch_blob(r.get("blobId"), timeout=120.0)
@@ -306,15 +399,26 @@ class _Send:
             if why:
                 self.shapes[key] = (None, why)
             else:
-                nf = r["triangles"]
-                got = unpack_mesh(blob, r["vertices"], nf, r.get("cornersWithoutUv", 0) < nf * 3, not r.get("cornersWithoutNormal"))
+                nf, nv, bones = r["triangles"], r["vertices"], r.get("boneData")
+                got, source, tail = unpack_mesh(blob, nv, nf, r.get("cornersWithoutUv", 0) < nf * 3,
+                                                not r.get("cornersWithoutNormal"), bones is not None)
                 if not got[0]:
                     self.shapes[key] = (None, "the mesh has no triangles")
                 else:
                     span = [max(p[i] for p in got[0]) - min(p[i] for p in got[0]) for i in range(3)]
-                    self.shapes[key] = ({"prim": self.glb.geometry(got, self.unit), "span": span, "triangles": nf}, None)
-                    if r.get("bones"):
-                        self.skip("a skeleton (the mesh comes in its rest pose, without bones or weights)", row["path"])
+                    shape = {"prim": self.glb.geometry(got, self.unit), "span": span, "triangles": nf}
+                    self.shapes[key] = (shape, None)
+                    if bones is not None:
+                        try:
+                            if not isinstance(bones, list) or len(bones) != r.get("bones"):
+                                raise ValueError("the bone table does not match the bone count")
+                            shape["rig"] = self.glb.bind(shape["prim"], bones, self.unit, nv, source, tail)
+                            shape["trimmed"] = r.get("verticesTrimmed", 0)
+                        except ValueError as exc:
+                            shape["skinError"] = "%s. Check the mesh's bones and weights in Studio" % exc
+                    elif r.get("bones"):
+                        shape["skinError"] = r.get("skinError") or (
+                            "the plugin returned only a bone count. Update the Studio plugin to 0.17.27 or newer")
                     if r.get("colors", 0) > 1:
                         self.skip("vertex colours", row["path"])
         return key, self.shapes[key]
@@ -417,14 +521,29 @@ class _Send:
         if (key, mat) not in self.meshes:
             self.meshes[(key, mat)] = self.glb.add("meshes", {"name": str(v.get("Name") or "Part"), "primitives": [dict(shape["prim"], material=mat)]})
         p, name = cf["position"], str(v.get("Name") or "Part")
-        node = {"name": name, "mesh": self.meshes[(key, mat)], "rotation": turned_quaternion(cf["rotation"]),
-                "translation": [-p[0] * self.unit, p[1] * self.unit, -p[2] * self.unit], "extras": {"robloxPath": row["path"]}}
+        node = {"name": name, "mesh": self.meshes[(key, mat)], "extras": {"robloxPath": row["path"]}}
+        placement = {"rotation": turned_quaternion(cf["rotation"]),
+                     "translation": [-p[0] * self.unit, p[1] * self.unit, -p[2] * self.unit]}
         if any(abs(s - 1.0) > 1e-6 for s in scale):
-            node["scale"] = scale
+            placement["scale"] = scale
+        rig = shape.get("rig")
+        if rig:
+            # glTF ignores a skinned mesh node's transform. The root scales both the mesh and its bones.
+            node["skin"] = self.glb.skin(rig, name, placement)
+            self.skeletons.append({"part": row["path"], "bones": len(rig["nodes"]),
+                                   "verticesWithoutWeight": rig["missing"]})
+            if shape["trimmed"]:
+                self.warnings.append("%s kept the four strongest weights on %d vertices" %
+                                     (row["path"], shape["trimmed"]))
+        else:
+            node.update(placement)
+            if shape.get("skinError"):
+                self.skip("a skeleton (rest pose mesh only, %s)" % shape["skinError"], row["path"])
         self.glb.doc["scenes"][0]["nodes"].append(self.glb.add("nodes", node))
         span = [a * b * self.unit for a, b in zip(shape["span"], scale)]
         return {"path": row["path"], "name": name, "size": [span[0], span[2], span[1]],        # Blender's x, y, z
-                "location": [-p[0] * self.unit, p[2] * self.unit, p[1] * self.unit], "triangles": shape["triangles"]}
+                "location": [-p[0] * self.unit, p[2] * self.unit, p[1] * self.unit], "triangles": shape["triangles"],
+                "skinned": bool(rig)}
 
 
 def _xyz(v):
@@ -451,7 +570,7 @@ def _file_name(text):
 @_tool
 def rbx_send_to_blender(target: Any, collection: str = None, textures: bool = True, meters_per_stud: float = 1.0,
                         limit: int = 500, file: str = None) -> dict:
-    "Roblox Studio to Blender in one call, nothing uploaded and no export menu: the MeshParts and plain parts at and under target, each at its place, size and rotation, with their pictures as materials. target is a part, Model or Folder path. collection names the Blender collection (default the target's name). textures false leaves the pictures out (SurfaceAppearance's maps, or a MeshPart's TextureID). meters_per_stud is the size of a stud in Blender (default 1, as mif_preview_in_roblox has it; 0.28 is Roblox's own figure). limit is the most parts taken (default 500, at most 2000; a larger model is refused whole). file keeps the .glb that was sent, a path that does not exist yet. Roblox (x, y, z) is Blender (-x, z, y), so Studio's front is Blender's front. Parts of one MeshId share one mesh; each object carries robloxPath. A Block, Wedge, Ball or Cylinder is drawn at its size. Colour, transparency, Neon, metal and AlphaMode come across. notCarried names what does not, with paths: unions, skeletons, vertex colours, a built-in material's pattern, and a mesh this account may not open. verified is true when every object's place and size read back from Blender match Studio's. Needs plugin 0.17.25 and a running Blender with MifBlender. Studio is only read."
+    "Roblox Studio to Blender in one call, nothing uploaded and no export menu: the MeshParts (with skeletons and weights) and plain parts at and under target, each at its place, size and rotation, with their pictures as materials. target is a part, Model or Folder path. collection names the Blender collection (default the target's name). textures false leaves the pictures out (SurfaceAppearance's maps, or a MeshPart's TextureID). meters_per_stud is the size of a stud in Blender (default 1, as mif_preview_in_roblox has it; 0.28 is Roblox's own figure). limit is the most parts taken (default 500, at most 2000; a larger model is refused whole). file keeps the .glb that was sent, a path that does not exist yet. Roblox (x, y, z) is Blender (-x, z, y), so Studio's front is Blender's front. Parts of one MeshId share one mesh; each object carries robloxPath. Each skinned part has its own armature in the rest pose. Plugin 0.17.27 or newer reads the bones and up to four weights per vertex. skeletons lists each part, its bone count and how many unweighted vertices were attached to the first root. The current Bone and Motor6D transforms in the place are not read. A Block, Wedge, Ball or Cylinder is drawn at its size. Colour, transparency, Neon, metal and AlphaMode come across. notCarried names what does not, with paths: unions, skeletons the plugin could not supply, vertex colours, a built-in material's pattern, and a mesh this account may not open. verified is true when every object's place and size read back from Blender match Studio's. Needs plugin 0.17.25 and a running Blender with MifBlender. Studio is only read."
     from mif_roblox import domain_looks as L
     T = _T()
     parts, err = T._target(target)
@@ -511,7 +630,10 @@ def rbx_send_to_blender(target: Any, collection: str = None, textures: bool = Tr
         if got:
             placed.append(got)
     out = {"target": path, "parts": len(rows), "notCarried": s.not_carried, "warnings": s.warnings[:20],
+           "skeletons": s.skeletons,
            "metersPerStud": float(meters_per_stud), "axes": "Roblox (x, y, z) is Blender (-x, z, y); Studio's front is Blender's front"}
+    if s.skeletons:
+        out["pose"] = "rest pose. The current Bone and Motor6D transforms in the place were not read."
     if not placed:
         return dict(out, ok=False, ran=True, error="none of the %d parts could be read, so nothing was sent to Blender" % len(rows))
     keep = file is not None
@@ -545,12 +667,14 @@ def _into_blender(blender, s, out, placed, glb, collection, keep):
         link = blender("link_objects", objects=names, collection=collection, move=True)
         if link.get("ok") is False:
             problems.append("the objects were not moved into %s: %s" % (collection, link.get("error")))
-    if len(names) != len(placed):
-        problems.append("Blender holds %d objects and %d parts were sent" % (len(names), len(placed)))
+    if len(names) != len(placed) + len(s.skeletons):
+        problems.append("Blender holds %d objects for %d parts and %d armatures" %
+                        (len(names), len(placed), len(s.skeletons)))
     wrong, checked = _differ(blender, names, placed)
     if wrong:
         problems.append("%d object(s) differ from Studio: %s" % (len(wrong), "; ".join(wrong[:5])))
-    out.update(checked=checked, ok=not problems, verified=not problems and checked["sizes"] == len(names))
+    out.update(checked=checked, ok=not problems,
+               verified=not problems and checked["places"] == checked["sizes"] == len(placed))
     if problems:
         out["error"] = "; ".join(problems)
     return out
@@ -573,20 +697,33 @@ def _differ(blender, names, placed):
     finally:
         os.remove(f)
     want = {p["path"]: p for p in placed}
+    armatures = {row["name"] for row in rows if row.get("type") == "ARMATURE"}
     for row in rows:
+        if row.get("type") == "ARMATURE":
+            continue
         part = want.pop((row.get("customProperties") or {}).get("robloxPath"), None)
         if part is None:
             wrong.append("%s carries no path of a part that was sent" % row["name"])
             continue
+        if part["skinned"]:
+            if row.get("parent") not in armatures:
+                wrong.append("%s has no separate imported armature parent" % row["name"])
+            else:
+                armatures.remove(row["parent"])
+        # layout_json gives world locations, including the armature's placement.
         checked["places"] += 1
         far = max(abs(a - b) for a, b in zip(row["location"], part["location"]))
         if far > 1e-3 + 1e-5 * max(abs(x) for x in part["location"]):
             wrong.append("%s stands %.4g off its place" % (row["name"], far))
         if checked["sizes"] >= CHECK_LIMIT:
             continue
-        info = (blender("object_info", object=row["name"]).get("object") or {}).get("dimensionsBU")
+        obj = blender("object_info", object=row["name"]).get("object") or {}
+        if part["skinned"] and (not obj.get("armatureModifier") or obj["armatureModifier"] != row.get("parent")):
+            wrong.append("%s is not deformed by its imported armature" % row["name"])
+        info = obj.get("dimensionsBU")
         checked["sizes"] += 1
-        if not info or any(abs(a - b) > 1e-3 + 1e-4 * b for a, b in zip(info, part["size"])):
+        if not info or len(info) != 3 or any(abs(a - b) > 1e-3 + 1e-4 * b for a, b in zip(info, part["size"])):
             wrong.append("%s measures %s, Studio's part %s" % (row["name"], info, [round(x, 4) for x in part["size"]]))
     wrong += ["%s did not arrive" % p for p in want]
+    wrong += ["%s arrived without its mesh" % name for name in sorted(armatures)]
     return wrong, checked

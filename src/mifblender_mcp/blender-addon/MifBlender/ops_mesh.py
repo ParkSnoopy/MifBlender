@@ -2275,7 +2275,9 @@ def _delivery_zip(fbx_path, zip_path):
 # bevel_edges
 # ---------------------------------------------------------------------------
 
+_BEVEL_SELECTS = ("minAngleDeg", "maxAngleDeg", "axis", "side", "tolerance", "boundaryOnly", "edgeIndices", "allEdges")
 _BEVEL_KEYS = {
+    "selector",                                             # those keys as one object, read before anything else
     "object", "name",
     # selection
     "minAngleDeg", "maxAngleDeg", "axis", "side", "tolerance",
@@ -3715,6 +3717,20 @@ def op_bevel_edges(params):
     With finish and no offset, the width is 1% of the mesh's smallest side held to 0.5 mm - 2 cm, and offsetDefault
     says what it chose.
     """
+    # selector {...} AS THE SERVER'S TOOL TAKES IT (2026-12-27): a bl_batch row is written the same way and was refused here.
+    if params.get("selector") is not None:
+        sel = params["selector"]
+        if not isinstance(sel, dict) or not sel:
+            raise MifOpError("selector names which edges, as {allEdges: true}, {minAngleDeg: 30} or {axis: 'Z', side: 'MAX'}; "
+                             "got %r. NOTHING was changed." % (sel,))
+        sel = {("boundaryOnly" if k == "boundary" else k): v for k, v in sel.items()}
+        odd = sorted(k for k in sel if k not in _BEVEL_SELECTS)
+        if odd:
+            raise MifOpError("selector takes %s, not %s. NOTHING was changed." % (", ".join(_BEVEL_SELECTS), ", ".join(odd)))
+        twice = sorted(k for k in _BEVEL_SELECTS if sel.get(k) is not None and params.get(k) is not None)
+        if twice:
+            raise MifOpError("%s stands in selector and beside it; give it once. NOTHING was changed." % ", ".join(twice))
+        params = dict({k: v for k, v in params.items() if k != "selector"}, **sel)
     reject_unknown(params, _BEVEL_KEYS, "bevel_edges", {
         # THE RESPONSE'S FIELD NAMES, sent back as parameters - the second seat's eight refusals in a row (mailbox id 62).
         "offsetBU": "offsetBU is what the RESPONSE reports. The parameter is `offset` (Blender units) or `offsetUU` "
@@ -6484,7 +6500,10 @@ def op_uv_unwrap(params):
         raise MifOpError("'angleLimitDeg' must be between 0 and 90; got %r. 66 is Blender's own "
                          "default and a sane starting point." % angle_deg)
     if margin is None:
-        margin = 0.02
+        # 0.005, NOT 0.02 (2026-12-27): 0.02 is 45 pixels between islands at 2048. On a chair, a head and two finished props, SMART and
+        # ANGLE, it left 13 to 60 percent of the tile used, 36 in the middle; 0.005 leaves 38 to 66, 55 in the middle, still 6 to 20 pixels
+        # apart. LIGHTMAP reads the number as something else, and packFill halves it three times, so both keep theirs.
+        margin = 0.02 if method == "LIGHTMAP" or params.get("packFill") is not None else 0.005
     if not (0.0 <= margin < 1.0):
         raise MifOpError("'islandMargin' must be in [0, 1); got %r" % margin)
     # READ UP HERE, BESIDE THE MARGIN IT MIRRORS, and not at the pack call below. take_float
@@ -10619,8 +10638,10 @@ def _past_plane(p, plane, eps):
     return d
 
 
-# How many (point, face) cells _past_plane_chunks works on at once: 1M cells is about 8 MB per temporary array.
-_PAST_PLANE_CELLS = 1 << 20
+# How many (point, face) cells _past_plane_chunks works on at once: 128k cells is 1 MB per temporary array. It was 1M, 8 MB each,
+# until 2026-12-29: NumPy 1.26 (Blender 5.0) gives arrays that big back to the system and faults them in again every time, so a 32k-vertex
+# hull took 189 to 233 s there against under 60 on 5.3; small ones stay in the cache and are faster on both.
+_PAST_PLANE_CELLS = 1 << 17
 
 
 def _past_plane_chunks(points, planes, eps):
@@ -14995,12 +15016,83 @@ _BLOCK_OUT_HINTS = {
 }
 
 
+# Design choices for an applied bevel: a strip face is at most a third of the part's thinnest span across
+# and at least twice as long as wide. A turn under one degree counts as flat (an inset panel's border).
+# Allow five degrees of extra travel across a rounded corner for faces that do not run quite parallel.
+# More than half the corner length must be rounded: one chamfer on a box does not finish the box.
+_BLOCK_OUT_STRIP_SHARE = 1.0 / 3.0
+_BLOCK_OUT_STRIP_ASPECT = 2.0
+_BLOCK_OUT_FLAT_DEG = 1.0
+_BLOCK_OUT_TURN_SLACK_DEG = 5.0
+_BLOCK_OUT_BEVEL_SHARE = 0.5
+
+
+def _mostly_bevelled(faces, co, normals, edge_faces, hard, thin):
+    """Count a run of narrow quads across a hard corner once, however many segments the bevel has."""
+    across = {}
+    for fi, vs in faces.items():
+        if len(vs) != 4 or len(set(vs)) != 4:
+            continue
+        edges = [(min(a, b), max(a, b)) for a, b in zip(vs, vs[1:] + vs[:1])]
+        lengths = [math.dist(co[a], co[b]) for a, b in edges]
+        if lengths[1] > lengths[0]:
+            edges = edges[1:] + edges[:1]
+            lengths = lengths[1:] + lengths[:1]
+        width = max(lengths[1], lengths[3])
+        if not 0 < width <= thin * _BLOCK_OUT_STRIP_SHARE or min(lengths[0], lengths[2]) < width * _BLOCK_OUT_STRIP_ASPECT:
+            continue
+        a, b = edges[0], edges[2]
+        if len(edge_faces[a]) == len(edge_faces[b]) == 2:
+            across[fi, a] = b
+            across[fi, b] = a
+
+    def other(edge, fi):
+        a, b = edge_faces[edge]
+        return b if a == fi else a
+
+    def angle(a, b):
+        dot = sum(x * y for x, y in zip(a, b))
+        return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+
+    rounded, covered = 0.0, set()
+    for fi, start in across:
+        before = other(start, fi)
+        if (before, start) in across:
+            continue                                    # start only at a face outside the strip
+        chain, rails = [before], [start]
+        edge = start
+        while (fi, edge) in across:
+            chain.append(fi)
+            edge = across[fi, edge]
+            rails.append(edge)
+            fi = other(edge, fi)
+        if edge <= start:
+            continue                                    # the same strip walked from its other end
+        ns = [normals.get(i) for i in chain + [fi]]
+        if not all(ns):
+            continue
+        # The two outside faces would meet at a hard corner. Each step must turn less than that corner,
+        # in the same direction overall. A thin wall with two square edges is not a chamfer.
+        turn = angle(ns[0], ns[-1])
+        if turn <= _BLOCK_OUT_HARD_DEG:
+            continue
+        steps = [angle(a, b) for a, b in zip(ns, ns[1:])]
+        if (min(steps) < _BLOCK_OUT_FLAT_DEG or max(steps) >= min(turn, 90.0)
+                or sum(steps) > turn + _BLOCK_OUT_TURN_SLACK_DEG):
+            continue
+        rounded += sum(math.dist(co[a], co[b]) for a, b in rails) / len(rails)
+        covered.update(rails)
+    raw = sum(length for edge, length in hard.items() if edge not in covered)
+    return rounded > _BLOCK_OUT_BEVEL_SHARE * (rounded + raw)
+
+
 def _block_out_parts(mesh, has_bevel):
     """{parts, rows, note} for the loose parts of mesh that are a bare block-out: at most _BLOCK_OUT_MAX_FACES faces
     and at least one edge harder than _BLOCK_OUT_HARD_DEG between its two faces, on an object with no Bevel
     modifier. Each row: part (by lowest vertex), faces, hardEdges, shape (box: 8 vertices and 6 quads; cylinder: two
     equal caps of 5+ corners, or two fans, round a band of quads; else part) and detail, the tools that detail that
-    shape. None when nothing qualifies; a note instead past _BLOCK_OUT_SCAN_FACES faces or with a Bevel modifier."""
+    shape. None when nothing qualifies; a note instead past _BLOCK_OUT_SCAN_FACES faces or with a Bevel modifier.
+    An applied bevel covering most of a part's corner length also leaves that part out."""
     polys = mesh.polygons
     if len(polys) > _BLOCK_OUT_SCAN_FACES:
         return {"parts": None, "note": "not looked for above %d faces" % _BLOCK_OUT_SCAN_FACES}
@@ -15017,7 +15109,7 @@ def _block_out_parts(mesh, has_bevel):
         vs = list(poly.vertices)
         if not vs:
             continue
-        faces_by_part.setdefault(part_of.get(vs[0]), []).append(vs)
+        faces_by_part.setdefault(part_of.get(vs[0]), {})[fi] = vs
         for a, b in zip(vs, vs[1:] + vs[:1]):
             edge_faces.setdefault((min(a, b), max(a, b)), []).append(fi)
 
@@ -15034,21 +15126,24 @@ def _block_out_parts(mesh, has_bevel):
     edges_by_part = {}
     for key, fl in edge_faces.items():
         if len(fl) == 2:
-            edges_by_part.setdefault(part_of.get(key[0]), []).append(fl)
+            edges_by_part.setdefault(part_of.get(key[0]), []).append(key)
     rows = []
-    for k, fvs in sorted(faces_by_part.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
-        if k is None or len(fvs) > _BLOCK_OUT_MAX_FACES:
+    for k, faces in sorted(faces_by_part.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
+        if k is None or len(faces) > _BLOCK_OUT_MAX_FACES:
             continue
+        fvs = faces.values()
         idx = {i for vs in fvs for i in vs}
-        normals = {}
-        for vs in fvs:
-            normals[tuple(vs)] = normal(vs)
-        hard = 0
-        for fl in edges_by_part.get(k, ()):
-            na, nb = normals.get(tuple(polys[fl[0]].vertices)), normals.get(tuple(polys[fl[1]].vertices))
+        normals = {fi: normal(vs) for fi, vs in faces.items()}
+        hard = {}
+        for key in edges_by_part.get(k, ()):
+            a, b = edge_faces[key]
+            na, nb = normals.get(a), normals.get(b)
             if na and nb and na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] < cos_hard:
-                hard += 1
+                hard[key] = math.dist(co[key[0]], co[key[1]])
         if not hard:
+            continue
+        spans = [max(co[i][a] for i in idx) - min(co[i][a] for i in idx) for a in range(3)]
+        if _mostly_bevelled(faces, co, normals, edge_faces, hard, min(spans)):
             continue
         sizes = sorted(len(vs) for vs in fvs)
         quads = sizes.count(4)
@@ -15058,9 +15153,8 @@ def _block_out_parts(mesh, has_bevel):
             shape = "cylinder"
         else:
             shape = "part"
-        spans = [max(co[i][a] for i in idx) - min(co[i][a] for i in idx) for a in range(3)]
-        rows.append({"part": min(idx), "faces": len(fvs), "hardEdges": hard, "shape": shape, "thinnest": round(min(spans), 6),
-                     "detail": _BLOCK_OUT_HINTS[shape]})
+        rows.append({"part": min(idx), "faces": len(fvs), "hardEdges": len(hard), "shape": shape,
+                     "thinnest": round(min(spans), 6), "detail": _BLOCK_OUT_HINTS[shape]})
     if not rows:
         return None
     return {"parts": len(rows), "rows": rows[:20],
@@ -15075,9 +15169,12 @@ def block_out_row(objs):
     FOUND 2026-12-25: nine cold builds with the typed tools never saw the list above. Three of them called mesh_quality, none
     with gameReady, which was the only reply that carried it; every one of them joined parts and exported. Counts and one line
     of tools: the parts themselves are mesh_quality gameReady's to list."""
+    from .ops_gamebake import has_baked_texture_set              # noqa: PLC0415
     rows, left = [], _BLOCK_OUT_ROW_FACES
     for obj in objs:
         if obj is None or obj.type != "MESH" or _BLOCK_OUT_NOT.search(obj.name) or len(obj.data.polygons) > left:
+            continue
+        if has_baked_texture_set(obj):
             continue
         left -= len(obj.data.polygons)
         got = _block_out_parts(obj.data, any(m.type == "BEVEL" for m in obj.modifiers))
@@ -15481,7 +15578,19 @@ def _game_ready_verdict(obj, checks, spec, profile=None, face_parts=None, inward
     if mods:
         not_judged.append("%d modifier(s) not applied (%s) - the base mesh was judged; an export that applies them "
                           "ships different geometry" % (len(mods), ", ".join(mods[:8])))
+    # WHAT A PASS HID (2026-12-27): see to_decide.py. Never a reason, since each is right on some mesh; always said.
+    from . import to_decide                                  # noqa: PLC0415 - it reads this file's winding check
+    failed = {r["check"] for r in reasons}
+    decide = [dict(r, means=to_decide.MEANS[r["what"]]) for r in to_decide.rows(
+        obj, 0 if "uvOutOfBounds" in failed else (checks.get("uv") or {}).get("loopsOutside01") or 0)]
     block_out = _block_out_parts(obj.data, any(m.type == "BEVEL" for m in obj.modifiers))
+    if block_out and block_out.get("rows"):
+        from .ops_gamebake import has_baked_texture_set          # noqa: PLC0415
+        if has_baked_texture_set(obj):
+            block_out["note"] = ("%d part(s) still have raw hard edges. Not part of the verdict. This mesh has a "
+                                 "baked texture set. Changing its geometry can invalidate the bake." % block_out["parts"])
+            for row in block_out["rows"]:
+                row["detail"] = "Keep the baked geometry unchanged. If you change the shape, bake the texture set again."
     return {**({"profile": profile} if profile is not None else {}),
             **({"blockOut": block_out} if block_out else {}),
             "pass": not reasons, "verdict": "pass" if not reasons else "fail",
@@ -15520,6 +15629,7 @@ def _game_ready_verdict(obj, checks, spec, profile=None, face_parts=None, inward
             "triangleBudget": budget, "triangleBudgetFrom": budget_from,
             "allowNgons": spec["allowNgons"], "uvOneTile": spec["uvOneTile"], "allowFloating": spec["allowFloating"],
             "notJudged": not_judged,
+            **({"toDecide": decide} if decide else {}),
             "reachNote": "pass means none of these measured defects is present; it says nothing about how the model "
                          "looks"}
 _KIT_HULL_PREFIXES = ("UCX_", "UBX_", "USP_", "UCP_")
@@ -15631,10 +15741,11 @@ def _game_ready_per_object(params):
     if len(names) > 60:
         raise MifOpError("objects with gameReady judges one mesh per name and is capped at 60 (got %d); split the list. "
                          "NOTHING was measured." % len(names))
-    extra = sorted(k for k in params if k not in ("objects", "gameReady", "profile", "lean") and params[k] is not None)
+    # summary true is answered before this; false asks for the full rows, which these are
+    extra = sorted(k for k in params if k not in ("objects", "gameReady", "profile", "lean", "summary") and params[k] is not None)
     lean = take_bool(params, "lean", default=False)
     if extra:
-        raise MifOpError("objects with gameReady takes only gameReady (and profile, lean); %s belong to the one-mesh reports - "
+        raise MifOpError("objects with gameReady takes only gameReady (and profile, lean, summary); %s belong to the one-mesh reports - "
                          "call once per object. NOTHING was measured." % ", ".join(extra))
     rows = []
     for n in names:
@@ -15664,6 +15775,13 @@ def _game_ready_per_object(params):
         out["failedObjects"] = failed
     if errored:
         out["notJudged"] = errored
+    from . import to_decide                                  # noqa: PLC0415
+    decide = to_decide.over_set([(r["object"], (r.get("gameReady") or {}).get("toDecide")) for r in judged])
+    if decide:
+        out["toDecide"] = decide
+        for r in judged:
+            for x in (r.get("gameReady") or {}).get("toDecide") or []:
+                x.pop("means", None)                         # said once, above
     if shared:
         out["sharedByEveryObject"] = shared
     if lean:
@@ -16313,6 +16431,10 @@ def op_mesh_quality(params):
                                `choices`, since a delete sent blind takes wanted parts), sliverFaces (narrower than 1/10000 of the mesh and 100 times
                                longer than wide) and nearZeroTangents (checks.tangents, what Unreal warns about).
                                A closed part crossing itself or any crossing through an inward shell fails.
+                               toDecide (2026-12-27) lists what is right on one mesh and a fault on another, so it fails
+                               none: openings (a loop of open edges in a part otherwise closed), splitVertices,
+                               facesInward, copiedMaterials, missingImages, originAway and uvOutside, each with its
+                               number, place and repairing call; over objects, which objects each was found on.
                                measured and notJudged report overlaps between separate parts and open-surface folds.
       profile (str)            roblox implies gameReady with a 20,000 triangle ceiling, closed edges, one assigned
                                material and one UV set in 0-1 with no overlap between islands. No conventions.
@@ -16772,7 +16894,12 @@ def op_mesh_quality(params):
         else:
             out["garment"] = _garment_uv_report(obj, checks["uv"]["layer"], garment_ask)
     out.update(stale)
-    out.update(shared_data_note(obj))
+    # A MEASUREMENT CHANGES NOTHING (found 2026-12-27): the note of the editing tools stood here and said "this edit changed
+    # them too" about every linked duplicate.
+    others = shared_data_note(obj).get("meshSharedWith")
+    if others:
+        out["meshSharedWith"] = others
+        out["sharedNote"] = "nothing was changed; repairing this mesh changes the %d other object(s) that share it" % len(others)
     if lean:
         _lean_reply(out)
     return out
@@ -16788,9 +16915,12 @@ def _quality_summary(full):
     """mesh_quality summary: the verdict, each reason's name and number, and the counts - no index, row or note. Found
     2026-12-07: a gameReady call came back as about 6,000 tokens of indices, read once for one word. lean keeps each
     reason's text and fix; this keeps neither, so ask again without it for the fix of what failed."""
-    out = {k: full[k] for k in ("object", "allGameReady", "passed", "failedObjects", "notJudged", "concernCount") if k in full}
+    out = {k: full[k] for k in ("object", "allGameReady", "passed", "failedObjects", "notJudged", "toDecide", "concernCount")
+           if k in full}
     if isinstance(full.get("gameReady"), dict):
         out.update({"pass": full["gameReady"].get("pass"), "reasons": _summary_reasons(full["gameReady"])})
+        if full["gameReady"].get("toDecide"):
+            out["toDecide"] = {r["what"]: r["measured"] for r in full["gameReady"]["toDecide"]}
     checks = full.get("checks")
     if isinstance(checks, dict):
         out["faces"] = checks.get("faces")
@@ -16811,6 +16941,10 @@ def _quality_summary(full):
             small = {k: x for k, x in v.items() if isinstance(x, (bool, int, float)) or x is None}
             if small:
                 out[key] = small
+    if isinstance(full.get("triangleDensity"), list):         # objects alone: its reply is a list of rows, which came out as nothing
+        out.update({k: full[k] for k in ("objects", "totalRenderedTriangles", "flagged") if k in full})
+        out["triangles"] = {r["object"]: r["renderedTriangles"] for r in full["triangleDensity"] if "renderedTriangles" in r}
+        out["measured"] = "triangles per area only; gameReady=true measures each object"
     if full.get("notMeasured"):
         out["notMeasured"] = sorted(full["notMeasured"])
     out["summary"] = True
@@ -18189,7 +18323,9 @@ _UV_PACK_KEYS = ("object", "name", "uvLayer", "margin", "rotate", "equalizeByAre
                  # mirror images stacked, small islands sharing one place, several objects in one layout (2026-12-02)
                  "stackMirrored", "mergeSmallIslands", "objects", "includeExcluded",
                  # a pack that never returns cannot take this Blender with it (spec L12978)
-                 "packTimeout", "fillHoles")
+                 "packTimeout", "fillHoles",
+                 # chosen parts larger than the rest at one density (2026-12-27)
+                 "weight")
 # The bitmap comparison is for uv_pack alone. Unwrap supplies its own object and layer.
 _REPACK_KEYS = frozenset(_UV_PACK_KEYS) - {"object", "name", "uvLayer", "includeExcluded", "fillHoles"}
 
@@ -18591,6 +18727,32 @@ def _pack_in_child(obj, name, margin, pinned, timeout_s):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# THE GAP WHEN NONE IS ASKED FOR (2026-12-27). It was margin 0.02 SCALED, which grows with the islands' sizes and with the
+# scale the UVs come in at. Measured on 5.2.1 over 6, 30 and 150 boxes at three incoming scales: 45 pixels between islands at
+# 2048, and 17 to 60 percent of the tile used; a smart-projected head used 26 percent, and 54 to 63 with a smaller margin.
+# ADD is a distance in the UVs as they come in, so the layout is first scaled to the area a full tile ends near (0.6), and then
+# 0.002 round each island is about 8 pixels between two at 2048, whatever the scale before. FRACTION is exact and took 18 to 107 seconds.
+_PACK_GAP = 0.002
+_PACK_AREA = 0.6
+
+
+def _no_margin_asked(params):
+    return all(params.get(k) is None for k in ("margin", "marginMethod", "marginPx"))
+
+
+def _scale_to_pack(layers):
+    """Every UV of [(mesh, layer name)] times one factor, so that all of them together cover _PACK_AREA; densities keep their ratio."""
+    area = sum(_uv_layout_area(me, name) for me, name in layers)
+    if not (math.isfinite(area) and area > 1e-12):
+        return
+    k = (_PACK_AREA / area) ** 0.5
+    for me, name in layers:
+        buf = array.array("f", [0.0]) * (2 * len(me.uv_layers[name].data))
+        me.uv_layers[name].data.foreach_get("uv", buf)
+        me.uv_layers[name].data.foreach_set("uv", array.array("f", [x * k for x in buf]))
+        me.update()
+
+
 def _run_pack_islands(obj, name, margin, pinned, timeout_s=None):
     """Blender's pack_islands on one object's layer `name`, every island selected, with `pinned` (see _PACK_PINNED) cut
     to what this build takes. The active UV layer, the mode and the selection are put back; the UVs are not - the
@@ -18694,10 +18856,121 @@ def _layer_overlaps(me, layer_name, budget=_PACK_OVERLAP_BUDGET, want_pairs=Fals
     return out
 
 
-def _equalize_islands(me, name, m3, med):
+_WEIGHT_FORMS = ("weight is the name of a FACE attribute, or {attribute: name}, {materials: {name: number}} or "
+                 "{objects: {name: number}}: 2 is twice the pixels per meter of weight 1, 0.5 half")
+
+
+def _refuse_unequal_weight(params, tail):
+    if params.get("equalizeByArea") is not None and not take_bool(params, "equalizeByArea"):
+        raise MifOpError("weight brings every island to one density times its weight, which is equalizeByArea; drop "
+                         "equalizeByArea false, or weight. %s" % tail)
+
+
+def _pack_weights(objs, raw, tail):
+    """uv_pack weight as one list of face weights per object (None where all are 1), read before anything is written.
+    An object without the attribute, a material or an object not named weighs 1; a name that is nowhere is refused."""
+    form = {"attribute": raw} if isinstance(raw, str) else raw
+    if not isinstance(form, dict) or len(form) != 1 or next(iter(form)) not in ("attribute", "materials", "objects"):
+        raise MifOpError("%s, got %r. %s" % (_WEIGHT_FORMS, raw, tail))
+    kind, value = next(iter(form.items()))
+    out = []
+    if kind == "attribute":
+        if not isinstance(value, str) or not value:
+            raise MifOpError("%s, got %r. %s" % (_WEIGHT_FORMS, raw, tail))
+        for o in objs:
+            at = o.data.attributes.get(value)
+            if at is None:
+                out.append(None)
+                continue
+            if at.domain != "FACE" or at.data_type not in ("FLOAT", "INT"):
+                raise MifOpError("weight: '%s' on '%s' is a %s %s attribute; one number per face is needed (FACE, FLOAT "
+                                 "or INT). %s" % (value, o.name, at.domain, at.data_type, tail))
+            row = [float(d.value) for d in at.data]
+            bad = next((i for i, w in enumerate(row) if not (math.isfinite(w) and w > 0)), None)
+            if bad is not None:
+                raise MifOpError("weight: '%s' is %r on face %d of '%s'; a weight is above 0 (1 for a face like the "
+                                 "rest). %s" % (value, row[bad], bad, o.name, tail))
+            out.append(row)
+        if all(row is None for row in out):
+            raise MifOpError("weight: %s has no attribute '%s' (attributes: %s). %s"
+                             % (" or ".join("'%s'" % o.name for o in objs), value,
+                                ", ".join(sorted({a.name for o in objs for a in o.data.attributes
+                                                  if a.domain == "FACE" and not a.name.startswith(".")})) or "none per face",
+                                tail))
+        return out
+    if not isinstance(value, dict) or not value:
+        raise MifOpError("%s, got %r. %s" % (_WEIGHT_FORMS, raw, tail))
+    for key, w in value.items():
+        if isinstance(w, bool) or not isinstance(w, (int, float)) or not (math.isfinite(w) and w > 0):
+            raise MifOpError("weight: %s '%s' is %r; a weight is a number above 0. %s" % (kind, key, w, tail))
+    there = ({o.name for o in objs} if kind == "objects" else
+             {sl.material.name for o in objs for sl in o.material_slots if sl.material is not None})
+    missing = sorted(set(value) - there)
+    if missing:
+        raise MifOpError("weight: no %s named %s here (%s). %s" % (kind[:-1], ", ".join(repr(m) for m in missing),
+                                                                  ", ".join(sorted(there)) or "there are none", tail))
+    for o in objs:
+        if kind == "objects":
+            w = float(value.get(o.name, 1.0))
+            out.append([w] * len(o.data.polygons) if w != 1.0 else None)
+        else:
+            by_slot = [float(value.get(sl.material.name, 1.0)) if sl.material is not None else 1.0
+                       for sl in o.material_slots] or [1.0]
+            row = [by_slot[min(p.material_index, len(by_slot) - 1)] for p in o.data.polygons]
+            out.append(row if any(w != 1.0 for w in row) else None)
+    return out
+
+
+def _island_weight(faces, weights, m3):
+    """An island's weight: its faces' weights, averaged over their area."""
+    if weights is None:
+        return 1.0
+    areas = [_face_area_through(f, m3) for f in faces]
+    total = sum(areas)
+    if total <= 1e-12:
+        return 1.0
+    return sum(a * weights[f.index] for a, f in zip(areas, faces)) / total
+
+
+def _weight_report(layouts, raw):
+    """What the pack made of the weights: per weight its islands and their density against weight 1 (the median), and the
+    largest density per weight over the smallest: 1 when every island holds its weight."""
+    rows = []
+    for me, name, m3, weights in layouts:
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(me)
+            uv = bm.loops.layers.uv[name]
+            for faces in _uv_islands(bm, uv)[0]:
+                uva = sum(_face_uv_area(f, uv) for f in faces)
+                a3 = sum(_face_area_through(f, m3) for f in faces)
+                if uva > 1e-12 and a3 > 1e-12:
+                    rows.append((round(_island_weight(faces, weights, m3), 4), (uva / a3) ** 0.5))
+        finally:
+            bm.free()
+    if not rows:
+        return {"from": raw, "note": "no island has area in both UV and the world, so no weight was used"}
+    base = sorted(d / w for w, d in rows)
+    unit = base[len(base) // 2]
+    by = {}
+    for w, d in rows:
+        by.setdefault(w, []).append(d / unit)
+    out = {"from": raw, "spread": round(base[-1] / base[0], 4),
+           "density": [{"weight": w, "islands": len(ds), "density": round(sorted(ds)[len(ds) // 2], 4)}
+                       for w, ds in sorted(by.items(), reverse=True)[:12]]}
+    if len(by) > 12:
+        out["weightsMore"] = len(by) - 12
+    if len(by) == 1:
+        out["note"] = "every island has the same weight, so no part is larger than another"
+    return out
+
+
+def _equalize_islands(me, name, m3, med, weights=None, stacked=False):
     """Scale every island of layer `name` about its UV centre so its UV area per world area is `med` (uv_pack
-    equalizeByArea; several objects share one med in uv_pack objects). Returns (islands scaled, islands without area)."""
+    equalizeByArea; several objects share one med in uv_pack objects), times its weight squared with weights (one per
+    face). With stacked, islands on one place must weigh the same. Returns (islands scaled, islands without area)."""
     scaled = skipped = 0
+    places = {}
     bm = bmesh.new()
     try:
         bm.from_mesh(me)
@@ -18712,6 +18985,15 @@ def _equalize_islands(me, name, m3, med):
             loops = [lp for f in faces for lp in f.loops]
             cx = sum(lp[uv].uv.x for lp in loops) / len(loops)
             cy = sum(lp[uv].uv.y for lp in loops) / len(loops)
+            if weights is not None:
+                w = _island_weight(faces, weights, m3)
+                k *= w
+                if stacked:
+                    first = places.setdefault((round(cx, 5), round(cy, 5)), (w, faces[0].index))
+                    if abs(first[0] - w) > 1e-4 * max(first[0], w):
+                        raise MifOpError("weight: the islands of faces %d and %d lie on one place and weigh %.4g and "
+                                         "%.4g; stacked islands share their texels, so give them one weight"
+                                         % (first[1], faces[0].index, first[0], w))
             for lp in loops:
                 lp[uv].uv = (cx + (lp[uv].uv.x - cx) * k, cy + (lp[uv].uv.y - cy) * k)
             scaled += 1
@@ -18723,7 +19005,7 @@ def _equalize_islands(me, name, m3, med):
 
 # uv_pack objects [...] (several objects in one layout) takes these; the rest are one mesh's (2026-12-02)
 _UV_PACK_OBJECTS_KEYS = frozenset(("objects", "uvLayer", "margin", "marginMethod", "marginPx", "textureSize", "rotate",
-                                   "mergeOverlap", "equalizeByArea", "includeExcluded"))
+                                   "mergeOverlap", "equalizeByArea", "includeExcluded", "weight"))
 
 
 def _uv_pack_objects(params):
@@ -18764,8 +19046,9 @@ def _uv_pack_objects(params):
             raise MifOpError("'%s' has no UV layer named %r (it has %s). %s"
                              % (o.name, want, ", ".join(u.name for u in me.uv_layers), tail))
         layers.append(want or (me.uv_layers.active or me.uv_layers[0]).name)
-    margin = take_float(params, "margin", default=0.02)
-    margin_method = str(params.get("marginMethod") or "SCALED").upper()
+    plain = _no_margin_asked(params) and "margin_method" in bpy.ops.uv.pack_islands.get_rna_type().properties.keys()
+    margin = take_float(params, "margin", default=_PACK_GAP if plain else 0.02)
+    margin_method = str(params.get("marginMethod") or ("ADD" if plain else "SCALED")).upper()
     tex = None
     if params.get("textureSize") is not None:
         from .ops_uv import _texture_size                                   # noqa: PLC0415
@@ -18790,6 +19073,11 @@ def _uv_pack_objects(params):
     if (params.get("marginMethod") is not None or params.get("marginPx") is not None) and "margin_method" not in props:
         raise MifOpError("marginMethod / marginPx: this Blender's pack_islands has no margin_method. %s" % tail)
     equalize = take_bool(params, "equalizeByArea", default=False)
+    weights = None
+    if params.get("weight") is not None:
+        _refuse_unequal_weight(params, tail)
+        weights = _pack_weights(objs, params["weight"], tail)
+        equalize = True
 
     saved = []
     for o, name in zip(objs, layers):
@@ -18804,8 +19092,10 @@ def _uv_pack_objects(params):
     sel = selection_snapshot()
     try:
         if equalize and med is not None:
-            for o, name, m3 in zip(objs, layers, m3s):
-                scaled += _equalize_islands(o.data, name, m3, med)[0]
+            for i, (o, name, m3) in enumerate(zip(objs, layers, m3s)):
+                scaled += _equalize_islands(o.data, name, m3, med, weights[i] if weights else None, bool(merge))[0]
+        if plain:
+            _scale_to_pack([(o.data, name) for o, name in zip(objs, layers)])
         for o, name in zip(objs, layers):
             o.data.uv_layers.active = o.data.uv_layers[name]
         if bpy.context.object is not None and bpy.context.object.mode != "OBJECT":
@@ -18870,7 +19160,7 @@ def _uv_pack_objects(params):
     _m, spread_after = _ratio_stats(rows_after)
     lo = [min(r["bounds"]["min"][k] for r in per) for k in (0, 1)]
     hi = [max(r["bounds"]["max"][k] for r in per) for k in (0, 1)]
-    out = {"objects": per, "islands": sum(r["islands"] for r in per), "margin": round(margin, 6),
+    out = {"objects": per, "islands": sum(r["islands"] for r in per), "margin": round(margin, 6), "marginMethod": margin_method,
            "marginMethod": margin_method, "rotate": rotate,
            "overlappingIslandPairsAfter": ov["shared"] + ov["unconfirmed"], "overlapPairsNotConfirmed": ov["unconfirmed"] or None,
            "uvAreaAfter": round(area, 6), "fill": round(area, 4), "bounds": {"min": lo, "max": hi},
@@ -18880,6 +19170,9 @@ def _uv_pack_objects(params):
            "ratioSpreadAfter": round(spread_after, 4) if spread_after is not None else None}
     if merge is not None:
         out["mergeOverlap"] = merge
+    if weights is not None:
+        out["weight"] = _weight_report([(o.data, name, m3, w) for o, name, m3, w in zip(objs, layers, m3s, weights)],
+                                       params["weight"])
     if tex is not None:
         out["textureSize"] = [int(tex[0]), int(tex[1])]
     if restore_note:
@@ -18997,6 +19290,9 @@ def op_uv_pack(params):
     mergeOverlap keeps islands that already overlap stacked (repeated details on one tile). region [uMin, vMin, uMax,
     vMax] packs into that part of the tile instead (proportions kept; insideRegion says every UV landed in it).
 
+    WITH NO MARGIN GIVEN (2026-12-27) islands stand about 8 pixels apart at 2048 (4 at 1024): marginMethod ADD, 0.002 round each, on
+    a layout first scaled to the area it will end near. Before that it was 0.02 SCALED, 45 pixels and up to two thirds of the tile empty.
+
     HALF-EMPTY ATLASES (2026-11-25; FOUND 2026-11-18 on five builds - 54 identical keycaps each given its own place, a
     5 px margin worked out by hand as 0.0025): marginPx (needs textureSize) is the margin in pixels of that texture,
     packed as a FRACTION of the tile. stackIdentical copies one island's UVs onto every island that is the same piece
@@ -19023,6 +19319,12 @@ def op_uv_pack(params):
     it by its PID after that long, its start included: a pack_islands that never returns (seen three times in ~40 packs
     on 5.0.1, holding the GIL) is refused naming the object, and this Blender keeps answering with its UVs as they were.
     One object only - not with objects.
+
+    weight (2026-12-27) makes chosen parts larger: every island goes to one density (equalizeByArea, implied) times its
+    weight, 2 for twice the pixels per meter, and is packed. A FACE attribute's name, {materials: {name: number}} or, with
+    several objects, {objects: {name: number}}; what is not named weighs 1. The answer's weight block reads the density of
+    each weight back off the packed layout, against weight 1; its spread is 1 when every island holds its weight.
+    ratioSpreadAfter then counts the weights too. Stacked islands must weigh the same.
 
     fillHoles tries a 1024 bitmap pack after Blender's pack, keeping the same relative island scales. The reply
     gives both fills, the layout kept, the seconds spent comparing and the reason. A square region is its own tile.
@@ -19068,8 +19370,10 @@ def _uv_pack_one(params, pack_timeout, fill_holes, rollback):
     _refuse_hidden(obj, "uv_pack")                   # the pack runs in edit mode (spec L13093)
     pack_notes = []                     # what _run_pack_islands could not put back: the pack stands, the reply says it
     layer_name = take(params, "uvLayer", default=None, kind=str)
-    margin = take_float(params, "margin", default=0.02)
-    margin_method = str(take(params, "marginMethod", default="SCALED", kind=str)).upper()
+    plain = (_no_margin_asked(params) and params.get("targetTexelDensity") is None
+             and "margin_method" in bpy.ops.uv.pack_islands.get_rna_type().properties.keys())
+    margin = take_float(params, "margin", default=_PACK_GAP if plain else 0.02)
+    margin_method = str(take(params, "marginMethod", default="ADD" if plain else "SCALED", kind=str)).upper()
     margin_px = take_float(params, "marginPx", default=None)
     if margin_px is not None:
         # A MARGIN IN PIXELS (FOUND 2026-11-18): margin is a 0-1 fraction whose meaning moves with marginMethod, so a
@@ -19185,6 +19489,14 @@ def _uv_pack_one(params, pack_timeout, fill_holes, rollback):
     hidden_set = hidden_report = None
     if hidden_spec is not None:
         hidden_set, hidden_report = _hidden_faces_found(obj, me, hidden_spec)
+    weights = None
+    if params.get("weight") is not None:
+        _refuse_unequal_weight(params, "NOTHING was changed.")
+        if small_share is not None:
+            raise MifOpError("weight sizes each island and mergeSmallIslands lays islands of many sizes on one place; "
+                             "pass one of them. NOTHING was changed.")
+        weights = _pack_weights([obj], params["weight"], "NOTHING was changed.")[0]
+        equalize = True
     m3 = obj.matrix_world.to_3x3()
     original = array.array("f", [0.0]) * (2 * len(me.uv_layers[name].data))
     me.uv_layers[name].data.foreach_get("uv", original)
@@ -19264,7 +19576,7 @@ def _uv_pack_one(params, pack_timeout, fill_holes, rollback):
 
     try:
         if equalize and med is not None:
-            scaled, skipped = _equalize_islands(me, name, m3, med)
+            scaled, skipped = _equalize_islands(me, name, m3, med, weights, bool(merge))
         if not square:
             # SQUARE TEXELS ON A w x h TILE: a UV step du covers du*w pixels and dv covers dv*h, so V is stretched by
             # w / h and one world unit spans as many pixels across as up.
@@ -19281,6 +19593,8 @@ def _uv_pack_one(params, pack_timeout, fill_holes, rollback):
                 raise MifOpError("no island has area in both UV and the world, so no density can be set")
             scale_to = target[0] / (uva * tex[0] * tex[1] / a3) ** 0.5
             _scale_layout_islands(me, name, scale_to)
+        if plain:
+            _scale_to_pack([(me, name)])
         pinned = dict(_PACK_PINNED, rotate=rotate, scale=target is None, margin_method=margin_method)
         if merge is not None:
             pinned["merge_overlap"] = merge
@@ -19342,7 +19656,7 @@ def _uv_pack_one(params, pack_timeout, fill_holes, rollback):
     flat = [0.0] * (2 * len(me.uv_layers[name].data))
     me.uv_layers[name].data.foreach_get("uv", flat)
     us, vs = flat[0::2], flat[1::2]
-    out = {"object": obj.name, "layer": name, "islands": len(rows_after), "margin": margin,
+    out = {"object": obj.name, "layer": name, "islands": len(rows_after), "margin": margin, "marginMethod": margin_method,
            "rotate": rotate and rotate_dropped is None,
            "overlappingIslandPairsBefore": overlapping(ov_before), "overlappingIslandPairsAfter": overlapping(ov_after),
            "overlapPairsNotConfirmed": ov_after["unconfirmed"] or None,
@@ -19357,6 +19671,10 @@ def _uv_pack_one(params, pack_timeout, fill_holes, rollback):
            "activeLayer": me.uv_layers.active.name if me.uv_layers.active else None}
     if holes is not None:
         out["fillHoles"] = holes
+    if params.get("weight") is not None:
+        out["weight"] = _weight_report([(me, name, m3, weights)], params["weight"])
+        if hidden_set:
+            out["weight"]["note"] = "hiddenFaces shrank faces after the weights, so islands with hidden faces read lower"
     if equalize and med is None:
         out["note"] = "no island has area in both UV and 3D, so nothing was equalised; the pack ran."
     if rotate_dropped is not None:

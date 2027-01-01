@@ -8,6 +8,7 @@ import os
 import re
 
 from mif_web import backend
+from mif_web import construct_files
 from mif_web.backend import call
 
 
@@ -590,7 +591,7 @@ def figma_export(nodes: list, folder: str = None, format: str = None, scale: flo
 def mif_send_figma_to_godot(node: str, scene: str = None, name: str = None, overwrite: bool = False,
                             dryRun: bool = False, target: str = "godot", folder: str = None,
                             project: str = None, studio: int = None, images: dict = None) -> dict:
-    "Turn a Figma frame into editable Godot, Unity UI Toolkit or Roblox UI. Count mapped and skipped layers and check the saved files or editor tree. dryRun reads Figma and returns the plan."
+    "Turn a Figma frame into editable Godot, Unity UI Toolkit, Roblox or Unreal (a Widget Blueprint) UI. Count mapped and skipped layers and check the saved files or editor tree. dryRun reads Figma and returns the plan."
     from mif_web import figma_godot
     return figma_godot.send(node, scene, name, overwrite, dryRun, target, folder, project, studio, images)
 
@@ -734,8 +735,162 @@ def construct_log_read(since: int = None, level: str = None, limit: int = None) 
     return call("construct", "log_read", since=since, level=level, limit=limit)
 
 
+# a saved project on disk, no editor needed
+def construct_folder_info(project: str) -> dict:
+    "A Construct 3 project saved on disk, with no editor open: its object types with plugin, behaviors and variables, families, layouts with their layers and event sheet, event sheets with their functions and includes, addons, and the write mode. project is the folder that holds project.c3proj, or a .c3p file (read only)."
+    return construct_files.info(project)
+
+
+def construct_events_read(project: str, sheet: str = None, find: str = None, sid: int = None, offset: int = 0,
+                          limit: int = 100, raw: bool = False) -> dict:
+    "Read the events of a Construct 3 project saved on disk (a folder or a .c3p), which the editor's SDK cannot do: each event with its sheet, number, sid, depth, and its conditions (if) and actions (do) as short lines with their parameters. sheet reads one event sheet, all without it; find keeps events that hold a text, sid one event; raw adds each event's own JSON, the shape construct_events_write takes without its sids."
+    return construct_files.events_read(project, sheet=sheet, find=find, sid=sid, offset=offset, limit=limit, raw=raw)
+
+
+def construct_events_write(project: str, sheet: str, events: list = None, under: int = None, after: int = None,
+                           remove: list = None, create: bool = False, dry_run: bool = False) -> dict:
+    "Add events to, or remove events from, an event sheet of a Construct 3 project saved as a folder; close it in Construct first. events are {eventType: comment, variable, group, block, function-block or include, ...} in Construct's own shape without sids: a block has conditions and actions, each {id, objectClass, behaviorType, parameters}, {callFunction, parameters} or an action {type: comment, text}; children nest. They go last, under an event (its sid) or right after one. Names of object types, behaviors, functions and sheets must exist, and an id the project already uses must have the same parameters; ids it never used come back in unseenIds, unchecked, and a wrong one stops the project from opening, so copy ids with construct_events_read raw. create makes the sheet. Scratch mode, the default, writes only sheets it made, named mif_; a person puts {\"writeMode\": \"full\"} in mifbridge.json in the project folder for the rest. One call is one construct_folder_undo."
+    return construct_files.events_write(project, sheet, events=events, under=under, after=after, remove=remove, create=create,
+                                        dry_run=dry_run)
+
+
+def construct_folder_undo(project: str) -> dict:
+    "Take back the newest construct_events_write in a Construct 3 project folder: every file it wrote gets its old bytes back, and a sheet it made is gone. Refused when a file changed since."
+    return construct_files.undo(project)
+
+
+# ===================================================================================================== Blockbench
+def blockbench_status() -> dict:
+    "The Blockbench relay and its host: whether a Blockbench (desktop or web) with the MifBridge plugin is connected, its version and write mode, and how to connect one. Starts this server's relay on port 8645 if none runs. A preview backend: loaded only when MIF_PREVIEW_BACKENDS names blockbench."
+    return backend.status("blockbench")
+
+
+def blockbench_describe_endpoint(name: str) -> dict:
+    "One Blockbench endpoint's row from the host's table: access (read or write), what scratch mode allows, and every param with type, required and doc."
+    return call("blockbench", "describe_endpoint", name=name)
+
+
+def blockbench_self_audit() -> dict:
+    "The connected Blockbench host's version, write mode, whether it is the desktop app, the project in front, and every endpoint's access."
+    return call("blockbench", "self_audit")
+
+
+def blockbench_request_status(requestId: str) -> dict:
+    "The state of an earlier Blockbench call by its requestId, with its late reply when it has one: ask this after outcomeUnknown."
+    return backend.request_status("blockbench", requestId)
+
+
+def blockbench_project_list() -> dict:
+    "The open Blockbench projects (one per tab: uuid, name, format, counts, texture size, saved, undo position), and the model formats and export codecs this Blockbench has. dialogOpen names a dialog waiting for the person."
+    return call("blockbench", "project_list")
+
+
+def blockbench_outline_get(project: str = None, name: str = None, limit: int = None) -> dict:
+    "A Blockbench project's outliner, depth first: groups (bones), cubes and other nodes with uuid, parent, depth, from, to, origin and rotation. more counts the rows past limit."
+    return call("blockbench", "outline_get", project=project, name=name, limit=limit)
+
+
+def blockbench_node_get(node: str, project: str = None) -> dict:
+    "One Blockbench cube or group in full: from, to, origin, rotation, inflate, box UV, and each face's uv, texture, rotation, cullface, tint and enabled."
+    return call("blockbench", "node_get", node=node, project=project)
+
+
+def blockbench_texture_get(texture: str = None, out_file: str = None, project: str = None) -> dict:
+    "A Blockbench project's textures with size and load error; with texture, that one's PNG is written to out_file (default a dated file under the relay's out folder)."
+    out = call("blockbench", "texture_get", texture=texture, project=project)
+    if texture is None or not out.get("ok"):
+        return out
+    return _shot("blockbench", out, out_file, "blockbench_texture.png")
+
+
+def blockbench_validate(project: str = None) -> dict:
+    "Run Blockbench's own validator on a project: errors, warnings, and the checks that apply to its format."
+    return call("blockbench", "validate", project=project)
+
+
+def blockbench_export(out_file: str = None, codec: str = None, options: dict = None, project: str = None) -> dict:
+    "Compile a Blockbench project and write the file: java_block, bedrock, project (.bbmodel), gltf, obj, fbx... The default codec is the format's own. The default out_file is a dated file under the relay's out folder. Blockbench itself saves nothing."
+    out = call("blockbench", "export", codec=codec, options=options, project=project, _timeout=120)
+    return _shot("blockbench", out, out_file, "blockbench_export.%s" % (out.get("extension") or "txt")) if out.get("ok") else out
+
+
+def blockbench_screenshot(out_file: str = None, view: str = None, grid: bool = None, project: str = None) -> dict:
+    "Blockbench's 3D view as a PNG without grid and gizmos. view turns the camera first and frames the whole model: initial, top, bottom, south, north, east, west, isometric_right, isometric_left. Answers file, width, height and bytes."
+    return _shot("blockbench", call("blockbench", "screenshot", view=view, grid=grid, project=project), out_file, "blockbench_screenshot.png")
+
+
+def blockbench_project_new(name: str, format: str, textureWidth: int = None, textureHeight: int = None, identifier: str = None) -> dict:
+    "Open a new empty Blockbench project in a format (java_block, bedrock, bedrock_block, free...) and read it back. In scratch mode, the default, its name starts mif_. The person's tabs stay open."
+    return call("blockbench", "project_new", name=name, format=format, textureWidth=textureWidth, textureHeight=textureHeight,
+                identifier=identifier)
+
+
+def blockbench_project_open(file: str, name: str, textures: dict = None, codec: str = None) -> dict:
+    "Open a model file in a new Blockbench tab: a Java block or item model, a Bedrock geometry file with one geometry, or a .bbmodel. textures {link: PNG file} gives the pictures a Java model links to. The tab is a copy: the file is never written. The element count is checked against the file's."
+    try:
+        with open(file, encoding="utf-8-sig") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"ok": False, "ran": False, "error": "could not read %s: %s" % (file, exc)}
+    sent = {}
+    for link, path in (textures or {}).items():
+        sent[link], err = _b64_of(path, None)
+        if err or not sent[link]:
+            return {"ok": False, "ran": False, "error": err or "textures[%r] names no file" % link}
+    return call("blockbench", "project_open", name=name, text=text, codec=codec, textures=sent or None, _timeout=120)
+
+
+def blockbench_project_select(project: str) -> dict:
+    "Bring a Blockbench project's tab to the front. No content changes."
+    return call("blockbench", "project_select", project=project)
+
+
+def blockbench_project_close(project: str, discard: bool = None) -> dict:
+    "Close a Blockbench project's tab. One with unsaved changes is refused unless discard is true: that work is then gone."
+    return call("blockbench", "project_close", project=project, discard=discard)
+
+
+def blockbench_nodes_add(nodes: list, project: str = None) -> dict:
+    "Add groups (bones) and cubes to a Blockbench project in one undo step, all checked first, each read back. {type: group, name, origin, rotation, parent} or {type: cube, name, from, to, origin, rotation, inflate, parent, boxUv, uvOffset, mirrorUv, shade, faces: {north: {uv, texture, rotation, cullface, tint, enabled}}}. A parent may be a group made earlier in the same call."
+    return call("blockbench", "nodes_add", nodes=nodes, project=project)
+
+
+def blockbench_node_set(node: str, values: dict, project: str = None) -> dict:
+    "Change a Blockbench cube or group in one undo step and read every value back. values takes blockbench_nodes_add's keys; parent null moves it to the top."
+    return call("blockbench", "node_set", node=node, values=values, project=project)
+
+
+def blockbench_nodes_remove(nodes: list, project: str = None) -> dict:
+    "Remove Blockbench cubes and groups, a group's children with it, in one undo step."
+    return call("blockbench", "nodes_remove", nodes=nodes, project=project)
+
+
+def blockbench_texture_add(name: str, file: str = None, dataBase64: str = None, applyTo: object = None, project: str = None) -> dict:
+    "Add a PNG to a Blockbench project as a texture in one undo step and read its size back. applyTo puts it on every face of the named cubes, or of all cubes with \"all\"."
+    b64, err = _b64_of(file, dataBase64)
+    if err or not b64:
+        return {"ok": False, "ran": False, "error": err or "give file or dataBase64"}
+    return call("blockbench", "texture_add", name=name, dataBase64=b64, applyTo=applyTo, project=project)
+
+
+def blockbench_texture_remove(texture: str, project: str = None) -> dict:
+    "Remove a texture from a Blockbench project in one undo step."
+    return call("blockbench", "texture_remove", texture=texture, project=project)
+
+
+def blockbench_undo(steps: int = None, project: str = None) -> dict:
+    "Take back the last steps in a Blockbench project's own history, the person's own included, and say which they were."
+    return call("blockbench", "undo", steps=steps, project=project)
+
+
+def blockbench_redo(steps: int = None, project: str = None) -> dict:
+    "Do undone Blockbench steps again."
+    return call("blockbench", "redo", steps=steps, project=project)
+
+
 # ===================================================================================================== the packs
-_PREFIX = {"phaser": "phaser_", "playcanvas": "playcanvas_", "cocos": "cocos_", "figma": "figma_", "construct": "construct_"}
+_PREFIX = {"phaser": "phaser_", "playcanvas": "playcanvas_", "cocos": "cocos_", "figma": "figma_", "construct": "construct_",
+           "blockbench": "blockbench_"}
 _SENDS = {"figma": ["mif_send_figma_to_phaser", "mif_send_figma_to_playcanvas", "mif_send_figma_to_godot"]}
 TOOLS = {name: fn for name, fn in sorted(globals().items())
          if name.startswith(tuple(_PREFIX.values())) and callable(fn) and getattr(fn, "__module__", None) == __name__}
@@ -775,9 +930,14 @@ _TITLES = {"phaser": ("Phaser", "Drive a running Phaser 3.60+ or 4.x game throug
                               "UI Toolkit and Roblox UI with a count of mapped and skipped nodes."),
            "construct": ("Construct 3", "Read and edit the project open in the Construct 3 editor (the free guest edition "
                                         "works) through typed, read-back calls: object types, families, instances and their "
-                                        "plugin properties, project files. No event writes and no instance delete (the "
-                                        "editor SDK reads no event back and deletes no instance). Needs the MifBridge addon "
-                                        "and one MifBridge object on a layout (tools/web-bridge/construct).")}
+                                        "plugin properties, project files; no instance delete (the editor SDK has none). Needs "
+                                        "the MifBridge addon and one MifBridge object on a layout (tools/web-bridge/construct). "
+                                        "The construct_folder_* and construct_events_* tools need neither: they read and write "
+                                        "the events of a project saved on disk."),
+           "blockbench": ("Blockbench", "Build and edit block, entity and item models in Blockbench (desktop or web) through "
+                                        "typed, read-back calls: projects, bones, cubes, face UVs, textures, its validator, "
+                                        "screenshots, undo, and files for Minecraft Java, Bedrock, glTF and more. Needs the "
+                                        "MifBridge plugin (tools/web-bridge/blockbench).")}
 
 
 def _pack(program):

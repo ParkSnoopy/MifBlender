@@ -27,6 +27,7 @@ import base64
 import contextvars
 import difflib
 import functools
+import inspect
 import itertools
 import json
 
@@ -54,6 +55,7 @@ try:
 except ImportError:  # pragma: no cover - an SDK without annotations marks nothing
     ToolAnnotations = None
 
+import mif_compact as _COMPACT      # a reply's repeated rows, counting lists and 32-bit floats, written once
 import mif_childproc as _childproc   # every child: no window; heavy jobs: one at a time, under a memory ceiling
 
 try:
@@ -103,6 +105,11 @@ class _ForestFloor(TypedDict, total=False):
     groundAttribute: str
 
 
+# bl_look's spot (ops_look._spot). "from" is a word of Python, so the shape is written as a call.
+_LookSpot = _closed(TypedDict("_LookSpot", {"at": Required[list[float]], "across": Required[float],
+                                            "from": str | list[float]}, total=False))
+
+
 # An agent given by its size rather than its SupportedAgents name (MifBridgeSpatial.cpp, the agent reader).
 # bl_rig_deform_test's sweep (ops_weights._sweep_angles refuses an unknown key and a missing one by name; axis takes
 # x as well as X there, so it is a str here, not a Literal that would refuse the lower case).
@@ -121,7 +128,6 @@ class _NamedPoint(TypedDict, total=False):
     point: Required[list[float]]
 
 
-# bl_collision_hull_check's exempt (ops_media4._hull_exempt refuses any other key, and an empty one, by name).
 @_closed
 class _HullExempt(TypedDict, total=False):
     slots: list[int]
@@ -136,6 +142,9 @@ class _ClothSettle(TypedDict, total=False):     # bl_add_cloth settle (_SETTLE_K
     colliders: list[str]
     pushOut: float
     settleSpeed: float
+    maxSeconds: float
+    colliderTriangles: int
+    moving: bool
 
 
 @_closed
@@ -197,6 +206,20 @@ import mif_credentials as _CRED  # noqa: E402 - beside this file, standard libra
 TOKEN = os.environ.get("MIF_BRIDGE_TOKEN")     # None when unset; a set value, even "", is sent as it is
 
 import mif_write_roots as _WRITE_ROOTS  # noqa: E402 - beside this file, standard library only
+
+
+def _write_root_refusal(path, project=None):
+    """None when a tool may write `path`; else the refusal (refusedRule write-root, nothing written).
+
+    CONFINED WRITES (Mifsopo, 2026-11-22, S13 "Confine writes"): a file a tool writes must land in the project folder,
+    this server's scratch folder (the system temp folder), or a folder listed in ~/.mifbridge/write_roots.json
+    (mif_write_roots.py has the rule; the Blender add-on, Unreal plugin and Unity package apply the same one). `project`
+    is the project folder (or a .uproject in it) when the tool knows it; else the one this server finds."""
+    if project and str(project).lower().endswith(".uproject"):
+        project = os.path.dirname(os.path.abspath(project))
+    if not project:
+        project = _locate_project_dir()[0]
+    return _WRITE_ROOTS.check(path, project=project, scratch=[tempfile.gettempdir()])
 
 # Self-reported caller tag for the Activity panel (X-Mif-Agent header) - set MIF_AGENT before
 # launching this server so the panel can tell "claude", "gpt", "gemini", etc. apart when several
@@ -516,18 +539,108 @@ def _blender_schema(schema):
     return out
 
 
-def _compact_blocks(blocks):
+def _compact_blocks(blocks, fold=False):
+    # fold: a list whose rows repeat the same fields says them once, numbers that count up are "5014..5273" and a 32-bit float
+    # keeps its own digits (mif_compact.py, 2026-12-28; nothing is left out). _compact: false sends a reply as it was.
     out = []
     for b in blocks:
         text = getattr(b, "text", None)
         if getattr(b, "type", None) == "text" and isinstance(text, str) and text[:1] in ("{", "["):
             try:
-                b = b.model_copy(update={"text": json.dumps(json.loads(text), separators=(",", ":"),
+                value = json.loads(text)
+                b = b.model_copy(update={"text": json.dumps(_COMPACT.compact(value) if fold else value, separators=(",", ":"),
                                                             ensure_ascii=False)})
             except ValueError:
                 pass
         out.append(b)
     return out
+
+
+# A REPLY TOO LARGE FOR THE CLIENT ANSWERS ITS FIRST PAGE (2026-12-28). 68 of 7,885 recorded replies came back as "exceeds
+# maximum allowed tokens" or a file and a preview, from 50,000 characters up; most of those sessions did not read the rest.
+_SHOWN_CHARS = 48000
+
+
+# A LONG NOTE THE SESSION HAS JUST READ IS A POINTER (2026-12-28): one note came back whole 259 times in the recorded sessions,
+# and nine of ten repeats came within 20 calls. After 20 it is sent whole again, so a session whose context was cleared has it.
+_NOTE_CALLS = 20
+_NOTES_SAID = {}                 # (tool, key, text) -> the call that sent it whole
+_NOTE_CALL = itertools.count(1)
+
+
+def _say_once(name, blocks):
+    """blocks with a repeated long note as a pointer, and two field lists said by what they tell: a material's usage flags as
+    the ones that are on, a mesh's engine fields as the ones settings does not already show."""
+    call = next(_NOTE_CALL)
+    first = next((b for b in blocks if getattr(b, "type", None) == "text"), None)
+    if first is None or first.text[:1] != "{" or not isinstance(name, str):
+        return blocks
+    try:
+        value = json.loads(first.text)
+    except ValueError:
+        return blocks
+    out = {}
+    for k, v in value.items():
+        if k == "parentUsage" and isinstance(v, dict) and len(v) > 8 and all(isinstance(x, bool) for x in v.values()):
+            v = {"on": [f for f, x in v.items() if x], "offCount": sum(not x for x in v.values())}
+        elif k == "engineFields" and isinstance(v, list) and isinstance(value.get("settings"), dict):
+            k, v = "engineFieldsNotInSettings", [f for f in v if f not in value["settings"]]
+        elif isinstance(v, str) and len(v) >= 160 and (k == "note" or k.endswith("Note")) and "error" not in value:
+            said = _NOTES_SAID.get((name, k, v))
+            if said and call - said <= _NOTE_CALLS:
+                v = "the same as %d call%s ago (_compact: false repeats it)" % (call - said, "" if call - said == 1 else "s")
+            else:
+                if len(_NOTES_SAID) > 500:
+                    _NOTES_SAID.clear()
+                _NOTES_SAID[(name, k, v)] = call
+        out[k] = v
+    if out == value:
+        return blocks
+    return [first.model_copy(update={"text": json.dumps(out)}) if b is first else b for b in blocks]
+
+
+def _longest_list(value, path=(), depth=0):
+    """(characters, path) of the list that holds the most text in value, in dicts at most three deep."""
+    best = (0, ())
+    for k, v in value.items():
+        if isinstance(v, list) and len(v) > 1:
+            best = max(best, (len(json.dumps(v, ensure_ascii=False)), path + (k,)))
+        elif isinstance(v, dict) and depth < 3 and "." not in k:
+            best = max(best, _longest_list(v, path + (k,), depth + 1))
+    return best
+
+
+def _fit_blocks(name, blocks):
+    """blocks with a reply over _SHOWN_CHARS cut to the first page of its largest list, the rest behind a cursor."""
+    first = next((b for b in blocks if getattr(b, "type", None) == "text"), None)
+    if first is None or len(first.text) <= _SHOWN_CHARS or first.text[:1] != "{" or not isinstance(name, str):
+        return blocks
+    try:
+        value = json.loads(first.text)
+    except ValueError:
+        return blocks
+
+    def size(v):
+        return len(json.dumps(_COMPACT.compact(v), separators=(",", ":"), ensure_ascii=False))
+    whole = size(value)
+    chars, path = _longest_list(value)
+    # the SDK may write the text indented: its spaces are not something that stands beside the list (2026-12-28, 649,000 characters unpaged)
+    raw = len(json.dumps(value, ensure_ascii=False))
+    if whole <= _SHOWN_CHARS or "page" in value or not path or chars < raw / 2:
+        return blocks
+    items = _rc_get(value, list(path))
+    lens = [len(json.dumps(i, ensure_ascii=False)) for i in items]
+    # every page fits, not only the first: the largest run of `n` rows, at the rate folding shortens this reply by. No room left
+    # beside the list (a mesh's vertices and triangles) means a page of one of them would help nobody
+    room, n = (_SHOWN_CHARS * 0.85 * raw / whole) - (raw - chars), len(items) - 1
+    if room < 4000:
+        return blocks
+    while n > 1 and max(sum(lens[i:i + n]) for i in range(0, len(lens), n)) > room:
+        n = max(1, int(n * 0.8))
+    out = _rc_paginate(_resolve_call_name(name.strip(), _sdk.registry(mcp) or {})[0], value, {"_page": n, "_pageField": ".".join(path)})
+    page = dict(out.pop("page"), note="the whole reply is %d characters, more than a client shows. Next page: the same tool with only "
+                                      "_cursor. _select, a filter or a limit asks for less; _file writes it all to a file" % whole)
+    return [first.model_copy(update={"text": json.dumps({"page": page, **out})}) if b is first else b for b in blocks]
 
 
 # A LOOKUP THE SESSION CANNOT CALL DIRECTLY IS WRITTEN AS THE mif_call THAT REACHES IT (2026-12-22). Rules, notes, brief
@@ -696,10 +809,16 @@ def _drop_nulls(schema: dict, args):
     their schema names one type (measured 2026-12-16 over 2,457 tools), so null was refused where leaving it out worked.
     Accepting it here costs no schema text. Kept as sent: a required parameter, and one whose own schema takes null while
     its default is something else (set_property's value), where null is a value."""
-    if not isinstance(args, dict) or not any(v is None for v in args.values()):
+    if not isinstance(args, dict):
+        return args
+    props = (schema or {}).get("properties") or {}
+    # A COUNTING LIST COMES BACK AS A REPLY WROTE IT: vertices "5014..5273" (_compact_blocks) is that list for a list parameter
+    runs = {k: _COMPACT.numbers(v, props.get(k)) for k, v in args.items() if isinstance(v, (str, list))}
+    if any(runs[k] is not args[k] for k in runs):
+        args = dict(args, **runs)
+    if not any(v is None for v in args.values()):
         return args
     required = set((schema or {}).get("required") or ())
-    props = (schema or {}).get("properties") or {}
 
     def given(key):
         prop = props.get(key) or {}
@@ -816,8 +935,13 @@ class _SlimFastMCP(_sdk.ServerBase):
             raise ValueError("%s: %s. Nothing was called." % (name, why))
         # A PICTURE IS AN IMAGE BLOCK (_with_pictures). Set before the tool runs, because bl_render_still asks the add-on for
         # a different preview when it will become a block; inside mif_call's args the control is still there to read.
+        _RUN_PYTHON_FRESH.set(False)
+        arguments = _join_searches(name, _take_run_python_fresh(name, arguments))
         inner = arguments.get("args") if name == "mif_call" else None
-        _IMAGE_MODE.set((inner if isinstance(inner, dict) else controls).get("_image", True))
+        # many calls in one: the pictures stay files, or each row would carry its own as text
+        _IMAGE_MODE.set(False if isinstance(inner, list) else (inner if isinstance(inner, dict) else controls).get("_image", True))
+        fold = ((inner if isinstance(inner, dict) else controls).get("_compact", True) is not False
+                and (arguments.get("tool") if name == "mif_call" else name) not in _OWN_OUTPUT)
         unknown = sorted(set((arguments or {}).keys()) - accepted) if tool is not None else []
         if unknown:
             # the same "you said X - did you mean Y?" as mif_call's refusal, meaning first (_unknown_params_refusal)
@@ -837,19 +961,20 @@ class _SlimFastMCP(_sdk.ServerBase):
         called = arguments.get("tool") if name == "mif_call" else name
         if called == "run_python":
             args = arguments.get("args") if name == "mif_call" else arguments
-            _CORE_SESSION["last"] = (args or {}).get("app", "")
+            _CORE_SESSION["last"] = ((args[0] if isinstance(args, list) and args else args) or {}).get("app", "")
         elif isinstance(called, str) and called != "find_tools" and not called.startswith("mif_"):
             _CORE_SESSION["last"] = called
         # THE PROJECT'S MODE, ONCE: a short note on the first reply from a project whose mode is not chosen yet, and the
         # bl_gen_* tools hidden or brought back when a mode changes. Nothing is added once a mode is set
         # (_project_mode_after_call), so a set project pays for no text here.
-        note, changed = _project_mode_after_call()
+        note, changed = _project_mode_after_call(_about_generating(called, arguments, _sdk.result_blocks(result)[0]))
         # THE VERSION HANDSHAKE, ONCE PER EDITOR PROCESS: a note only when this server and the plugin or add-on disagree.
         note = "\n".join(n for n in (_handshake_after_call(), note) if n) or None
         _ue_buckets_after_call()
         changed = _py_switch_changed() or changed
         if deprecated:
             note = "\n".join(n for n in (_deprecation_note(name, deprecated), note) if n)
+        note = "\n".join(n for n in (note, _many_note(called, inner)) if n) or None
         if changed:
             try:
                 await _sdk.current_context(self).session.send_tool_list_changed()
@@ -859,8 +984,13 @@ class _SlimFastMCP(_sdk.ServerBase):
         blocks, rebuild = _sdk.result_blocks(result)
         if rebuild is None:
             return result
+        blocks = _lean_docs(name, arguments, blocks, fold)
+        if fold and not any(k in c for c in (controls, inner if isinstance(inner, dict) else {}) for k in ("_page", "_cursor", "_file")):
+            blocks = _fit_blocks(called, blocks)
+        if fold:
+            blocks = _say_once(called, blocks)
         return rebuild(_reachable_blocks(name, arguments, _compact_blocks(_with_pictures(name, arguments, blocks)
-                                                                         + _note_blocks(note))))
+                                                                         + _note_blocks(note), fold)))
 
 
 def _write_folders_line():
@@ -868,8 +998,12 @@ def _write_folders_line():
     call that asks about one. FOUND 2026-12-25: nine of nine builds given an output folder outside them learned it from
     the refusal of their first save, minutes in, and none delivered into the folder asked for."""
     d = _WRITE_ROOTS.describe(scratch=[tempfile.gettempdir()])
-    paths = [f["path"] for f in d["folders"]]
+    work = d["workFolder"]
+    paths = [f["path"] for f in d["folders"] if f["kind"] != "work"]
     more = " and %d more" % (len(paths) - 4) if len(paths) > 4 else ""
+    if work:
+        return ("BLENDER SAVES ONLY under the open .blend's folder, %s (the user's work folder), %s%s. Asked for another "
+                "place: save in the work folder and say so.\n" % (work, ", ".join(paths[:4]), more))
     return ("BLENDER SAVES ONLY under the open .blend's folder, %s%s. Another output folder: FIRST ask "
             "mif_call('bl_status', {'output_folder': '<it>'}).\n"
             % (", ".join(paths[:4]), more))
@@ -913,6 +1047,15 @@ _FILES_LIMIT_HELP = (
     "To shorten the reply, set files_limit to the number of rows to show in each of filesWritten and "
     "filesDeleted (integer 0-5000, default 100). Zero keeps just the counts. The save itself is unchanged.")
 _DESIGN_HELP = {
+    "export_asset": (
+        "For a GroomAsset use export_format='CURVES' to write the current hair description as JSON in "
+        "centimetres. Use a .json or .curves file, or omit file for <Name>.json. max_strands is a positive "
+        "integer, default 20000, shared across all groups of non-guide hair. Every authored guide is retained. "
+        "groups[].strands[] holds points, guide and optional radii and widths. Radii preserve the raw "
+        "PointsRadius values and widths are their diameters. The reply names the attributes and reports "
+        "counts verified from disk, omittedStrands, omittedPoints and truncated. The export refuses more "
+        "than 4000000 selected points or 4096 groups. Needs HairStrands. Mesh, actor and exporter options "
+        "do not apply."),
     "bl_bake_texture": (
         _BAKE_COLOR_HELP + " Cleanup also works on DIFFUSE, VERTEX_COLOR and MATERIAL_ID."),
     "bl_bake_texture_set": (
@@ -2272,6 +2415,8 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
                 if length > _BL_MAX_FRAME:
                     raise ValueError(f"frame header claims {length} bytes, over the {_BL_MAX_FRAME} cap")
                 data = json.loads(_bl_recv_exact(sock, length).decode("utf-8"))
+                if isinstance(data, dict) and data.pop("connectionEnds", None):
+                    _bl_close()                 # the add-on closes it after this answer: the next call needs a new one
             except socket.timeout:
                 _bl_close()
                 _bl_rid_timed_out(rid, rid_key)
@@ -2762,7 +2907,7 @@ _TOOL_SPELLINGS = {
     # bl_open_file(file_path=) or (path=) each cost a refused request late in a long build.
     "find_tools": {"query": "keyword"},
     "bl_delete_object": {"name": "object_name"},
-    "bl_open_file": {"file_path": "filepath", "path": "filepath"},
+    "bl_open_file": {"file_path": "filepath", "path": "filepath", "discard_changes": "discard_unsaved"},
     # FROM A USER'S ERROR REPORT (2026-12-03), each a name for the same thing the tool calls otherwise, sent 4-16 times:
     # the armature a bone is on, the camera bl_set_camera sets, the shape key bl_set_shape_key sets, the vertex indices.
     "bl_set_bone_pose": {"armature": "object"},
@@ -2784,11 +2929,21 @@ _TOOL_SPELLINGS = {
     # the add-on takes them - and the tool refused them. The tool now takes them for its own key, and describe_op's
     # toolKey names that key (_describe_tool_keys).
     "bl_join_objects": {"sources": "objects"},
+    "bl_duplicate_object": {"new_name": "names", "newName": "names"},
+    "bl_batch": {"operations": "ops"},
+    "bl_list_materials": {"filter": "name_contains"},
     "bl_set_material_slots": {"materials": "slots"},
     "bl_list_group_nodes": {"tree": "group"},
     # our own test runs: kind (bl_create_primitive's word for what it makes) guessed for a light's type
     "bl_create_light": {"kind": "type"},
     "bl_rename_object": {"newName": "to", "new_name": "to"},
+    # COUNTED IN REAL SESSIONS (2026-12-28): of 7,885 calls 541 failed, and 110 of those named a parameter by another word. These
+    # are the ones sent twice or more whose meaning is not in doubt.
+    "list_material_parameters": {"material": "path"},
+    "find_nodes": {"class_filter": "by_class", "query": "text"},
+    "get_node": {"node": "node_guid"},
+    "refresh_node": {"node": "node_guid"},
+    "add_simplified_collision": {"from": "from_mesh"},
     "bl_bake_texture": {"bake_type": "type", "bakeType": "type"},
     "bl_bake_texture_set": {"bake_types": "types", "bakeTypes": "types"},
     "bl_manage_external_data": {"images": "names"},
@@ -2804,13 +2959,20 @@ _TOOL_SPELLINGS = {
     # DIRECT TOOLS AND BATCH ROWS SPELLED ONE THING TWO WAYS (spec, found 2026-12-14/15 on 5.9, each a search): a batch's
     # set_property row takes objectPath, the direct tools path; export_asset's format and asset; describe_static_mesh's
     # folder spelled path_prefix and findings_only only_findings; the pin tools' node spelled node_guid as remove_node's is.
-    "get_property": {"object_path": "path"},
-    "set_property": {"object_path": "path"},
+    "get_property": {"object_path": "path", "objectPath": "path"},
+    "set_property": {"object_path": "path", "objectPath": "path"},
     "export_asset": {"format": "export_format", "asset": "path"},
     "describe_static_mesh": {"path_prefix": "folder", "only_findings": "findings_only"},
     "set_pin_default": {"node_guid": "node"},
     "disconnect_pin": {"node_guid": "node"},
     "remove_node": {"node": "node_guid"},
+    # SIX REFUSED CALLS IN FOUR BUILDS (2026-12-27), each a name with one possible meaning on the tool it was sent to.
+    "edit_texture_graph": {"class": "node_class", "from": "from_pin", "to": "to_pin"},
+    "find_assets": {"class": "cls", "class_name": "cls", "class_filter": "cls", "path": "path_prefix", "folder": "path_prefix"},
+    "add_material_expression": {"class": "expression_class", "class_name": "expression_class"},
+    "list_level_actors": {"name_filter": "name_contains", "nameFilter": "name_contains"},
+    "add_variable": {"default_value": "default", "defaultValue": "default"},
+    "bl_transform_object": {"name": "object"},
 }
 # A BLENDER OBJECT IS `object` IN 199 bl_ TOOLS AND `object_name` IN 24 (bl_delete_object, bl_object_info,
 # bl_export_mesh, bl_add_modifier among them), so the last tool's spelling was the wrong one for the next (FOUND
@@ -3234,6 +3396,11 @@ _TOOL_GUESSES = {
 _TOOL_ALIASES = {
     "bl_assign_material": "bl_assign_material_to_faces",       # object and material, no faces: the whole mesh
     "bl_uv_overlap": "bl_uv_overlap_report",
+    # counted in real sessions (2026-12-28), each the same work under a likelier name
+    "list_assets": "find_assets",
+    "save_asset": "save_package",
+    "get_datatable_rows": "read_datatable",
+    "delete_node": "remove_node",
     "bl_uv_stats": "bl_uv_info",
     "bl_select_objects": "bl_object_select_by_rule",
     # 2026-12-25, from eighteen builds of the same props: each guessed at least twice, and refused each time
@@ -3408,6 +3575,8 @@ def _unknown_params_refusal(name: str, unknown, params, required=None, given=Non
         error += " Did you mean: %s?" % "; ".join("%s -> %s" % (k, " or ".join(v)) for k, v in ask.items())
     if name == "bl_file_info" and any(k in unknown for k in ("path", "filepath", "file_path", "file")):
         error += " bl_file_info reads only the open .blend file."
+    if name == "list_level_actors" and any(k in unknown for k in ("world", "net_mode", "netMode")):
+        error += " list_level_actors reads the editor's level; the running game's actors are list_pie_actors'."
     if primitive_material:
         error += (" Create the primitive without material, then call bl_set_material_slots"
                   " with object set to the returned name and slots=[material_name].")
@@ -3655,6 +3824,26 @@ _FIND_INTENTS = (
     # LEAVING EDIT MODE (FOUND 2026-12-18): "leave edit mode" found only bl_bisect_plane, so an agent whose file opened
     # mid-edit wrote Python to leave it. The tool's name says set, object and mode, not leave or edit.
     (("mode",), ("edit", "leave", "exit", "object", "sculpt", "pose", "paint"), False, ("bl_set_object_mode",)),
+    # SEARCHED TWO TO NINE TIMES IN REAL SESSIONS before the tool was found, or not found at all (2026-12-28)
+    (("port", "blender"), ("blender",), False, ("bl_status",)),
+    (("blender",), ("switch", "connect", "headless", "launch"), False, ("bl_status",)),
+    (("port",), ("editor", "connect", "switch", "target", "select", "unreal"), False, ("mif_editor", "bl_status")),
+    (("editor",), ("switch", "connect"), False, ("mif_editor",)),
+    (("action",), ("unassign", "unlink", "active", "clear"), False, ("bl_assign_action",)),
+    (("frame", "current"), ("frame",), False, ("bl_set_frame_range",)),
+    (("scene", "object"), ("list",), False, ("bl_list_objects",)),
+    (("asset",), ("list", "folder"), False, ("find_assets",)),
+    (("outline",), ("polygon", "vertices", "shape", "mesh"), False, ("bl_mesh_from_outline",)),
+    (("material", "object"), ("assign", "slot"), False, ("bl_assign_material_to_faces", "bl_set_material_slots")),
+    (("focus",), ("camera", "depth"), False, ("bl_set_camera",)),
+    (("graph",), ("summary", "flow", "text", "compact", "read"), False, ("graph_text",)),
+    (("select",), ("enum", "index"), False, ("add_k2_node", "add_switch_enum")),
+    (("delegate",), ("bind", "event"), False, ("add_bind_dispatcher",)),
+    (("warping",), ("stride", "orientation", "slope", "node"), False, ("add_anim_node",)),
+    (("overlapping",), ("duplicate", "actor", "same"), False, ("check_overlaps",)),
+    (("nav",), ("path", "reach"), False, ("nav_find_path",)),
+    (("navigation",), ("path",), False, ("nav_find_path",)),
+    (("function", "parameter"), ("pass", "add", "reference"), False, ("create_function",)),
     (("socket",), ("world", "position", "location", "pie", "live", "where"), False, ("read_component_pose",)),
     ((), ("screenshot", "see", "capture", "picture", "image", "render"), True,
      ("capture_viewport", "ui_scenario_capture")),
@@ -3688,9 +3877,21 @@ _FIND_INTENTS = (
     ((), ("signage", "signboard", "nameplate", "plaque"), False, ("bl_build_sign", "bl_build_decal")),
     (("sign",), ("shop", "street", "hanging", "wall", "sign"), False, ("bl_build_sign", "bl_build_decal")),
     (("text",), ("raised", "embossed", "3d", "mesh", "object", "surface"), False, ("bl_create_text", "bl_build_decal")),
+    ((), ("strap", "strapping", "hoop"), False, ("bl_build_strap",)),
+    (("band",), ("iron", "metal", "steel", "chest", "barrel", "rivet"), False, ("bl_build_strap",)),
     ((), ("rivet", "bolt", "fastener", "stud", "screw", "bead", "beading"), False, ("bl_fasteners",)),
     ((), ("flute", "fluted", "fluting"), False, ("bl_build_lathe",)),
     ((), ("scroll", "scrollwork", "spiral", "volute", "curl"), False, ("bl_build_tube",)),
+    # A PROP OF SEVERAL PARTS IS ONE bl_batch, A ROW A PART (2026-12-28): "a wooden treasure chest" found the wood material and a
+    # crate builder, and the chest was then one script in which nothing was checked or seen until the end.
+    ((), ("chest", "cabinet", "wardrobe", "dresser", "cupboard", "wagon", "cart", "furniture"), False,
+     ("bl_batch", "bl_build_staves", "bl_build_strap", "bl_build_prop")),
+    (("part",), ("several", "many", "multiple", "each", "prop", "row"), False, ("bl_batch",)),
+    (("prop",), ("board", "wooden", "wood"), False, ("bl_build_prop", "bl_batch")),
+    ((), ("stave", "coopered"), False, ("bl_build_staves",)),
+    (("board",), ("curve", "curved", "arc", "round", "rounded", "along"), False, ("bl_build_staves",)),
+    (("plank",), ("curve", "curved", "arc", "round", "rounded", "along"), False, ("bl_build_staves",)),
+    (("lid",), ("curved", "round", "rounded", "domed", "arched", "barrel"), False, ("bl_build_staves",)),
     ((), ("wood", "wooden", "timber", "plank", "woodgrain", "oak", "walnut", "pine"), False,
      ("bl_wood_material", "bl_build_prop")),
     ((), ("vase", "bottle", "goblet", "baluster"), False, ("bl_build_lathe",)),
@@ -3701,7 +3902,18 @@ _FIND_INTENTS = (
     ((), ("overnight", "resumable", "checkpoint"), False, ("bl_long_job",)),
     (("image",), ("view", "look", "show", "open", "see", "display"), False, ("mif_view_image",)),
     (("picture",), ("view", "look", "show", "open", "see", "display"), False, ("mif_view_image",)),
-    (("render",), ("picture", "image", "still", "photo"), False, ("bl_render_still",)),
+    (("render",), ("picture", "image", "still", "photo"), False, ("bl_render_still", "bl_look")),
+    (("scene",), ("look", "see", "view", "show", "picture", "preview"), False, ("bl_look", "bl_render_still")),
+    ((), ("preview", "screenshot", "playblast"), False, ("bl_look", "bl_render_viewport")),
+    # COLORS AS A VIEWER SHOWS THEM (2026-12-27): "view model neutral light" found nothing, "washed out colors" the color
+    # management only, and two of nine measured builds left with a model too pale outside their own light
+    ((), ("washed",), False, ("bl_look",)),
+    (("neutral",), ("light", "lighting", "view", "look", "studio"), False, ("bl_look",)),
+    (("viewer",), ("color", "colors", "model", "glb", "gltf", "light", "look"), False, ("bl_look",)),
+    (("colors",), ("pale", "paler", "check", "export", "exported", "dark", "darker"), False, ("bl_look",)),
+    # A SCRIPT THAT STILL RUNS: nine builders asked four times how to cancel one
+    (("cancel",), ("script", "python", "blender", "job", "running"), False, ("bl_request_status",)),
+    (("stop",), ("script", "python", "running"), False, ("bl_request_status",)),
     # EDGE WEAR IS A BAKE (1.5.6, spec L13586; FOUND 2026-12-08: "edge wear" and "worn metal" found only
     # bl_add_procedural_texture, whose noise reads as speckle on metal)
     (("edge",), ("wear", "worn", "weathered", "chipped", "scratched"), False, ("bl_bake_worn_metal",)),
@@ -3776,6 +3988,13 @@ _FIND_KEYS = (
     (("rivet", "bolt", "fastener", "stud", "bead"), "bl_fasteners",
      "ring={'center': [x, y, z], 'radius': r}, a line of points or one edge of a rim, with count and size: seated on the "
      "surface; kind RIVET, BOLT or BEAD"),
+    (("chest", "cabinet", "wardrobe", "dresser", "cupboard", "wagon", "cart", "furniture", "part"), "bl_batch",
+     "a prop of several parts, a row a part, each checked and seen as it lands: ops=[{'op': 'bl_create_primitive', 'kind': "
+     "'cube', 'name': 'Board_1', ...}, {'op': 'bl_build_staves', ...}, {'op': 'bl_build_strap', ...}, ...]"),
+    (("stave", "board", "plank", "lid"), "bl_build_staves",
+     "arc={'center': [x, y, z], 'radius': r, 'axis': 'X', 'start': 0, 'end': 180}, length and count: a rounded lid, board by board"),
+    (("strap", "strapping", "hoop", "band"), "bl_build_strap",
+     "objects=[names], axis='X', at=0.2, open=[0, 0, -1], rivets={'spacing': 0.08}: round them at that place, the bottom free"),
     (("flute", "fluted", "fluting"), "bl_build_lathe",
      "flutes={'count': 16, 'depth': 0.005} cuts the grooves into a turned part as it is made"),
     (("scroll", "scrollwork", "spiral", "volute", "curl"), "bl_build_tube",
@@ -4266,15 +4485,69 @@ def _backends_line(state):
 
 
 _FIND_FULL_ROWS = 15     # find_tools' default limit: a default answer is unchanged
+_FIND_CALL_ROWS = 2      # how many of them carry each parameter's type and default (call) beside the names (params)
+
+
+_FIND_AT_ONCE = 10
+
+
+def _one_answer(searches):
+    """Several searches' replies as one, each thing said once. MEASURED 2026-12-28: a build by typed tools alone bundled its
+    searches, which halved its look-ups and saved nothing, since one bundle brought up to 25,000 characters - the same tool
+    under three searches, its parameters' names beside the call that has them, the packs and the note under every search.
+    The best row of each search has the call, the others their name, summary and required keys; a tool met again is a name."""
+    seen, packs, notes, books, parts = set(), {}, [], [], None
+    for found in searches.values():
+        if not isinstance(found, dict):
+            continue
+        rows, again = [], []
+        for i, row in enumerate(found.get("results") or []):
+            name = row.get("name")
+            if name in seen:
+                again.append(name)
+                continue
+            seen.add(name)
+            row = dict(row)
+            if i:
+                row.pop("call", None)
+            if "call" in row or i:
+                row.pop("params", None)
+            rows.append(row)
+        if "results" in found:
+            found["results"] = rows
+        if again:
+            found["alsoAbove"] = again
+        parts = found.pop("byParts", None) or parts
+        for key, kept in (("note", notes), ("book", books)):
+            said = found.pop(key, None)
+            if said and said not in kept:
+                kept.append(said)
+        for pack in found.pop("packs", None) or ():
+            packs.setdefault(pack["pack"], pack)
+        found.pop("ok", None)
+        found.pop("keyword", None)
+    return dict({"ok": True, "searches": searches}, **({"packs": list(packs.values())} if packs else {}),
+                **({"note": " ".join(notes)} if notes else {}), **({"book": " ".join(books)} if books else {}),
+                **({"byParts": parts} if parts else {}))
 
 
 @mcp.tool()
 def find_tools(keyword: str = "", limit: int = 15, query: str = "") -> dict:
-    "Search every MifBridge tool, loaded or not, by a keyword or a few words: each row gives its summary, parameters and, if unloaded, its pack. query: keyword's alias; keyword wins."
+    "Search every MifBridge tool, loaded or not, by a few words, or several searches at once ('bevel; pack uvs'): each row gives its summary, parameters and, if unloaded, its pack."
     # QUERY IS AN ALIAS (2026-12-04, owner-approved): a user's error report had 86 client-side validation errors from
     # agents calling find_tools(query=...) by the deferred-tool habit. Unlike the refused `backend` parameter,
     # this one fixes a name clients really send. keyword wins when both are given; neither is refused by name.
     keyword = keyword or query
+    # SEVERAL SEARCHES IN ONE CALL (2026-12-28): of 768 recorded searches 441 came in 145 rows of two to nine, most of them other
+    # topics of one job asked one by one. Each is answered as if alone, six rows each unless limit asks for fewer.
+    parts = [p.strip() for p in (keyword or "").split(";") if p.strip()]
+    if len(parts) > 1:
+        parts = list(dict.fromkeys(parts))
+        out = _one_answer({p: find_tools(p, min(limit, 6)) for p in parts[:_FIND_AT_ONCE]})
+        if parts[_FIND_AT_ONCE:]:
+            out["notSearched"] = parts[_FIND_AT_ONCE:]
+            out["notSearchedWhy"] = "at most %d searches in one call; ask for these in the next" % _FIND_AT_ONCE
+        return out
     index = _find_pack_index(keyword, limit)
     if index is not None:
         return index
@@ -4299,7 +4572,34 @@ def find_tools(keyword: str = "", limit: int = 15, query: str = "") -> dict:
                 _BOOK_POINTED.add(n)
                 out["book"] = line
                 break
+    if isinstance(out, dict) and out.get("ok") is not False and not _BY_PARTS_SAID and _wants_a_prop(keyword, out):
+        _BY_PARTS_SAID.append(True)
+        out["byParts"] = _BY_PARTS
     return out
+
+
+# A PROP OF SEVERAL PARTS HAS A TYPED ROUTE NOTHING NAMED (found 2026-12-27, one sentence: "a wooden treasure chest"): the search
+# answered bl_build_prop, which has no chest, or a texture tool, and the build went to one 170-line script - four steps to watch.
+# Told to build piece by piece the same model took bl_batch, and 181 of 268 steps changed the picture. So the search that opens
+# such a build names it, once a session, before the first script instead of in its reply.
+_BY_PARTS_SAID = []
+_BY_PARTS = (
+    "A prop no builder makes is built in parts: mif_call('bl_batch', {ops: [...]}) with rows of bl_create_primitive, "
+    "bl_transform_object, bl_add_modifier (Bevel, Array, Curve) and bl_create_mesh, one part or one row of parts a call. Each part "
+    "is checked and seen as it lands, which one long script is not. bl_build_prop makes a crate, pallet, barrel, table, bench, chair or shelf only.")
+_PROP_WORDS = _re.compile(r"(?i)\b(props?|furniture|chest|crate|barrel|box|chair|table|bench|cabinet|shelf|lamp|cart|wagon|sign|gate|"
+                          r"wooden|parts?|piece by piece|board by board)\b")
+_BUILD_WORDS = _re.compile(r"(?i)\b(build|model|make|create|wooden)\b")
+_NOT_A_PROP = _re.compile(r"(?i)\b(unity|roblox|uefn|godot|widget|collision|material|texture|table row|datatable|data table)\b")
+
+
+def _wants_a_prop(keyword, out):
+    """Whether a search is for building a solid thing in Blender: its words name one and ask for it, or bl_build_prop answered."""
+    words = keyword or ""
+    if _NOT_A_PROP.search(words):
+        return False
+    return bool(_PROP_WORDS.search(words) and (_BUILD_WORDS.search(words) or any(
+        r.get("name") == "bl_build_prop" for r in (out.get("results") or [])[:5])))
 
 
 # FIND_TOOLS WITH NO WORD LISTS THE PACKS (2026-12-10 audit D-01/D-02; spec "a broad backend word returns its packs"): an
@@ -4437,7 +4737,7 @@ def _load_backends():
 _BACKEND_ROWS, _BACKEND_TABLE_ERROR = _load_backends()
 _FIND_BACKENDS = dict([(w, r["packBackend"]) for r in _BACKEND_ROWS for w in (r.get("findWords") or [r["id"]])] + [("any", None)])
 _HELD_BACKENDS = tuple(r["packBackend"] for r in _BACKEND_ROWS if r.get("held"))   # held out of a search that does not name them, as Unity's always were
-_WEB_BACKENDS = ("phaser", "playcanvas", "cocos", "figma", "construct")     # mif_web's five packs, one module
+_WEB_BACKENDS = ("phaser", "playcanvas", "cocos", "figma", "construct", "blockbench")     # mif_web's six packs, one module
 _UNITY_SESSION = {"on": False, "only": False}
 
 
@@ -4693,7 +4993,9 @@ def _find_tools(keyword, limit=15, probe=False):
         params, row["required"] = _find_call_shape(loaded.get(name) or _UNLOADED.get(name))
         if i < _FIND_FULL_ROWS:
             row["params"] = params
-            if exact:
+            # THE FIRST ROWS CARRY THE CALL (2026-12-27): two builds by typed tools alone made 105 calls against 14, and 44 of
+            # them were look-ups for the types and defaults of a tool a search had just named.
+            if exact or i < _FIND_CALL_ROWS:
                 shape = _help_signature(name)
                 if shape is not None:
                     row["call"] = shape[0]
@@ -4815,30 +5117,31 @@ def _audio(module):
 _EDITOR_PATHS = {}     # Last project_paths reply per port, available even when the game thread stops answering.
 
 
-def _bl_request_status(request_id, include_result, wait_seconds=None):
+def _bl_request_status(request_id, include_result, wait_seconds=None, cancel=None):
     """_bl_request_status_now, asked again until the call has ended or wait_seconds (at most 170) are over."""
     end = time.monotonic() + max(0.0, min(170.0, float(wait_seconds or 0)))
     while True:
-        res = _bl_request_status_now(request_id, include_result)
+        res = _bl_request_status_now(request_id, include_result, cancel)
+        cancel = None                       # asked once; then only read
         left = end - time.monotonic()
         if left <= 0 or not isinstance(res, dict) or res.get("state") != "running":
             return res
         time.sleep(min(2.0, max(0.05, left)))
 
 
-def _bl_request_status_now(request_id, include_result):
+def _bl_request_status_now(request_id, include_result, cancel=None):
     """request_status for a Blender call's id, asked of the Blender port the call went to (the add-on answers it from its
     socket thread, so a main thread still inside the call does not hold it). The session's port is restored after."""
     global BLENDER_PORT
     port = _BL_RID_PORT.get(request_id, BLENDER_PORT)
     if port == BLENDER_PORT:
-        return _blender("request_status", requestId=request_id, includeResult=include_result)
+        return _blender("request_status", requestId=request_id, includeResult=include_result, cancel=cancel)
     with _BL_LOCK:
         saved = BLENDER_PORT
         _bl_close()
         BLENDER_PORT = port
     try:
-        res = _blender("request_status", requestId=request_id, includeResult=include_result)
+        res = _blender("request_status", requestId=request_id, includeResult=include_result, cancel=cancel)
     finally:
         with _BL_LOCK:
             _bl_close()
@@ -4849,13 +5152,13 @@ def _bl_request_status_now(request_id, include_result):
 
 
 @mcp.tool()
-def bl_request_status(request_id: str, include_result: bool = None, wait_seconds: float = None) -> dict:
-    "What happened to a Blender call that timed out or went on as a job (a long script, bake or render), by the requestId (mcpbl-...) its reply named: state running, done (resultOk, resultError) or unknown; include_result adds the kept reply; wait_seconds (up to 170) waits for it to end."
+def bl_request_status(request_id: str, include_result: bool = None, wait_seconds: float = None, cancel: bool = None) -> dict:
+    "What happened to a Blender call that timed out or went on as a job (a long script, bake or render), by the requestId (mcpbl-...) its reply named: state running, done (resultOk, resultError) or unknown; include_result adds the kept reply; wait_seconds (up to 170) waits for it to end; cancel stops a running script."
     # THE BLENDER NAME FOR request_status (FOUND 2026-11-29 from use). The standalone MifBlender server is cut from this
     # file with Unreal's tools out, and request_status sits in an Unreal pack, so that server had no tool for the add-on's
     # request_status op: its version check called itself OLDER than an add-on of the same release, and its own timeout
     # replies pointed at a tool it does not serve. Both servers serve this one.
-    return _bl_request_status(request_id, include_result, wait_seconds)
+    return _bl_request_status(request_id, include_result, wait_seconds, cancel)
 
 # ONE ALWAYS-LOADED PYTHON TOOL FOR BOTH APPLICATIONS, decided after round five (the internal notes
 # 2.9): bl_run_python and ue_run_python each cost every request of every session a schema, and one tool with an app
@@ -4906,7 +5209,8 @@ _PYTHON_TYPED_ROUTES = (
     (r"\.constraints\.new\(", "bl_add_constraint", "refuses a target that leaves the constraint invalid"),
     (r"point_cache|ptcache\.bake|bake_all\(", "bl_bake_physics", "bakes and reports the frames stored"),
     (r"\.frame_set\(", "bl_evaluate_at_frame", "reads objects back at the frames asked"),
-    (r"render\.render\(", "bl_render_still", "renders and reports the file it wrote"),
+    (r"render\.render\(", "bl_render_still", "renders and reports the file it wrote; to see your work, look=[...] "
+     "on run_python brings pictures with the script's reply"),
     (r"object\.convert\(", "bl_convert_object", "converts and reads the new type back"),
     (r"primitive_\w+_add\(", "bl_create_primitive", "creates and reads the object back"),
     (r"materials\.new\(", "bl_create_material", "builds the node material and reads it back"),
@@ -4934,8 +5238,15 @@ _PYTHON_TYPED_ROUTES = (
     (r"\.ops\.object\.bake\(|\.bake_image\(|\.bake_type\s*=", "bl_bake_texture",
      "fills the image with a marker colour first and refuses a bake that wrote nothing, which Blender reports as "
      "finished"),
-    (r"\.(location|rotation_euler|scale)\s*=\s*[\(\[]", "bl_transform_object",
+    # WIDENED 2026-12-26 (two takes of the same tasks on this build): the scene changes left in Python were a rename and a
+    # hide after a conversion, a turn copied from another object, and a wind field made with an operator.
+    (r"\.(location|rotation_euler|scale)\s*=(?!=)", "bl_transform_object",
      "moves, turns or scales the object and reads it back"),
+    (r"\.hide_(render|viewport)\s*=(?!=)|\.hide_set\(", "bl_set_object_visibility", "hides or shows it and reads every flag back"),
+    (r"objects\[[^\]]+\]\.name\s*=(?!=)|\b(ob|obj|o|c|w)\.name\s*=(?!=)", "bl_rename_object", "renames it and says when Blender "
+                                                                                   "changed the name you asked for"),
+    (r"effector_add\(|\.field\.(type|strength)\s*=(?!=)", "bl_create_force_field", "makes the field under your name and "
+                                                                                 "reads it back"),
 )
 # THE SAME FOR UNITY'S C#, 2026-12-04 (Mifsopo: Unity's run_csharp ships on, "steer typed tools first the same way run_python
 # is steered"). Each pattern is the Unity API call a typed uy_ tool wraps.
@@ -4955,31 +5266,74 @@ _UNITY_TYPED_ROUTES = (
     (r"SerializedObject|FindProperty\(", "uy_set_property", "sets a serialized property and reads it back"),
 )
 _TYPED_ROUTES_SENT = set()
+# WHICH OF THEM A SCRIPT'S REPLY STILL NAMES (2026-12-27): the reply said "call these through mif_call instead", listing any
+# tool that covers a line of the script, about 1,100 characters a build. In 20 builds not one was called from it: a script
+# that has made its light needs no tool that makes a light. Left are the ones that do what the same line of Python gets wrong
+# without an error, written as the call to put in the script. With Python off, every route is still named: there a tool is
+# the only way.
+_ROUTES_THAT_CHECK = frozenset(("bl_add_modifier", "bl_add_rigid_body_constraint", "bl_add_constraint", "bl_bake_physics",
+                                "bl_render_still", "bl_build_lathe", "bl_bake_texture"))
 
 
 def _typed_routes_once(reply, code, routes=_PYTHON_TYPED_ROUTES):
     if not isinstance(reply, dict):
         return reply
     rows = []
+    in_script = routes is _PYTHON_TYPED_ROUTES and reply.get("ok") is not False
     for pattern, tool, why in routes:
+        if in_script and tool not in _ROUTES_THAT_CHECK:
+            continue
         if tool not in _TYPED_ROUTES_SENT and _re.search(pattern, code):
             _TYPED_ROUTES_SENT.add(tool)
-            rows.append("%s (%s)" % (tool, why))
+            # THREE WITH THEIR REASON, 2026-12-27: a first long script named nine, 1,100 characters no build acted on
+            name = "mif('%s', ...)" % (_bl_tool_op(tool) or tool[3:]) if in_script else tool
+            rows.append(("%s %s" if in_script else "%s (%s)") % (name, why) if len(rows) < 3 else name)
     if not rows:
         return reply
+    if in_script:
+        return {"typedTools": "Call these inside your script where it does the same by hand, each gives its reply as a "
+                              "dict: " + "; ".join(rows) + ".", **reply}
     # FIRST IN THE REPLY, 2026-12-08: as the last key it fired in both Sonnet 5.5 benchmark runs (4 and 9 tools named)
     # and was never acted on, so it now leads the reply and says what to do with the next step.
-    steer = ("For the next step, call these through mif_call instead of run_python: " + "; ".join(rows) + ". Each "
-             "checks its input and reads the result back; run_python does neither.")
+    steer = ("For the next step, call these through mif_call, or as mif('<name>', ...) in the script; each checks its input "
+             "and reads the result back: " + "; ".join(rows) + ".")
     return {"typedTools": steer, **reply}
+
+
+# run_python TAKES fresh AND DOES NOT LIST IT (2026-12-27). bl_run_python and ue_run_python declare it, so agents send it here,
+# and it was refused. run_python's schema rides on every request of every session (P150's budget), so the switch is taken
+# off the call here instead of being declared: only a true or a false, so anything else is still refused by name.
+_RUN_PYTHON_FRESH = contextvars.ContextVar("mif_run_python_fresh", default=False)
+
+
+def _join_searches(name, args):
+    """find_tools given a list of searches: the same as 'a; b', without a second type in its always-loaded schema."""
+    if name != "find_tools" or not isinstance(args, dict):
+        return args
+    return {k: "; ".join(v) if k in ("keyword", "query") and isinstance(v, list) and v and all(isinstance(x, str) for x in v)
+            else v for k, v in args.items()}
+
+
+def _take_run_python_fresh(name, args):
+    """`args` without run_python's undeclared `fresh`, which is remembered for this call."""
+    if name != "run_python" or not isinstance(args, dict) or not isinstance(args.get("fresh"), bool):
+        return args
+    # the released MifBlender server has its own run_python, which declares fresh: taken off there, the script ran in the
+    # shared namespace and nothing said so
+    import inspect as _inspect
+    if "fresh" in _inspect.signature(run_python).parameters:
+        return args
+    _RUN_PYTHON_FRESH.set(args["fresh"])
+    return {k: v for k, v in args.items() if k != "fresh"}
 
 _RUN_PYTHON_APPS = {"blender": "bl_run_python"}
 
 
 @mcp.tool()
 def run_python(app: str = "blender", code: str = "", file: str = "", return_locals: bool = False,
-               fresh: bool = False, timeout_seconds: float = None, wait_seconds: float = None) -> dict:
-    "Run Python in Blender (bpy, bmesh, math imported): code or a .py file; stdout, stderr and any `result` you assign come back. Runs on Blender's main thread and is refused while the MifBlender add-on's preferences do not allow it. For what no typed tool covers: call find_tools first, because a typed tool checks its parameters and reads the result back, and this does neither. fresh=True runs one call in a clean namespace; namesFromEarlierCalls lists earlier calls' names the code read. timeout_seconds (default 600, 0 = none) stops a runaway script: timedOut true. A script still running after wait_seconds (default about 150) goes on: running true, and bl_request_status brings its result."
+               fresh: bool = False, timeout_seconds: float = None, wait_seconds: float = None,
+               look: list[str | dict] = None) -> dict:
+    "Run Python in Blender (bpy, bmesh, math imported): code or a .py file; stdout, stderr and any `result` you assign come back. look=['corner'] shows the scene as the code left it. Runs on Blender's main thread and is refused while the MifBlender add-on's preferences do not allow it. For what no typed tool covers: call find_tools first, because a typed tool checks its parameters and reads the result back, and this does neither. fresh=True runs one call in a clean namespace; namesFromEarlierCalls lists earlier calls' names the code read. timeout_seconds (default 600, 0 = none) stops a runaway script: timedOut true. A script still running after wait_seconds (default about 150) goes on: running true, and bl_request_status brings its result."
     name = (app or "").strip().lower()
     if name == "unreal":
         return {"ok": False, "error": "this is the Blender-only MifBlender server; Unreal Python needs MifBridge "
@@ -4988,7 +5342,7 @@ def run_python(app: str = "blender", code: str = "", file: str = "", return_loca
     if target is None:
         return {"ok": False, "error": "app is 'blender', not %r - nothing was run." % app}
     return globals()[target](code=code, file=file, return_locals=return_locals, fresh=fresh,
-                             timeout_seconds=timeout_seconds, wait_seconds=wait_seconds)
+                             timeout_seconds=timeout_seconds, wait_seconds=wait_seconds, look=look)
 
 # THE SESSION'S RAW PYTHON, AND THE TOOL THAT WOULD REPLACE EACH (spec "Report the session's raw-Python use and the tool
 # that would replace each (mif_python_report)", 2026-10-14). Every run_python / ue_run_python / bl_run_python call is
@@ -7143,7 +7497,7 @@ def bl_retopo_edge_flow(object: str, edges: list[int] = None, vertices: list[int
 
 @mcp.tool()
 def bl_uv_unwrap(object_name: str = None, method: str = "SMART", uv_layer: str = None,
-                 angle_limit_deg: float = None, island_margin: float = 0.02,
+                 angle_limit_deg: float = None, island_margin: float = None,
                  replace: bool = False, dry_run: bool = False,
                  mark_seams: dict = None, clear_seams: bool = False,
                  uv_pack: bool = False, pack_margin: float = None,
@@ -7477,11 +7831,11 @@ def bl_normalize_weights(object_name: str, max_influences: int = None,
 def bl_transfer_weights(source: str, destination: str,
                         mapping: str = "POLYINTERP_NEAREST", only_groups: list = None,
                         exclude_groups: list = None, destination_mask: str = None, stats_limit: int = None,
-                        clear_unmatched: bool = None) -> dict:
+                        clear_unmatched: bool = None, crossings: str = None) -> dict:
     "Copy vertex weights from one Blender mesh onto another by proximity - the op a retopology or LOD pass needs. Both meshes are matched with their deforming armatures in REST pose (put back after; restPose says which). weightStats lists the weighted groups, most-weighted first, up to stats_limit (default 20; 0 for none). unmatchedGroups names the destination's weighted skeleton groups the source has none for; clear_unmatched removes them."
     return _blender("transfer_weights", source=source, destination=destination, mapping=mapping,
                     onlyGroups=only_groups, excludeGroups=exclude_groups, destinationMask=destination_mask,
-                    statsLimit=stats_limit, clearUnmatched=clear_unmatched)
+                    statsLimit=stats_limit, clearUnmatched=clear_unmatched, crossings=crossings)
 
 
 @mcp.tool()
@@ -7796,11 +8150,17 @@ def bl_create_udim_image(name: str, tiles: dict, filepath: str = None, overwrite
 
 
 @mcp.tool()
-def bl_paint_texture(layers: list, image: str = None, material: str = None, input: str = None, object_name: str = None,
-                     uv_map: str = None, base: str = None, palette: dict = None, symmetry: str = None) -> dict:
-    "Paint a Blender image in layers, bottom first: fills (color, palette name, image) through masks of faces, a vertex group, a UV box, brush strokes, an image or text; MIX, MULTIPLY, ADD, ERASE_ALPHA; symmetry. Replies coverage per layer. Draw text into a texture - a label, lettering, a sign - with mask {text: {body, font, faces | at | uvBox, size, rotation, spacing, weight, wear}}, anti-aliased."
+def bl_paint_texture(layers: list = None, image: str = None, material: str = None, input: str = None, object_name: str = None,
+                     uv_map: str = None, base: str = None, palette: dict = None, symmetry: str = None, maps: dict = None,
+                     height_range_cm: float = None, green_channel: Literal["OPENGL", "DIRECTX"] = None,
+                     padding_px: int = None, layer_file: str = None, changes: list = None, render: bool = None,
+                     changed_guides: Literal["ACCEPT", "KEEP"] = None, overwrite: bool = None, look: str = None,
+                     see: dict = None) -> dict:
+    "Paint a Blender image in layers, bottom first: fills (color, palette name, image) through masks of faces, a vertex group, a UV box, brush strokes, an image or text; MIX, MULTIPLY, ADD, ERASE_ALPHA; symmetry. Replies coverage per layer. Draw text into a texture - a label, lettering, a sign - with mask {text: {body, font, faces | at | uvBox, size, rotation, spacing, weight, wear}}, anti-aliased. Brush strokes on the mesh itself, in centimeters, across UV seams: strokes {points [[x, y, z]], radiusCm, tip ROUND | SCRATCH | BRISTLE | DRIP | CHIP | SPONGE | SPATTER | {image}, spacingCm, scatterCm, seed}. maps {color, roughness, metallic, normal, height} paints a scratch, chip or rust into all of them at once: fill {color, roughness, metallic, heightCm}. green_channel, height_range_cm and padding_px: how the normal map, the height map and the island borders are written. layer_file (.json) keeps the layers, folders with one mask included, and makes the maps from them: changes [{do ADD | SET | REMOVE | MOVE | HIDE | SHOW, layer, ...}] edits, reorders or hides one and paints again, the rest untouched; render false lists. look PAINTED_STEEL | CHROME | WORN_WOOD | RUBBER | CONCRETE | CLOTH, or another layer file, dresses an object in worn edges, dirt and dust read off its shape. see {folder, layer} writes pictures: six sides, the painted spot, the layer's mask alone."
     return _blender("paint_texture", layers=layers, image=image, material=material, input=input, object=object_name,
-                    uvMap=uv_map, base=base, palette=palette, symmetry=symmetry)
+                    uvMap=uv_map, base=base, palette=palette, symmetry=symmetry, maps=maps, heightRangeCm=height_range_cm,
+                    greenChannel=green_channel, paddingPx=padding_px, layerFile=layer_file, changes=changes, render=render,
+                    changedGuides=changed_guides, overwrite=overwrite, look=look, see=see)
 
 
 @mcp.tool()
@@ -7840,7 +8200,7 @@ def bl_list_node_groups(type: str = None, limit: int = None, name_excludes: list
 
 
 @mcp.tool()
-def bl_describe_op(op: str = None, node_type: str = None) -> dict:
+def bl_describe_op(op: str = None, node_type: str = None, full: bool = None) -> dict:
     "What a Blender addon op accepts, and the RECORDED REASON for keys it deliberately does not take - the discovery half of the notes work. reject_unknown has been able to answer a wrongly-guessed key since 2026-09-07 (bl_add_modifier says apply is absent because adding and applying are separate on purpose, and points at bl_apply_modifier), but only to a caller who had already been refused. The UE side serves the same table through describe_endpoint and can be read BEFORE the call; this is the addon's equivalent. It reads the accept-list and the notes dict out of the RUNNING SOURCE with ast rather than from a generated table, so unlike the UE side it cannot drift from the guard it describes - accept-lists that are module-level constants are resolved by asking the imported module, which is exact. An op with no reject_unknown guard comes back with acceptedKeys null and a reason, never as an empty list, because reporting no keys for an op that simply has no guard is the same class of quiet lie the notes exist to prevent. `refusals` lists the op's VALUE RULES as written in its source - every refusal message, placeholders like %s left unfilled - so ranges, allowed words and required combinations can be read before the call instead of met one refusal at a time; helpers in the same module are followed one level (refusalsFromHelpers), and a message built at runtime is counted in refusalsUnreadable rather than dropped. op takes the add-on op name (add_modifier) or the tool name (bl_add_modifier), the two spellings bl_batch takes; the reply's op is the add-on name."
     # THE TOOL NAME IS THE OP IT POSTS (2026-11-09): bl_batch and the tool list say bl_add_modifier, and describing
     # the op about to be batched was refused "unknown op". Read off the tool's own _blender call, as bl_batch does.
@@ -7949,9 +8309,11 @@ def bl_mesh_diff(object: str, other: str, space: Literal["LOCAL", "WORLD"] = Non
 
 
 @mcp.tool()
-def bl_modifier_cost(object: str, repeat: int = None, include_hidden: bool = None) -> dict:
+def bl_modifier_cost(object: str, repeat: int = None, include_hidden: bool = None, budget_seconds: float = None) -> dict:
     "Measure a Blender mesh object's modifier stack one modifier at a time, on a copy: counts after each and the milliseconds each adds. Read-only."
-    return _blender("modifier_cost", object=object, repeat=repeat, includeHidden=include_hidden)
+    held = budget_seconds if isinstance(budget_seconds, (int, float)) else 30.0
+    return _blender("modifier_cost", object=object, repeat=repeat, includeHidden=include_hidden, budgetSeconds=budget_seconds,
+                    _timeout=max(180.0, 2.0 * held + 60.0))
 
 
 @mcp.tool()
@@ -8329,8 +8691,8 @@ def bl_build_tube(radius: float, points: list = None, start: list = None, end: l
                   hang_ends: list = None, end_caps: str | list | bool = None, stoppers: list = None,
                   smooth_path: bool = None, path_samples: int = None, ends: str = None, strands: int | list = None,
                   twist: float = None, lightmap: bool = None, scroll: _Scroll = None, end_radius: float = None,
-                  triangles: int = None) -> dict:
-    "A round Blender tube along points (closed for a neon loop), laid on a surface mesh lift off it, or hanging between start and end with sag (a catenary): a cable, a pipe, a drawcord. Capped into a closed solid. smooth_path=True curves it through the points, ends FLAT, ROUND or OPEN finishes it, and strands (a count, or a list of radius, offset, angle) with twist lays a braid of cables as one object. scroll {shape SPIRAL or S, turns} winds it from start to end, end_radius tapers it, triangles is a budget spent on the bends."
+                  triangles: int = None, width: float = None) -> dict:
+    "A round Blender tube along points (closed for a neon loop), laid on a surface mesh lift off it, or hanging between start and end with sag (a catenary): a cable, a pipe, a drawcord. Capped into a closed solid. smooth_path=True curves it through the points, ends FLAT, ROUND or OPEN finishes it, and strands (a count, or a list of radius, offset, angle) with twist lays a braid of cables as one object. scroll {shape SPIRAL or S, turns} winds it from start to end, end_radius tapers it, triangles is a budget spent on the bends. width makes it a flat strap."
     # END_CAPS TRUE MEANS CAPS: end_caps is a cord's end style (NONE|KNOT|AGLET|STOPPER), and a
     # model closing the tube's ends sent endCaps=True, refused as no style. A yes/no is caps' own value, so it goes there
     # when caps was not given, and argsRenamed says so.
@@ -8347,7 +8709,7 @@ def bl_build_tube(radius: float, points: list = None, start: list = None, end: l
                     collection=collection, takeOverName=take_over_name, surface=surface, lift=lift, step=step,
                     hangEnds=hang_ends, endCaps=end_caps, stoppers=stoppers, smoothPath=smooth_path,
                     pathSamples=path_samples, ends=ends, strands=strands, twist=twist, lightmap=lightmap,
-                    scroll=scroll, endRadius=end_radius, triangles=triangles)
+                    scroll=scroll, endRadius=end_radius, triangles=triangles, width=width)
     if moved and isinstance(res, dict):
         res = dict(res, argsRenamed=dict(res.get("argsRenamed") or {}, **moved))
     return res
@@ -9062,7 +9424,8 @@ def bl_loft_garment(body: str = None, rings: list = None, armature: str = None, 
                     cast: Literal["FIRST", "OUTERMOST"] = None, hull: bool = None, profile=None, opening: dict = None,
                     thickness: float = None, crease_hem: bool | float = None, hem: list = None,
                     last: dict = None, outline: list = None, curl: float = None, rows: int = None,
-                    facing: Literal["-Y", "+Y"] = None, weld: dict = None) -> dict:
+                    facing: Literal["-Y", "+Y"] = None, weld: dict = None, without: list = None,
+                    legs: list = None) -> dict:
     "Loft a Blender garment through body rings. Rings at bones, an axis or a limb; last {foot, ...} builds a boot; outline [[z, xLeft, xRight, y], ...] with hem [[x, z], ...] builds a hanging panel without a body; curl, rows, facing, thickness and weld shape it. Each ring is the body's own cross-section there, eased out; targets/cast/hull, profile, opening, thickness, crease_hem and hem shape it. See mif_help."
     return _blender("loft_garment", body=body, armature=armature, rings=rings, segments=segments, ease=ease,
                     offset=offset, edgeLength=edge_length, evaluated=evaluated, name=name, collection=collection,
@@ -9070,7 +9433,7 @@ def bl_loft_garment(body: str = None, rings: list = None, armature: str = None, 
                     maxWidthRatio=max_width_ratio, limbClip=limb_clip, targets=targets, cast=cast, hull=hull,
                     profile=profile, opening=opening, thickness=thickness, creaseHem=crease_hem, hem=hem,
                     mode="LAST" if last is not None else ("OUTLINE" if outline is not None else None), last=last,
-                    outline=outline, curl=curl, rows=rows, facing=facing, weld=weld)
+                    outline=outline, curl=curl, rows=rows, facing=facing, weld=weld, without=without, legs=legs)
 
 
 @mcp.tool()
@@ -9156,11 +9519,13 @@ def bl_attach_hood(object: str, body: str, rings: list, armature: str = None, ea
 def bl_attach_sleeve(object: str, body: str, rings: list, armature: str = None, ease: float = None,
                      offset: float = None, edge_length: float = None, armhole_radius: float = None,
                      min_facing: float = None, evaluated: bool = None, garment: str = None, ease_table: dict = None,
-                     axis=None, center: list = None, limb: dict = None) -> dict:
-    "Cut a round armhole in a Blender garment where an arm bone's line meets it and loft the sleeve out of it through rings [{bone, at, ease, offset}] (as bl_loft_garment's): one garment, every new face a quad. Without a rig, rings by limb {from, to} (or axis and center), as bl_loft_garment's."
+                     axis=None, center: list = None, limb: dict = None,
+                     armhole: Literal["BONE", "SEAM"] = None) -> dict:
+    "Cut an armhole in a Blender garment where an arm bone's line meets it and loft the sleeve through rings [{bone, at, ease, offset}], all quads."
     return _blender("attach_sleeve", object=object, body=body, armature=armature, rings=rings, ease=ease,
                     offset=offset, edgeLength=edge_length, armholeRadius=armhole_radius, minFacing=min_facing,
-                    evaluated=evaluated, garment=garment, easeTable=ease_table, axis=axis, center=center, limb=limb)
+                    evaluated=evaluated, garment=garment, easeTable=ease_table, axis=axis, center=center, limb=limb,
+                    armhole=armhole)
 
 
 @mcp.tool()
@@ -9225,7 +9590,7 @@ def bl_push_out_for_poses(garment: str = None, body: str = None, frames: list = 
                           spread: float = None, region: dict = None, reach: float = None, max_push: float = None,
                           passes: int = None, dry_run: bool = None, allow_simulation: bool = None,
                           preview_id: str = None, preview_ttl_seconds: int = None) -> dict:
-    "Push a Blender garment's rest vertices out along their normals where the body shows through in any frame given, enough for the worst pose plus margin, faded over spread; re-measured until no frame fails. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since."
+    "Push a Blender garment's rest vertices out where the body shows through in any frame given, enough for the worst pose plus margin, faded over spread; re-measured until no frame fails. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since."
     if preview_id:
         return (_preview_commit_refusal(preview_id, garment=garment, body=body, frames=frames, margin=margin,
                                         spread=spread, region=region, reach=reach, max_push=max_push, passes=passes,
@@ -9277,14 +9642,14 @@ def bl_uv_pack(object: str = None, uv_layer: str = None, margin: float = None, r
                margin_method: str = None, margin_px: float = None, stack_identical: bool = None,
                hidden_faces: dict = None, stack_mirrored: bool = None, merge_small_islands: float = None,
                objects: list[str] = None, include_excluded: bool = None, pack_timeout: float = None,
-               fill_holes: bool = None) -> dict:
-    "Pack a Blender mesh's existing UV islands into the 0-1 tile WITHOUT re-unwrapping - optionally equalising them by area first, so every island gets one texel density. Reports the density spread before and after (1.0 = equal), the layout's area and bounds. texture_size packs for that texture: on [w, h] V is stretched by w / h so texels stay square and rotation is refused (the pack treats the tile as square). target_texel_density (needs texture_size, unit PX_PER_CM default) scales the layout to that density instead of the largest that fits. merge_overlap keeps overlapping islands stacked. stack_identical packs identical parts onto one place, stack_mirrored mirror-image parts; merge_small_islands (a share of the 3-D area) lays the smaller islands on one shared place; margin_px is the margin in pixels of texture_size. objects [names] packs several objects into one layout. With fill_holes a pack into the islands' holes is tried too and the fuller one kept. See mif_help."
+               fill_holes: bool = None, weight=None) -> dict:
+    "Pack a Blender mesh's UV islands into the 0-1 tile as they are, at one texel density if asked, some parts larger (weight). Reports the density spread before and after (1.0 = equal), the layout's area and bounds. texture_size packs for that texture: on [w, h] V is stretched by w / h so texels stay square and rotation is refused (the pack treats the tile as square). target_texel_density (needs texture_size, unit PX_PER_CM default) scales the layout to that density instead of the largest that fits. merge_overlap keeps overlapping islands stacked. stack_identical packs identical parts onto one place, stack_mirrored mirror-image parts; merge_small_islands (a share of the 3-D area) lays the smaller islands on one shared place; margin_px is the margin in pixels of texture_size. objects [names] packs several objects into one layout. weight {materials or objects: {name: 2}}, or a face attribute's name, gives those parts twice the pixels per meter. With fill_holes a pack into the islands' holes is tried too and the fuller one kept. See mif_help."
     return _blender("uv_pack", object=object, uvLayer=uv_layer, margin=margin, rotate=rotate,
                     equalizeByArea=equalize_by_area, textureSize=texture_size, mergeOverlap=merge_overlap,
                     targetTexelDensity=target_texel_density, unit=unit, region=region, marginMethod=margin_method,
                     marginPx=margin_px, stackIdentical=stack_identical, hiddenFaces=hidden_faces,
                     stackMirrored=stack_mirrored, mergeSmallIslands=merge_small_islands, objects=objects,
-                    includeExcluded=include_excluded, packTimeout=pack_timeout, fillHoles=fill_holes,
+                    includeExcluded=include_excluded, packTimeout=pack_timeout, fillHoles=fill_holes, weight=weight,
                     # up to three packs in one call (hiddenFaces' unshrunk pass, the pack, a retry without rotation)
                     _timeout=None if not isinstance(pack_timeout, (int, float))
                     else max(180.0, 3 * pack_timeout + 120),
@@ -10456,7 +10821,7 @@ def bl_motion_paths(object: str, bones: list = None, action: str = None, type: s
                     frame_start: int = None, frame_end: int = None, frame_before: int = None, frame_after: int = None,
                     frame_step: int = None, bake_location: str = None, display: dict = None, max_points: int = None,
                     allow_simulation: bool = None) -> dict:
-    "Calculate, update or clear a Blender motion path of an object or pose bones and return its points (frame, world position, gap to the previous listed point), length and spacing. Points are listed every frame_step frames and thinned evenly across the whole path to max_points (first and last kept). Call mif_help(\"bl_motion_paths\") first."
+    "Calculate, update or clear a Blender motion path of an object or pose bones and return its points (frame, world position, gap to the previous listed point), length and spacing. Points come every frame_step frames, thinned evenly to max_points. Call mif_help(\"bl_motion_paths\") first."
     return _blender("motion_paths", object=object, bones=bones, action=action, type=type, range=range,
                     frameStart=frame_start, frameEnd=frame_end, frameBefore=frame_before, frameAfter=frame_after,
                     frameStep=frame_step, bakeLocation=bake_location, display=display, maxPoints=max_points,
@@ -10813,6 +11178,25 @@ def bl_anim_foot_slide_report(object: str, feet: list[str] = None, point: Litera
     return _blender("anim_foot_slide_report", object=object, feet=feet, point=point, frameStart=frame_start,
                     frameEnd=frame_end, contactHeight=contact_height, groundHeight=ground_height,
                     tolerance=tolerance, allowSimulation=allow_simulation, listLimit=list_limit)
+
+
+class _Leg(TypedDict, total=False):
+    thigh: str
+    calf: str
+    foot: str
+    ball: str
+
+
+@mcp.tool()
+def bl_anim_foot_lock(object: str, legs: list[_Leg] = None, source: str = None, source_legs: list[_Leg] = None,
+                      frame_start: int = None, frame_end: int = None, contact_height: float = None,
+                      max_speed: float = None, travel: list[float] = None, ease: int = None, tolerance: float = None,
+                      new_action: str = None, dry_run: bool = None, allow_simulation: bool = None) -> dict:
+    "Put a Blender armature's sliding feet back where they stood, after a retarget above all: hip and knee solved for it, eased in and out, keyed; slide before and after read back."
+    return _blender("anim_foot_lock", object=object, legs=legs, source=source, sourceLegs=source_legs,
+                    frameStart=frame_start, frameEnd=frame_end, contactHeight=contact_height, maxSpeed=max_speed,
+                    travel=travel, ease=ease, tolerance=tolerance, newAction=new_action, dryRun=dry_run,
+                    allowSimulation=allow_simulation)
 
 
 @mcp.tool()
@@ -11415,7 +11799,7 @@ def bl_draw_grease_pencil_strokes(object: str, strokes: list, layer: str = None,
 def bl_set_grease_pencil_layers(object: str, action: str = None, layer: str = None, new_name: str = None,
                                 settings: dict = None, direction: str = None, group: str = None,
                                 mask: str = None) -> dict:
-    "List, add, remove, rename a Blender Grease Pencil object's layers or set one's properties by RNA name (opacity, blend_mode, use_lights, hide, lock, tint); frames and stroke counts read back. MOVE with direction UP, DOWN, TOP or BOTTOM changes the drawing order. DATA writes the Grease Pencil data's onion skin and auto-lock settings by RNA name. GROUP and UNGROUP put a layer in a layer group (4.3+); MASK and UNMASK add or remove a masking layer (not on 4.3-5.0)."
+    "List, add, remove, rename, reorder, group or mask a Blender Grease Pencil object's layers, or set one's or the data's properties (opacity, blend_mode, onion skin); frames and stroke counts read back."
     return _blender("set_grease_pencil_layers", object=object, action=action, layer=layer, newName=new_name,
                     settings=settings, direction=direction, group=group, mask=mask)
 
@@ -11622,12 +12006,12 @@ def bl_rigid_body_settle(objects: list[str] = None, max_frames: int = None, sett
 def bl_cloth_settle(object: str, max_frames: int = None, settle_speed: float = None, settle_frames: int = None,
                     max_speed: float = None, max_seconds: float = None,
                     result: Literal["MESH", "SHAPE_KEY"] = None, shape_key: str = None, keep_cloth: bool = None,
-                    allow_simulation: bool = None, write_at_end: bool = None) -> dict:
-    "Drape a Blender cloth until it comes to rest and keep the draped shape as the mesh or a shape key - a tablecloth on a table; settle speed and moves read back."
+                    allow_simulation: bool = None, write_at_end: bool = None, strain_color: str = None) -> dict:
+    "Drape a Blender cloth until it comes to rest and keep the shape as the mesh or a shape key; strain says where it is stretched, strain_color paints it on."
     return _blender("cloth_settle", object=object, maxFrames=max_frames, settleSpeed=settle_speed,
                     settleFrames=settle_frames, maxSpeed=max_speed, maxSeconds=max_seconds, result=result,
                     shapeKey=shape_key, keepCloth=keep_cloth, allowSimulation=allow_simulation, writeAtEnd=write_at_end,
-                    _timeout=900.0)
+                    strainColor=strain_color, _timeout=900.0)
 
 
 @_closed
@@ -12507,7 +12891,7 @@ def bl_world_info(name: str = None) -> dict:
 def bl_cloth_sewing(object: str, group_a: str = None, group_b: str = None, vertices_a: list[int] = None,
                     vertices_b: list[int] = None, pairing: Literal["NEAREST", "ORDER"] = None,
                     max_distance: float = None, force_max: float = None, remove: bool = None) -> dict:
-    "Sew two edges of a Blender cloth together - a loose edge between each vertex pair and sewing springs on, so the cloth pulls the seam closed as it simulates; pairs and lengths read back."
+    "Sew two edges of a Blender cloth together - a loose edge between each vertex pair and sewing springs on, so the cloth pulls the seam closed as it simulates; seam says plain, eased, gathered or folded by the sides' lengths."
     return _blender("cloth_sewing", object=object, groupA=group_a, groupB=group_b, verticesA=vertices_a,
                     verticesB=vertices_b, pairing=pairing, maxDistance=max_distance, forceMax=force_max,
                     remove=remove)
@@ -12545,14 +12929,15 @@ def bl_set_force_field(object: str, type: str = None, remove: bool = None, stren
 
 
 @mcp.tool()
-def bl_object_array(object: str, pattern: Literal["LINE", "GRID", "CIRCLE"] = None, count: int = None,
+def bl_object_array(object: str, pattern: Literal["LINE", "GRID", "CIRCLE", "PATH"] = None, count: int = None,
                     counts: list[int] = None, offset: list[float] = None, radius: float = None,
                     axis: Literal["X", "Y", "Z"] = None, face_center: bool = None, linked: bool = None,
-                    collection: str = None, name: str = None, limit: int = None) -> dict:
-    "Place copies of a Blender object in a line, a grid or a circle - fence posts, a ring of chairs - each its own object, linked by default, every position read back."
+                    collection: str = None, name: str = None, limit: int = None, path: list[list[float]] | str = None,
+                    spacing: float = None, turn: Literal["FULL", "UPRIGHT", "NONE"] = None) -> dict:
+    "Place copies of a Blender object in a line, a grid, a circle or along a path or curve (PATH: count or spacing) - fence posts, a ring of chairs, a curved lid's boards - each its own object, linked by default, every position read back."
     return _blender("object_array", object=object, pattern=pattern, count=count, counts=counts, offset=offset,
                     radius=radius, axis=axis, faceCenter=face_center, linked=linked, collection=collection,
-                    name=name, limit=limit)
+                    name=name, limit=limit, path=path, spacing=spacing, turn=turn)
 
 
 @mcp.tool()
@@ -12585,6 +12970,48 @@ def bl_fasteners(object: str, size: float = None, ring: _FastenerRing = None, li
     return _blender("fasteners", object=object, size=size, ring=ring, line=line, edge=edge, edges=edges, closed=closed,
                     inset=inset, facing=facing, count=count, spacing=spacing, kind=kind, source=source, height=height,
                     segments=segments, washer=washer, material=material, name=name, join=join, asDetail=as_detail)
+
+
+@_closed
+class _StaveArc(TypedDict, total=False):   # bl_build_staves arc, degrees
+    center: Required[list[float]]
+    radius: Required[float]
+    axis: Literal["X", "Y", "Z"] | list[float]
+    start: float
+    end: float
+
+
+@mcp.tool()
+def bl_build_staves(length: float, arc: _StaveArc = None, path: list[list[float]] = None, closed: bool = None,
+                    along: str | list[float] = None, outward: list[float] = None, count: int = None, width: float = None,
+                    thickness: float = None, gap: float = None, wear: float = None, detail: Literal["full", "low"] = None,
+                    seed: int = None, color: list[float] = None, color2: list[float] = None, material: str = None,
+                    name: str = None, collection: str = None, take_over_name: bool = None) -> dict:
+    "Boards side by side along a curve in Blender: a chest's rounded lid, a tub, a curved seat or back. Each is a closed solid with its joints cut to the angle they meet at, grain along it and worn corners. arc {center, radius, axis, start, end} or a path; length, count or width. See mif_help."
+    return _blender("build_staves", length=length, arc=arc, path=path, closed=closed, along=along, outward=outward, count=count,
+                    width=width, thickness=thickness, gap=gap, wear=wear, detail=detail, seed=seed, color=color, color2=color2,
+                    material=material, name=name, collection=collection, takeOverName=take_over_name)
+
+
+@_closed
+class _StrapRivets(TypedDict, total=False):   # bl_build_strap rivets, metres
+    spacing: Required[float]
+    size: float
+    kind: Literal["RIVET", "BOLT", "BEAD"]
+    height: float
+    segments: int
+
+
+@mcp.tool()
+def bl_build_strap(objects: list[str] = None, axis: str | list[float] = None, at: float = None, open: list[float] = None,
+                   path: list[list[float]] = None, closed: bool = None, outward: list[float] = None, width: float = None,
+                   thickness: float = None, clearance: float = None, rivets: _StrapRivets = None, wear: float = None,
+                   seed: int = None, color: list[float] = None, material: str = None, name: str = None, collection: str = None,
+                   take_over_name: bool = None) -> dict:
+    "A flat iron strap round a Blender shape, or along a path, with rivets at a spacing: a chest's bands, a crate's straps. It hugs whatever objects are there at one place along axis, open leaves a side free, and rivets {spacing, size} are seated on it. See mif_help."
+    return _blender("build_strap", objects=objects, axis=axis, at=at, open=open, path=path, closed=closed, outward=outward,
+                    width=width, thickness=thickness, clearance=clearance, rivets=rivets, wear=wear, seed=seed, color=color,
+                    material=material, name=name, collection=collection, takeOverName=take_over_name)
 
 
 @mcp.tool()
@@ -14562,7 +14989,7 @@ def bl_pose_seams(object: str, action: str = None, actions: list = None, frame_r
                   name_prefix: str = None, all: bool = None, turn_deg: float = None, twist_deg: float = None,
                   fix: bool = None, fade_bones_above_deg: float = None, fade_frames: int = None, max_passes: int = None,
                   max_rows: int = None) -> dict:
-    "Scan a Blender armature's actions for one-frame pose seams and twist flips (frame, bones, degrees); fix fades them out over a few frames and reports the largest per-frame turn and twist jump before and after. A twist is read against the bone's rest and judged only where defined: a frame swinging more than 150 degrees from rest is counted in twistUndefined, not called a flip. Call mif_help(\"bl_pose_seams\") first."
+    "Scan a Blender armature's actions for one-frame pose seams and twist flips (frame, bones, degrees); fix fades them out over a few frames and reports the largest per-frame turn and twist jump before and after. A swing over 150 degrees from rest is counted in twistUndefined, not called a flip. Call mif_help(\"bl_pose_seams\") first."
     return _blender("pose_seams", object=object, action=action, actions=actions, frameRange=frame_range, bones=bones,
                     namePrefix=name_prefix, all=all, turnDeg=turn_deg, twistDeg=twist_deg, fix=fix,
                     fadeBonesAboveDeg=fade_bones_above_deg, fadeFrames=fade_frames, maxPasses=max_passes,
@@ -15064,15 +15491,15 @@ def bl_export_scene(file: str, objects: list = None, object: str = None,
                     frame_start: int = None, frame_end: int = None, animation: bool = None,
                     overwrite: bool = None, include_lights: bool = None, include_cameras: bool = None,
                     exporter_options: dict = None, bvh: dict = None, include_hidden: bool = None,
-                    stl_ascii: bool = None, profile: Literal["godot"] = None,
-                    timeout_seconds: float = None) -> dict:
+                    stl_ascii: bool = None, profile: Literal["godot", "unreal"] = None,
+                    textures: Literal["asIs", "small"] = None, timeout_seconds: float = None) -> dict:
     "Write glTF/GLB, OBJ, USD/USDA/USDC/USDZ, Alembic, STL, PLY, 3MF or X3D - everything except the FBX bl_export_mesh owns. Measured: bl_import_mesh took .fbx/.gltf/.glb and bl_export_mesh wrote .fbx and NOTHING else, so glTF could come IN and not go OUT and USD was absent in both directions. The format comes from the EXTENSION. Blender moved its OBJ, STL and PLY exporters to wm.*_export at DIFFERENT versions (OBJ and PLY by 3.6, STL at 4.2) and EACH EXPORTER SPELLS ITS 'only the selection' OPTION DIFFERENTLY - four different keyword names across the six operators - so each format carries a list of candidate operators and its own keyword rather than a guess. Carrying one operator's spelling to another either raises or is silently ignored. A missing exporter (they are add-ons and can be disabled) is reported as a sentence naming the format, not an AttributeError. A frame range on a format that carries no time is REFUSED rather than ignored, because 'I exported an animation' and 'I exported frame 1' look identical afterwards. And ok:true is not a file: the mtime is taken before the call, so a leftover from an earlier run cannot pass as this export. Nor is it everything that was there: each format leaves some object types out - glTF writes lights and cameras only when asked, and OBJ, STL and PLY hold mesh geometry only - so the answer's notCarried names every object in scope the file does not carry, with the parameter that would include it where there is one. Lights and cameras stay out of a glTF by default, as in Blender's own exporter, because in a hand-off file they clutter an Unreal import; include_lights puts point, spot and sun lights in and include_cameras cameras. Both are glTF options, refused on every other format, which decides for itself (USD writes both, Alembic writes cameras). An existing file is REPLACED by default and the answer says so: overwrote, and when true replacedBytes and replacedModified (UTC), measured off the old file before the write; overwrite=False refuses the path by name. Grease Pencil strokes go out as .svg or .pdf (svgStrokes counts an SVG's strokes in the file), refused on Blender 4.3-4.5; a 5.x PDF the exporter does not write is refused after the call. timeout_seconds bounds a long export; past it the export goes on and bl_request_status reads the reply's requestId."
     return _blender("export_scene", file=file, objects=objects, object=object,
                     selectedOnly=selected_only, applyModifiers=apply_modifiers,
                     frameStart=frame_start, frameEnd=frame_end, animation=animation,
                     overwrite=overwrite, includeLights=include_lights, includeCameras=include_cameras,
                     exporterOptions=exporter_options, bvh=bvh, includeHidden=include_hidden, stlAscii=stl_ascii,
-                    profile=profile, _job_timeout=_bl_call_budget(timeout_seconds)[0],
+                    profile=profile, textures=textures, _job_timeout=_bl_call_budget(timeout_seconds)[0],
                     _timeout=_bl_call_budget(timeout_seconds)[1])
 
 
@@ -15408,23 +15835,54 @@ def _py_goes_on(reply):
             "checkWith": "bl_request_status(request_id='%s', include_result=True, wait_seconds=120)" % rid,
             "note": "the script is still running in Blender and goes on; nothing failed. checkWith waits for it and brings "
                     "its result, kept for %d minutes after it ends. Blender does nothing else until then, and "
-                    "timeout_seconds (default 600) still ends it. For hours of work, bl_long_job saves every round."
+                    "cancel=True there stops it; timeout_seconds (default 600) still ends it. For hours of work, bl_long_job saves every round."
                     % (int(now.get("keepSeconds") or 600) // 60)}
 
 
 @mcp.tool()
 def bl_run_python(code: str = "", file: str = "", return_locals: bool = False, fresh: bool = False,
-                  timeout_seconds: float = None, wait_seconds: float = None) -> dict:
-    "Run Python on Blender's main thread: code (bpy, bmesh and math imported) or a .py file; stdout, stderr and what the code assigns to `result` come back. Refused while the MifBlender add-on's preferences do not allow it. The escape hatch for everything MifBlender has no first-class op for - prefer a first-class op whenever one exists, because those have checked parameters and this does not. Names persist between calls until a .blend loads; fresh=True runs one call in a clean namespace, and namesFromEarlierCalls lists any earlier call's names the code read. timeout_seconds (default 600, 0 = none) stops a runaway script: timedOut true. A script still running after wait_seconds (default about 150) answers running: true with a requestId: it goes on, and bl_request_status brings its result."
+                  timeout_seconds: float = None, wait_seconds: float = None, look: list[str | _LookSpot] = None) -> dict:
+    "Run Python on Blender's main thread: code (bpy, bmesh and math imported) or a .py file; stdout, stderr and what the code assigns to `result` come back. Refused while the MifBlender add-on's preferences do not allow it. The escape hatch for everything MifBlender has no first-class op for - prefer a first-class op whenever one exists, because those have checked parameters and this does not. Names persist between calls until a .blend loads; fresh=True runs one call in a clean namespace, and namesFromEarlierCalls lists any earlier call's names the code read. timeout_seconds (default 600, 0 = none) stops a runaway script: timedOut true. A script still running after wait_seconds (default about 150) answers running: true with a requestId: it goes on, and bl_request_status brings its result. With look=['corner', 'front'] come pictures of the scene as the code left it (bl_look says what it takes)."
     if wait_seconds is not None and not 1 <= wait_seconds <= 3600:
         return {"ok": False, "error": "wait_seconds is 1 to 3600, not %r. Nothing was run." % wait_seconds}
     line_wait = None if wait_seconds is None else wait_seconds + 1.0 + min(4.0, wait_seconds / 10.0)
     reply = _py_goes_on(_blender("run_python", code=code or None, file=file or None, returnLocals=return_locals or None,
                                  fresh=fresh or None, timeoutSeconds=timeout_seconds, _timeout=line_wait,
                                  _job_timeout=None if wait_seconds is None else float(wait_seconds)))
+    if look:
+        reply = _with_look(reply, look)
+    if isinstance(reply, dict) and "run_python is disabled" in str(reply.get("error") or ""):
+        # THE SWITCH IS BLENDER'S ALONE (found 2026-12-27): the refused script was sent on to Unreal's Python, which ran it.
+        reply = dict(reply, notElsewhere="this switch is Blender's: the same script would run with app='unreal', but it would "
+                                         "still be geometry nothing checks. Use the typed tools, not another program's Python.")
     reply = _asset_tools_once(_python_hint("blender", reply, code=code))
     _py_record("blender", code, file, reply)
     return reply
+
+
+def _with_look(reply, show):
+    # THE PICTURE WITH THE SCRIPT'S REPLY (2026-12-27). Every one of 12 measured builds wrote its own camera, lights and
+    # render code, then opened the file with a second call. A look that fails says so beside a reply that worked: the
+    # script ran, and must not be run again.
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        return reply
+    if reply.get("running"):
+        return dict(reply, look={"error": "the script is still running; call bl_look once it is done"})
+    got = _blender("look", show=show, _timeout=600.0)
+    if not isinstance(got, dict) or got.get("ok") is not True:
+        return dict(reply, look={"error": str((got or {}).get("error") or got)[:600]})
+    return dict(reply, look={k: v for k, v in got.items() if k in _LOOK_KEYS})
+
+
+_LOOK_KEYS = ("pictures", "size", "lowest", "triangles", "missingTextures", "groundNotFramed", "changedWithoutKey", "notInFile",
+              "sheenWeightLost", "note")
+
+
+@mcp.tool()
+def bl_look(show: list[str | _LookSpot] = None, objects: list[str] = None, light: Literal["studio", "scene", "viewer"] = None,
+            resolution: int = None, samples: int = None) -> dict:
+    "See what a Blender scene looks like now: pictures framed and lit for you, nothing in the scene touched. show lists up to 4 of corner, back_corner, front, back, right, left, top, bottom, camera, frames (the animation as one sheet), viewer (its colors as a file viewer shows them, beside your own light), an object's name (close), a spot {at: [x, y, z], across: metres, from: side} or a picture file. See mif_help."
+    return _blender("look", show=show, objects=objects, light=light, resolution=resolution, samples=samples, _timeout=600.0)
 
 
 # THE ASSET TOOLS, NAMED AT THE MOMENT AN AGENT DECIDES HOW TO BUILD - in the reply of the session's first Blender Python
@@ -15456,6 +15914,31 @@ _ASSET_TOOLS_HINT = (
     "leaves: one UV map, each leaf on the whole 0-1 square, a Col wind weight, no lightmap, a hull on a tree's trunk "
     "only; bl_recipe_game_ready, bl_create_collision_hull, bl_build_lod_chain, bl_set_vertex_color_by_rule; "
     "mif_send_to_unreal imports into Unreal.")
+# FIRST IN THAT REPLY, 2026-12-26: a session's first Python is a look at the scene, so this lands before its first change.
+# WHAT PYTHON IS FOR, AND WHAT IT IS NOT, 2026-12-27: it read "make every change with a typed tool", and twelve of twelve
+# measured builds went on in Python, for a good reason: one script shapes what takes forty calls. What each then wrote by
+# hand, three to six times, was a camera, lights and a render to see it, a comparison of two files, and a mesh check.
+# ONE LINE A THING, 2026-12-27: as one paragraph it had grown to 2,000 characters in a day. What a script can call comes first.
+_SCENE_CHANGES_HINT = (
+    "Shape in Python if that is surer, and leave the rest to the tools. Calls inside your script:\n"
+    "photo('final.png', size=(1280, 960), seconds=20): the finished picture with a time limit, through your camera and lights, or "
+    "its own where you made none\n"
+    "build_parts('Chair', [dict(kind='turned', a=(x, y, z), b=(x, y, z), profile=[(0 to 1, radius), ...], material='Oak'), "
+    "dict(kind='swept', path=[...], section=radius or (w, h, bevel)), dict(kind='box', size=, at=, bevel=), dict(kind='loft', "
+    "rings=[...])]): closed parts with packed UVs in one mesh\n"
+    "t = texels(name, size=2048): arrays t.pos, t.normal, t.part, t.noise(size), t.cells(size), t.edge(width), t.cavity(width), t.grain() (wood, along each part), "
+    "t.step(a, b, v), t.sample(picture, u, v); wear, each one array 0 to 1: t.chips(400, (.001, .008), where=t.edge(.008)), t.scratches(200, along=(0, 0, 1)), "
+    "not noise cut at a level (it looks like camouflage); t.even(wear, .1) wears every part alike; t.finish('Chair', color=, rough=, metal=, height=) makes and wires the maps\n"
+    "label(width, height, [dict(text='FIRE', at=(x, y), size=capital height, align='center', color=, font=, bold=, fit=), "
+    "dict(line=[...], width=), dict(arrow=[...], width=), dict(circle=, radius=), dict(box=[x0, y0, x1, y1], round=), "
+    "dict(shape=[...])], background=): a printed label or sign as the picture for t.sample\n"
+    "mif('uv_unwrap', object=name, method='SMART'), mif('uv_pack', object=name), mif('uv_overlap_report', object=name), "
+    "mif('mesh_quality', objects=[names], gameReady=True, summary=True): any tool goes, each gives a dict\n"
+    "rerun(('old', 'new'), ...) as the whole code: the last of your long scripts that has these texts again, with that change\n"
+    "Pictures your script renders come back with its reply. Quick ones: look= on run_python, a list of 'corner', '<object>', "
+    "{'at': [x, y, z], 'across': 0.2, 'from': 'front'}, 'frames' (the animation), 'viewer' (as a file viewer shows it: check it "
+    "before you export, base colors are often too pale there).\n"
+    "Through mif_call: bl_file_diff {file} lists all that differs from a saved .blend. Anything else: find_tools(<the step>).")
 _ASSET_TOOLS_HINTED = []
 
 
@@ -15470,7 +15953,9 @@ def _asset_tools_once(reply):
     if reply.get("ok") is not True and "run_python is disabled" not in str(reply.get("error") or ""):
         return reply
     _ASSET_TOOLS_HINTED.append(True)
-    return dict(reply, assetTools=_ASSET_TOOLS_HINT)
+    if reply.get("ok") is not True:
+        return dict(reply, assetTools=_ASSET_TOOLS_HINT)
+    return {"sceneChanges": _SCENE_CHANGES_HINT, **reply, "assetTools": _ASSET_TOOLS_HINT}
 
 
 # --------------------------------------------------------------------------
@@ -15500,7 +15985,7 @@ def _asset_tools_once(reply):
 #     in <projectDir>/MifBridgeProject.json (beside the .uproject: kept when Saved/ is deleted, can be committed, and
 #     never staged into a cooked build), for Blender in the open .blend (ops_gen.project_mode).
 #   - A PROJECT WHOSE MODE IS NOT CHOSEN works as generative, and the first reply from it in a session carries ONE
-#     note asking the agent to ask the user and record the answer (_project_mode_after_call). Once a mode is set
+#     line saying so, and the first reply about a generating tool the whole question to ask the user (_PROJECT_MODE_LINE). Once a mode is set
 #     nothing is added to any reply, and the server instructions did not grow.
 #   - OFF BY ANY SWITCH: _blender refuses a gen_* op, and a bl_batch carrying one, before the socket opens; the five
 #     leave the tool list, the packs and find_tools (_sync_gen_visibility); mif_call answers the refusal. Before a gen
@@ -15521,7 +16006,8 @@ _MODES = ("generative", "non-generative")
 _PM = {"unreal": None, "blender": None}
 _PM_BASE = {"unreal": None}   # the editor (BASE) _PM["unreal"] was read from: another editor reads its own (mcp#10)
 _PM_TOUCHED = set()   # backends that answered a call while their mode was unread
-_PM_NOTED = set()     # (backend, project) pairs this session has already carried the note for
+_PM_NOTED = set()     # (backend, project) pairs this session has already carried the one line for
+_PM_ASKED = set()     # and those it has carried the whole question for
 _PM_PROBING = False
 _BL_FILE_OPS = ("open_file",)   # ops after which another .blend may be open - its mode is read again
 _GEN_OFF_BY = {
@@ -15599,6 +16085,22 @@ _PROJECT_MODE_NOTE = (
     "user must follow, so name them (" + "; ".join("%s: %s" % (r["model"], r["limit"]) for r in _GEN_LICENSES.values()) +
     "); non-generative: MifBridge only drives the editors, nothing is AI-generated - and record the answer with "
     "mif_call('mif_project_mode', {'mode': 'generative'}) or {'mode': 'non-generative'}.")
+
+
+# TWO STEPS (2026-12-28): the whole note is 760 characters and came into every build on its first call, also into the many
+# that generate nothing. The first reply now says in one line that the mode is open and whose choice it is; the whole
+# question, with the licenses, comes with the first reply that is about a generating tool: one called, or found.
+_PROJECT_MODE_LINE = (
+    "MifBridge: %s has no generative mode yet. Before the first AI model or picture (bl_gen_*, gen3d_*), ask the user which "
+    "mode it uses; the choice is theirs, mif_project_mode only records it.")
+
+
+def _about_generating(called, arguments, blocks) -> bool:
+    """Whether a call was about a generating tool: one called or asked about, or one among the finds of a search."""
+    if isinstance(called, str) and called.startswith(("bl_gen_", "gen3d_")):
+        return True
+    said = [json.dumps(arguments, default=str)] + [getattr(b, "text", None) or "" for b in blocks or ()]
+    return called in ("find_tools", "mif_help") and any("bl_gen_" in t or "gen3d_" in t for t in said)
 
 
 def _is_gen_op(name) -> bool:
@@ -15952,10 +16454,11 @@ def _project_mode_label(backend, state):
     return "the Blender file %s" % state["project"] if state.get("where") != "the unsaved .blend" else state["project"]
 
 
-def _project_mode_after_call():
-    """(note, changed) after a tool call: read the mode of a project that answered for the first time, word the one
-    note for a project whose mode is not chosen, and hide or restore the gen tools. Near free once every answering
-    project's mode is read: two set lookups and the visibility check."""
+def _project_mode_after_call(generating=False):
+    """(note, changed) after a tool call: read the mode of a project that answered for the first time, word the note for
+    a project whose mode is not chosen - one line at its first reply, the whole question once a call is about a
+    generating tool - and hide or restore the gen tools. Near free once every answering project's mode is read: two set
+    lookups and the visibility check."""
     global _PM_PROBING
     if _PM_PROBING:
         return None, False
@@ -15965,16 +16468,23 @@ def _project_mode_after_call():
             if _PM.get(backend) is None:
                 (_ue_project_mode if backend == "unreal" else _bl_project_mode)()
         _PM_TOUCHED.clear()
-        unset = []
+        line, whole = [], []
         for backend in ("unreal", "blender"):
             state = _PM.get(backend)
-            if _GENERATIVE and state and state.get("mode") == "unset" and (backend, state["project"]) not in _PM_NOTED:
-                _PM_NOTED.add((backend, state["project"]))
-                unset.append(_project_mode_label(backend, state))
+            if not (_GENERATIVE and state and state.get("mode") == "unset"):
+                continue
+            key = (backend, state["project"])
+            if generating and key not in _PM_ASKED:
+                _PM_ASKED.add(key)
+                whole.append(_project_mode_label(backend, state))
+            elif key not in _PM_NOTED and key not in _PM_ASKED:
+                line.append(_project_mode_label(backend, state))
+            _PM_NOTED.add(key)
         changed = _sync_gen_visibility()
     finally:
         _PM_PROBING = False
-    return (_PROJECT_MODE_NOTE % " and ".join(unset) if unset else None), changed
+    said = [text % " and ".join(which) for text, which in ((_PROJECT_MODE_LINE, line), (_PROJECT_MODE_NOTE, whole)) if which]
+    return ("\n".join(said) or None), changed
 
 
 # PICTURES ARE IMAGE BLOCKS. A model sees a picture only through an MCP image content
@@ -15987,7 +16497,15 @@ _PICTURE_TOOLS = {
     "preview_animation": ("frames.file",), "render_thumbnail": ("pngPath",), "preview_widget": ("path",),
     "preview_composite_widget": ("path",), "render_graph_image": ("path",), "mif_view_image": ("file",),
     "mif_video_frames": ("frames.file",),
-    "uefn_capture": ("file",),
+    "uefn_capture": ("file",), "bl_look": ("pictures.file",), "bl_request_status": ("result.rendered.file",),
+    "run_python": ("look.pictures.file", "rendered.file"), "bl_run_python": ("look.pictures.file", "rendered.file"),
+    # 2026-12-28: these answered a path alone, so each picture took a second call to see (141 screenshots in recorded sessions).
+    "rbx_screenshot": ("file",), "rbx_batch": ("look.file",), "rbx_lighting_sweep": ("sheet.file",),
+    "uy_capture_camera": ("file",), "uy_capture_object": ("file",), "uy_capture_multiview": ("captures.file",),
+    "uy_capture_canvas": ("file",), "gd_viewport_capture": ("file",), "gd_game_capture": ("file", "sheet"),
+    "phaser_screenshot": ("file",), "playcanvas_screenshot": ("file",), "blockbench_screenshot": ("file",),
+    "df_look": ("file",), "runtime_capture": ("path",), "ui_scenario_capture": ("path",), "capture_sheet": ("file",),
+    "render_material_expression_preview": ("file",), "bl_capture_views": ("views.file",), "bl_material_preview_render": ("file",),
 }
 _IMAGE_MODE = contextvars.ContextVar("mif_image_mode", default=None)    # None: a handler called outside call_tool
 _IMAGE_DEFAULT_PX = 1024              # mif_media.image says why, and fits to these
@@ -16010,6 +16528,237 @@ def _bare_blender_op(name, registry):
     """Dispatch and picture conversion must agree on which tool an op name denotes."""
     return (name and name not in registry and name not in _UNLOADED and not name.startswith("bl_")
             and ("bl_" + name in registry or "bl_" + name in _UNLOADED))
+
+
+# THE LOOK-UPS, SENT SHORT (2026-12-27). Six measured builds that had only the typed tools spent half to three quarters of
+# what they read on find_tools, mif_help and bl_describe_op: every row said loaded false, needs blender, its pack, and the
+# required parameters twice; every parameter carried six nulls, both spellings and where they were read from; every refusal
+# came whole. The functions answer as before (a test, a batch and the other tools read them); this trims what goes out to
+# the model. bl_describe_op full=True sends its whole record.
+_LEAN_ROWS_WITH_PARAMS = 8
+_LEAN_REFUSALS, _LEAN_REFUSAL_CHARS = 10, 150
+_DESCRIBE_HEAVY = ("params", "toolKeys", "keysNote", "acceptedKeys", "paramsNote", "refusals", "refusalsFromHelpers",
+                   "refusalsUnreadable", "undoNote", "module", "handler", "guardLine", "endpoint", "elapsedMs")
+
+
+def _lean_describe(reply):
+    if not isinstance(reply.get("params"), list) or reply.get("ok") is not True:
+        return reply
+    params, batch_only, said = {}, [], {}
+    for row in reply["params"]:
+        if not isinstance(row, dict) or not isinstance(row.get("key"), str):
+            return reply
+        key = row.get("toolKey") if "toolKey" in row else row["key"]
+        if not key:
+            batch_only.append(row["key"])
+            continue
+        words = [str(row[k]) for k in ("type", "unit") if row.get(k)]
+        if row.get("required"):
+            words.append("REQUIRED")
+        if row.get("default") is not None:
+            words.append("default %s" % json.dumps(row["default"]))
+        meaning = " ".join(str(row.get("meaning") or "").split())
+        if meaning:
+            meaning, said[meaning] = ("as %s" % said[meaning] if meaning in said else meaning), said.get(meaning, key)
+        head = " ".join(words)
+        params.setdefault(key, " - ".join(p for p in (head, meaning) if p))
+    out = {k: v for k, v in reply.items() if k not in _DESCRIBE_HEAVY and v not in (None, [], {})}
+    out["params"] = params
+    if batch_only:
+        out["onlyThroughBatch"] = batch_only
+    told = [r for r in reply.get("refusals") or [] if isinstance(r, str)]
+    if told:
+        out["refusals"] = [r if len(r) <= _LEAN_REFUSAL_CHARS else r[:_LEAN_REFUSAL_CHARS].rsplit(" ", 1)[0] + " ..."
+                           for r in told[:_LEAN_REFUSALS]]
+    cut = len(told) > _LEAN_REFUSALS or any(len(r) > _LEAN_REFUSAL_CHARS for r in told)
+    out["short"] = "full=True for every refusal whole and the add-on's own spelling" if cut else "full=True for the whole record"
+    return out
+
+
+def _lean_find(reply):
+    if isinstance(reply.get("searches"), dict):
+        return dict(reply, searches={q: _lean_find(r) for q, r in reply["searches"].items()})
+    rows = reply.get("results")
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) and r.get("name") for r in rows):
+        return reply
+    needs = {r.get("needs") for r in rows if "needs" in r}
+    out_rows = []
+    for i, r in enumerate(rows):
+        r = dict(r)
+        if r.get("loaded") is False:
+            r.pop("loaded")
+            r.pop("pack", None)
+        if len(needs) == 1:
+            r.pop("needs", None)
+        params, required = r.pop("params", None), r.pop("required", None)
+        if isinstance(params, list) and isinstance(required, list):
+            wanted = params if i < _LEAN_ROWS_WITH_PARAMS else [p for p in params if p in required]
+            line = ", ".join(p + "*" if p in required else p for p in wanted)
+            if len(wanted) < len(params):
+                line += (", " if line else "") + "+%d" % (len(params) - len(wanted))
+            r["params"] = line
+        elif required:
+            r["required"] = required
+        out_rows.append(r)
+    out = dict(reply, results=out_rows)
+    if len(needs) == 1:
+        out["needs"] = needs.pop()
+    if any(isinstance(r.get("params"), str) for r in out_rows):
+        out["paramsNote"] = "* is required; +N more are listed by mif_help"
+    return out
+
+
+def _lean_python(reply):
+    """A script's reply without its nulls, and the names it found from earlier calls said once: they came as a list and
+    again inside a 300-character warning, on nearly every call of a session that builds in steps."""
+    if reply.get("endpoint") != "run_python":
+        return reply
+    out = {k: v for k, v in reply.items() if v is not None and not (k == "stderr" and v == "")
+           and not (k == "namespace" and v == "shared")}
+    names = out.pop("namesFromEarlierCalls", None)
+    if names and "warning" in out:
+        out["warning"] = "read from earlier calls: %s" % ", ".join(str(n) for n in names[:20])
+    elif names:
+        out["namesFromEarlierCalls"] = names
+    return out
+
+
+def _lean_trace(reply, sent):
+    """Many rays without the points the caller just sent, and each actor's path said once under its label. 30 of 57 recorded
+    calls of 60 to 100 rays came back too large for the client to show (2026-12-28)."""
+    rows = reply.get("rays")
+    if not isinstance(rows, list) or not isinstance(sent, list) or len(rows) != len(sent) or len(rows) < 4:
+        return reply
+    if not all(isinstance(r, dict) and r.get("index") == i and isinstance(s, dict) for i, (r, s) in enumerate(zip(rows, sent))):
+        return reply
+
+    def point(v):
+        return [float(v.get(k, 0)) for k in "xyz"] if isinstance(v, dict) else [float(x) for x in v]
+
+    def short(v, digits):
+        return {k: short(x, digits) for k, x in v.items()} if isinstance(v, dict) else round(v, digits) if isinstance(v, float) else v
+
+    def as_sent(key):
+        return all(key in r and key in s and len(point(s[key])) == 3
+                   and max(abs(a - b) for a, b in zip(point(r[key]), point(s[key]))) < 1e-3 for r, s in zip(rows, sent))
+    gone = [k for k in ("start", "end") if as_sent(k)]
+    paths, twice = {}, set()
+    for r in rows:
+        for h in r.get("hits") or []:
+            label, path = h.get("label"), h.get("actorPath")
+            if label and path and paths.setdefault(label, path) != path:
+                twice.add(label)              # two actors of one label: their hits keep the path
+    paths = {k: v for k, v in paths.items() if k not in twice}
+    out = [{k: v for k, v in r.items() if k not in gone} for r in rows]
+    for r in out:
+        if isinstance(r.get("hits"), list):
+            r["hits"] = [{k: short(v, 4 if k == "normal" else 3) if k in ("impactPoint", "normal", "distance") else v
+                          for k, v in h.items() if k != "actorPath" or h.get("label") not in paths} for h in r["hits"]]
+    said = (["start and end are the ones sent, by index"] if len(gone) == 2 else ["%s is the one sent, by index" % g for g in gone])
+    said += ["actorPaths has each label's path"] if paths else []
+    said.append("points and distances to 0.001, normals to 0.0001; _compact: false sends it whole")
+    return dict(reply, rays=out, **({"actorPaths": paths} if paths else {}), raysNote="; ".join(said))
+
+
+_SECTION_PLAIN = {"collision": True, "castShadow": True, "rayTracing": True, "distanceFieldLighting": True, "forceOpaque": False}
+
+
+def _lean_mesh_materials(reply, args):
+    """A material edit answered each slot three times (before, changes, after), and each level's sections with five flags at
+    their defaults: 349 recorded edits, 2,127 characters each. The help promises the slot each section draws: that stays."""
+    if reply.get("error") or not isinstance(reply.get("after"), list) or not isinstance(reply.get("changes"), list) or not args.get("set"):
+        return reply
+    now = {"slot %s '%s' -> %s" % (r.get("index"), r.get("slot"), r.get("material")) for r in reply["after"] if isinstance(r, dict)}
+    if not all(isinstance(c, str) and c in now for c in reply["changes"]):
+        return reply                          # a change after does not show (a slot's name, a slot added) keeps its line
+    out = dict(reply, changes=len(reply["changes"]))
+    note = "changes counts the slots after shows as written"
+    slots = {r.get("index"): r.get("slot") for r in reply["after"] if isinstance(r, dict)}
+
+    def plain(rows):
+        return isinstance(rows, list) and rows and all(isinstance(s, dict) and dict(
+            _SECTION_PLAIN, index=i, materialIndex=s.get("materialIndex"), materialSlot=slots.get(s.get("materialIndex"))) == s
+            for i, s in enumerate(rows))
+    if isinstance(out.get("lods"), list) and any(isinstance(r, dict) and plain(r.get("sections")) for r in out["lods"]):
+        out["lods"] = [dict(r, sections=[s["materialIndex"] for s in r["sections"]]) if isinstance(r, dict) and plain(r.get("sections"))
+                       else r for r in out["lods"]]
+        note += "; sections as numbers are the slot index each section draws, its flags all at their defaults"
+    return dict(out, shortNote=note)
+
+
+def _lean_nodes(reply, args):
+    """A node list without its empty link lists, the graph's path once, and a function's C++ owner fields left to the call
+    that wants them. 99 recorded lists, 7,698 characters each on average."""
+    rows = reply.get("nodes")
+    if reply.get("error") or not isinstance(rows, list) or len(rows) < 3 or not all(isinstance(r, dict) for r in rows):
+        return reply
+    paths = [r.get("objectPath") for r in rows]
+    prefix = paths[0].rpartition(".")[0] + "." if isinstance(paths[0], str) and "." in paths[0] else ""
+    one = bool(prefix) and all(isinstance(p, str) and p.startswith(prefix) and "." not in p[len(prefix):] for p in paths)
+    out, cpp = [], False
+    for r in rows:
+        n = {}
+        for k, v in r.items():
+            if k == "objectPath" and one:
+                k, v = "objectName", v[len(prefix):]
+            elif k == "pins" and isinstance(v, list):
+                v = [{a: b for a, b in p.items() if not (a == "linkedTo" and b == [])} if isinstance(p, dict) else p for p in v]
+            elif k == "function" and isinstance(v, dict):
+                short = {a: b for a, b in v.items() if a not in ("ownerClassPath", "ownerIncludePath", "ownerCppName", "ownerNative")
+                         and b is not False}
+                cpp = cpp or short != v
+                v = short
+            n[k] = v
+        out.append(n)
+    said = ["a pin without linkedTo has no link"] + (["objectPath is objectPathPrefix + objectName"] if one else [])
+    said += ["_compact: false adds each function's C++ owner"] if cpp else []
+    return dict(reply, nodes=out, **({"objectPathPrefix": prefix} if one else {}), shortNote="; ".join(said))
+
+
+_FACTORIES = _re.compile(r"^\d+ factories accept '[^']*' \(([^)]*)\)")
+
+
+def _lean_import(reply):
+    """An import without the warning that only names the engine's own reimport factories beside the one that ran: nothing to
+    choose there, and it came 1,022 times in the recorded sessions. Two real rivals are still told."""
+    def keep(w):
+        m = _FACTORIES.match(w) if isinstance(w, str) else None
+        return not m or sum(not f.strip().startswith("Reimport") for f in m.group(1).split(",")) > 1
+
+    def without(row):
+        return dict(row, warnings=[w for w in row["warnings"] if keep(w)]) if isinstance(row, dict) \
+            and isinstance(row.get("warnings"), list) else row
+    out = without(reply)
+    if isinstance(out.get("results"), list):
+        out = dict(out, results=[without(r) for r in out["results"]])
+    return reply if out == reply else out
+
+
+def _lean_docs(name, arguments, blocks, fold=True):
+    tool, args = name, arguments
+    if name == "mif_call":
+        tool, args = arguments.get("tool"), arguments.get("args")
+    if isinstance(args, list):
+        return blocks
+    lean = {"find_tools": _lean_find, "bl_describe_op": _lean_describe, "describe_op": _lean_describe,
+            "run_python": _lean_python, "bl_run_python": _lean_python,
+            "import_asset": _lean_import, "trace": lambda r: _lean_trace(r, args.get("rays")), "edit_static_mesh_materials": lambda r: _lean_mesh_materials(r, args),
+            "list_nodes": lambda r: _lean_nodes(r, args)}.get(tool)
+    if tool in ("import_asset", "trace", "edit_static_mesh_materials", "list_nodes") and not (fold and isinstance(args, dict)):
+        return blocks
+    if lean is None or (isinstance(args, dict) and args.get("full")):
+        return blocks
+    first = next((b for b in blocks if getattr(b, "type", None) == "text"), None)
+    if first is None or first.text[:1] != "{":
+        return blocks
+    try:
+        reply = json.loads(first.text)
+        short = lean(reply)
+    except (ValueError, TypeError, KeyError):
+        return blocks
+    if short is reply:
+        return blocks
+    return [first.model_copy(update={"text": json.dumps(short)}) if b is first else b for b in blocks]
 
 
 def _with_pictures(name, arguments, blocks):
@@ -16068,7 +16817,7 @@ def _with_pictures(name, arguments, blocks):
                 notes.append("No room for a preview alongside the render metadata.")
         except (gif.Refusal, ValueError, OSError, zlib.error) as exc:
             notes.append(str(exc))
-    fetched = []
+    fetched, fit_began = [], time.perf_counter()
     for path in files[:_IMAGES_PER_CALL]:
         try:
             if os.environ.get("MIF_REMOTE_FILES") and not os.path.isfile(path):
@@ -16082,6 +16831,9 @@ def _with_pictures(name, arguments, blocks):
                 shown.append((path, image.fit_file(path, limits[0], limits[1])))
         except (gif.Refusal, ValueError, OSError, zlib.error) as exc:
             notes.append(str(exc))
+    if tool == "capture_camera" and shown and isinstance(reply.get("seconds"), dict):
+        # beside the plugin's own parts and not in its total: this server made the shown copy after the plugin had answered
+        reply["seconds"]["serverPicture"] = round(time.perf_counter() - fit_began, 3)
     if fetched:
         reply["fetchedFrom"] = {"host": fetched[0]["host"], "bytes": sum(f["bytes"] for f in fetched),
                                 "seconds": sum(f["seconds"] for f in fetched)}
@@ -16097,6 +16849,25 @@ def _with_pictures(name, arguments, blocks):
         if tool == "mif_view_image" and not shown:
             reply.update(ok=False, error=reply["imageNote"])
     return [first.model_copy(update={"text": json.dumps(reply)}) if b is first else b for b in blocks] + sent
+
+
+_IN_A_ROW = {"tool": None, "count": 0, "told": False}
+_NOT_MANY = frozenset({"find_tools", "mif_help", "describe_endpoint", "bl_describe_op", "bl_status", "ping", "mif_editor",
+                       "mif_enable_pack", "batch", "bl_batch", "uy_batch", "rbx_batch"})
+
+
+def _many_note(tool, args):
+    """Once a session, on the fifth call of one tool with nothing in between: that mif_call takes them as a list."""
+    st = _IN_A_ROW
+    if not isinstance(tool, str) or st["told"]:
+        return None
+    st["count"] = st["count"] + 1 if tool == st["tool"] and not isinstance(args, list) else 1
+    st["tool"] = tool
+    if st["count"] < 5 or tool in _NOT_MANY or tool in _OWN_OUTPUT or tool in _PICTURE_TOOLS or tool.endswith("_status"):
+        return None
+    st["told"] = True
+    return "%s was called %d times in a row. mif_call('%s', [{...}, {...}]) makes many calls of one tool in one." % (
+        tool, st["count"], tool)
 
 
 def _note_blocks(note):
@@ -16217,8 +16988,9 @@ def _picture_frame(path, folder=None):
 
 
 @mcp.tool()
-def mif_view_image(path: str, max_px: int = None, max_bytes: int = None) -> dict:
+def mif_view_image(path: str = None, max_px: int = None, max_bytes: int = None, file: str = None) -> dict:
     "Look at a PNG, BMP, JPG, GIF or WebP on disk: it comes back as an image block, scaled to max_px on its longest edge (default 1024, at most 1568) and max_bytes (default 512 KB). For a render a client cannot otherwise open: run_python's, a bl_render_animation frame, a baked map. A GIF or WebP shows its first frame, read with ffmpeg. Nothing changes."
+    path = file if path is None else path              # `file` was asked for in 2 of 24 measured builds, and refused
     if not isinstance(path, str) or not os.path.isfile(path):
         if isinstance(path, str) and path and os.environ.get("MIF_REMOTE_FILES") and _IMAGE_MODE.get() is True:
             # _with_pictures owns the copy until it has read the image bytes.
@@ -16871,12 +17643,12 @@ def _load_unity():
 
 
 def _load_web():
-    """The web and JS backends' packs: phaser, playcanvas, cocos, figma and construct, every tool held back
+    """The web and JS backends' packs: phaser, playcanvas, cocos, figma, construct and blockbench, every tool held back
     exactly as _load_unity holds Unity's: never at import, never on a default. Their tools reach each program's host
     through mif_web's loopback relay, started on a pack's first call.
 
     PREVIEWS (the owner, 2026-12-02: every new backend ships as one): a pack loads only when MIF_PREVIEW_BACKENDS names
-    it (phaser, playcanvas, cocos, figma, construct, comma separated), and leaves preview only when its live suites pass on every
+    it (phaser, playcanvas, cocos, figma, construct, blockbench, comma separated), and leaves preview only when its live suites pass on every
     version it claims."""
     try:
         from mif_web import tools as web_tools     # beside this file
@@ -16886,6 +17658,8 @@ def _load_web():
     if not named:
         return ("web backends: preview, not loaded (set MIF_PREVIEW_BACKENDS to any of %s to load them)"
                 % ",".join(sorted(web_tools.PACKS)))
+    from mif_web import figma_umg
+    figma_umg.UNREAL = _post
     chosen = {n: f for n, f in web_tools.TOOLS.items() if any(n in web_tools.PACKS[p]["tools"] for p in named)}
     packs = _packs()
     if not isinstance(packs, dict) or packs.get("__error__"):
@@ -17490,11 +18264,14 @@ async def mif_enable_pack(pack: str) -> dict:
 #                                progress notifications while it runs (a client that sent a progressToken sees them)
 #   _image  false                on a tool that shows a picture (_PICTURE_TOOLS): no image block, only the file's path.
 #                                'data' keeps bl_render_still's base64 in the text, as a client that reads the bytes wants
+#   _file   "meshes.json"        the whole result to a new file; the reply says its path and how many rows it holds
+#   _compact false               every row, number and digit written out; by default a list whose rows repeat the same fields
+#                                says them once beside it, as <list>EveryRow (mif_compact.py)
 # NOTHING IS ADDED TO ANY SCHEMA. Every always-loaded schema is paid for on every request, so
 # the keys are named once in mif_call's description and in full in mif_help('mif_call').
-# `ok` and `error` always survive _select and _omit: failure is the presence of `error` (instructions, rule 2).
+# `ok`, `error` and `editorTarget` always survive _select and _omit: failure is the presence of `error` (instructions, rule 2).
 # ---------------------------------------------------------------------------
-_RC_KEYS = ("_select", "_omit", "_page", "_pageField", "_cursor", "_wait", "_image")
+_RC_KEYS = ("_select", "_omit", "_page", "_pageField", "_cursor", "_wait", "_image", "_compact", "_file")
 _RC_ALWAYS = ("ok", "error", "editorTarget")
 _RC_PAGE_MAX = 1000
 _RC_WAIT_MAX = 600.0
@@ -17544,9 +18321,55 @@ def _rc_check(controls):
         wait = controls["_wait"]
         if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 < wait <= _RC_WAIT_MAX:
             return "_wait must be a number of seconds above 0 and at most %d" % int(_RC_WAIT_MAX)
+    if "_file" in controls:
+        if "_page" in controls or "_cursor" in controls:
+            return "_file writes the whole result, so it takes no _page or _cursor"
+        _path, why = _rc_file_path(controls["_file"])
+        if why:
+            return why
+    if "_compact" in controls and not isinstance(controls["_compact"], bool):
+        return "_compact is false (every row written out in full) or true (the default)"
     if "_image" in controls and controls["_image"] not in (True, False, "data"):
         return "_image is false (no image block) or 'data' (base64 in the text); leave it out for an image block"
     return None
+
+
+def _rc_file_path(value):
+    """(absolute path, why not). A bare name goes to the person's work folder, else to MifBridge's folder in the temp folder."""
+    if not isinstance(value, str) or not value.strip().lower().endswith(".json"):
+        return None, "_file is the .json file to write the result to, e.g. \"meshes.json\""
+    path = os.path.expanduser(value.strip())
+    if not os.path.dirname(path):
+        path = os.path.join(_WRITE_ROOTS.work_folder() or os.path.join(tempfile.gettempdir(), "MifBridge"), path)
+    elif not os.path.isabs(path):
+        return None, "_file is an absolute path or a bare file name, not %r" % value
+    refused = _write_root_refusal(path)
+    if refused:
+        return None, "_file: %s" % refused.get("error")
+    if os.path.exists(path):
+        return None, "_file: %s exists already and is not written over - give a new name" % path
+    return os.path.abspath(path), None
+
+
+def _rc_to_file(result, controls):
+    """The result written to _file, and what stays in the conversation: ok, the file, each list's length, the short fields. A
+    refusal is not written: it is answered whole, where it is read."""
+    if result.get("error") or result.get("ok") is False:
+        return result
+    path, why = _rc_file_path(controls["_file"])
+    if why:                                         # it was free before the call; the answer must not be lost with it
+        return dict(result, fileError=why)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "x", encoding="utf-8") as fh:
+            json.dump(result, fh, ensure_ascii=False, indent=1)
+    except (OSError, TypeError, ValueError) as exc:
+        return dict(result, fileError="the result was not written to %s: %s" % (path, exc))
+    out = {k: v for k, v in result.items() if k in _RC_ALWAYS or not isinstance(v, (dict, list)) and not (isinstance(v, str) and len(v) > 400)}
+    out["file"] = {"path": path, "bytes": os.path.getsize(path),
+                   "holds": {k: ("%d rows" if isinstance(v, list) else "%d fields") % len(v)
+                             for k, v in result.items() if isinstance(v, (dict, list)) and k not in _RC_ALWAYS}}
+    return out
 
 
 def _rc_tree(paths):
@@ -17784,7 +18607,8 @@ async def _rc_run(name, controls, call_once, ctx):
         return result
     if "_page" in controls:
         result = _rc_paginate(name, result, controls)
-    return _rc_fields(result, controls)
+    result = _rc_fields(result, controls)
+    return _rc_to_file(result, controls) if "_file" in controls else result
 
 
 def _resolve_call_name(name, registry):
@@ -17803,7 +18627,7 @@ def _can_pin_editor(name, args):
     registry = _sdk.registry(mcp) or {}
     name, _ = _resolve_call_name(name, registry)
     if name in _TOOL_NEEDS_EITHER:
-        return str((args or {}).get("app") or "").strip().lower() == "unreal"
+        return all(str((a or {}).get("app") or "").strip().lower() == "unreal" for a in (args if isinstance(args, list) else [args]))
     if name not in registry and name not in _UNLOADED and name not in _GEN_HIDDEN and name not in _EXT_TOOL_FNS:
         # A newer editor may register an endpoint this server does not yet know.
         return not name.startswith("bl_")
@@ -17828,8 +18652,8 @@ def _call_editor(port):
 
 
 @mcp.tool()
-async def mif_call(tool: str, args: dict[str, Any] | None = None, port: int = None) -> Any:
-    "Call any tool by name, loaded or not, with its own args; port pins one Unreal call. args is an object of the tool's parameters. Any call also takes _select/_omit (paths), _page (n, then _cursor) and _wait (seconds, on a job-status tool): mif_help('mif_call')."
+async def mif_call(tool: str, args: dict[str, Any] | list[dict] | None = None, port: int = None) -> Any:
+    "Call any tool by name, loaded or not, with its own args; port pins one Unreal call. args is an object of the tool's parameters; a list of them makes one call each. Any call also takes _select/_omit (paths), _page (n, then _cursor) and _wait (seconds, on a job-status tool): mif_help('mif_call')."
     if port is None:
         return await _dispatch_mif_call(tool, args)
     if (tool or "").strip() == "mif_editor":
@@ -17851,7 +18675,52 @@ async def mif_call(tool: str, args: dict[str, Any] | None = None, port: int = No
         _PINNED_EDITOR.reset(token)
 
 
+# ONE TOOL FOR MANY THINGS (2026-12-28, counted over 7,885 real calls). The same tool was called again and again with nothing in
+# between: 307 material instances, 298 slot assignments, 157 collisions, 121 section flags - each a call to write and a reply to
+# keep. batch and bl_batch reach the plugin's and the add-on's own ops; a list as mif_call's args reaches every tool, the
+# composed ones too, and each item passes the same checks as a call of its own.
+_MANY_MAX = 200
+
+
+def _failed_reply(r):
+    return isinstance(r, dict) and (bool(r.get("error")) or r.get("ok") is False)
+
+
+async def _dispatch_many(tool, items):
+    if not items or len(items) > _MANY_MAX or not all(isinstance(a, dict) for a in items):
+        return {"ok": False, "tool": tool, "sent": False,
+                "error": "args as a list takes 1 to %d objects, each the arguments of one call. Nothing was called." % _MANY_MAX}
+    rows, bad, in_a_row = [], [], 0
+    for i, item in enumerate(items):
+        try:
+            r = await _dispatch_mif_call(tool, dict(item))
+        except Exception as exc:  # noqa: BLE001 - one item's failure is its row, never the loss of the rows before it
+            r = {"ok": False, "error": str(exc) or type(exc).__name__}
+        r = dict(r) if isinstance(r, dict) else {"result": r}
+        r.pop("mifCall", None)
+        if _failed_reply(r):
+            bad.append(i)
+            in_a_row += 1
+            r["args"] = item
+        else:
+            in_a_row = 0
+        rows.append(dict({"index": i}, **{k: v for k, v in r.items() if k != "index"}))
+        # a wrong name or a closed editor fails every item alike: said once, not two hundred times
+        if in_a_row and (i == 0 or in_a_row == 3):
+            break
+    out = {"ok": not bad, "tool": tool, "calls": len(rows), "failed": len(bad), "results": rows}
+    if bad:
+        out["error"] = "%d of %d calls failed, at index %s: %s" % (
+            len(bad), len(rows), ", ".join(map(str, bad[:20])), str(rows[bad[0]].get("error") or "ok is false")[:300])
+    if len(rows) < len(items):
+        out["notRun"] = len(items) - len(rows)
+        out["error"] += " Stopped there: %d not run." % out["notRun"]
+    return out
+
+
 async def _dispatch_mif_call(tool, args):
+    if isinstance(args, list):
+        return await _dispatch_many(tool, args)
     # THE FIX THAT DOES NOT DEPEND ON THE CLIENT. mif_enable_pack registers a pack server-side and asks
     # the client to re-read its tool list; the handshake now admits the list can change, but whether a
     # given client re-reads it is the client's business, and a user measured Claude and Codex
@@ -17923,6 +18792,7 @@ async def _dispatch_mif_call(tool, args):
     if "_cursor" in controls:
         return _first_call_note(_rc_cursor(name, controls), name, registered_now)
     # A DEPRECATED SPELLING (_PARAM_ALIASES) is renamed in both modes: a documented name, not a guess
+    args = _join_searches(name, _take_run_python_fresh(name, args))
     args, deprecated, both = _deprecated_renames(name, args)
     renamed = {}                                     # the guesses mapped below; deprecatedParams reports the above
     # a cross-tool spelling (_SPELLING_PAIRS) is not deprecated: it is reported with the other renames, in argsRenamed
@@ -18197,6 +19067,7 @@ _BRIEF_VALUES = {
                                          "curved_stairs | revolve | swept | cube_grid",
     ("edit_anim_curves", "op"): "rename | duplicate | scale | setInfo",
     ("edit_anim_curves", "type"): "float | transform",
+    ("mif_editor", "action"): "setup | start | stop | restart | build | list | crashes | state | install | discover | use",
     ("mif_editor", "static_analyzer"): "VisualCpp | Clang | PVSStudio",
     ("modify_actor_layers", "operation"): "add | remove | create | delete | select",
     ("play_camera_shake", "mode"): "player | world | source",
@@ -18215,7 +19086,7 @@ _BRIEF_NOTES = {
     "audit_niagara_systems": ["rules only with validate=True."],
     "bl_image_stats": ["base_color only with role=roughness."],
     "delete_material_expression": ["parameters, statistics and timeout_seconds only with unused=True."],
-    "mif_editor": ["static_analyzer only with action=build."],
+    "mif_editor": ["static_analyzer only with action=build.", "dry_run only with action=setup."],
     "mif_run": ["commandlet_options only with action=commandlet."],
     "play_camera_shake": ["component only with mode=source. epicenter, outer_radius, inner_radius, falloff and "
                           "orient_towards_epicenter only with mode=world. user_play_space_rot only with "
@@ -18369,8 +19240,8 @@ def _core_guide(backend):
 
 
 @mcp.tool()
-def mif_help(tool: str = "", brief: bool = False) -> dict:
-    "brief=true answers a tool's CALL SHAPE in about a thousand characters - each parameter's type and default, its lead sentence and the rules that name it - which is what a first call needs; without it, the FULL documentation for a MifBridge tool, or a tool pack's rules - the traps, engine citations and failure modes left out of the one-line tool descriptions. Call it when a description does not tell you enough to call a tool, before a destructive or engine-level operation you have not done before, or after a refusal you do not understand: several endpoints guard engine asserts that would terminate the editor, and the reason lives here rather than in the one-line summary. A tool's answer also carries every pack rule that names it; pass a pack name (mif_list_packs lists them) for all of that pack's rules. A template's name - environment - gives the questions and plan its mif-new-<name> prompt gives, for a client that shows no prompts. A skill's name - mifbridge-hazards, mifbridge-driving - gives that skill's text: what can take the editor down and how to verify a result, worth reading before the first call. Pass no argument to list every tool that has extended help. For an endpoint's real accepted parameters as the LIVE editor sees them, use describe_endpoint instead - that reads the running plugin and is the authority when this server and the plugin disagree."
+def mif_help(tool: str | list[str] = "", brief: bool = False) -> dict:
+    "tool takes several names at once, as a list or with commas between. brief=true answers a tool's CALL SHAPE in about a thousand characters - each parameter's type and default, its lead sentence and the rules that name it - which is what a first call needs; without it, the FULL documentation for a MifBridge tool, or a tool pack's rules - the traps, engine citations and failure modes left out of the one-line tool descriptions. Call it when a description does not tell you enough to call a tool, before a destructive or engine-level operation you have not done before, or after a refusal you do not understand: several endpoints guard engine asserts that would terminate the editor, and the reason lives here rather than in the one-line summary. A tool's answer also carries every pack rule that names it; pass a pack name (mif_list_packs lists them) for all of that pack's rules. A template's name - environment - gives the questions and plan its mif-new-<name> prompt gives, for a client that shows no prompts. A skill's name - mifbridge-hazards, mifbridge-driving - gives that skill's text: what can take the editor down and how to verify a result, worth reading before the first call. Pass no argument to list every tool that has extended help. For an endpoint's real accepted parameters as the LIVE editor sees them, use describe_endpoint instead - that reads the running plugin and is the authority when this server and the plugin disagree."
     store = _tool_help()
     if store.get("__error__"):
         return {"error": "tool help unavailable: %s" % store["__error__"],
@@ -18383,6 +19254,8 @@ def mif_help(tool: str = "", brief: bool = False) -> dict:
                 "note": "Pass 'core' for starter calls, 'core blender' for another backend, or 'core_rules' for the "
                         "core pack's rules. Pass a tool for full documentation, a template for its questions, "
                         "or a skill for its text."}
+    if isinstance(tool, list):
+        tool = ",".join(str(t) for t in tool)
     name = tool.strip()
     if "," in name:
         names = list(dict.fromkeys(part.strip() for part in name.split(",") if part.strip()))

@@ -234,11 +234,35 @@ def status(rid, include=False):
 # kit local validation - The add-on validates parameters here and raises its own operation errors.
 def answer_status(params):
     """request_status as the socket thread answers it (server._handle_client), so it is read while the main thread is
-    still inside the call it asks about. ops_scene.op_request_status is the op-table entry. Changes nothing."""
+    still inside the call it asks about. ops_scene.op_request_status is the op-table entry. Changes nothing, unless cancel is
+    true and the call is a script still running: that one is stopped."""
     from .ops_common import reject_unknown, take_bool
-    reject_unknown(params, {"requestId", "includeResult"}, "request_status",
+    reject_unknown(params, {"requestId", "includeResult", "cancel"}, "request_status",
                    {"id": "spell it requestId", "rid": "spell it requestId"})
-    return status_for(params.get("requestId"), take_bool(params, "includeResult", default=False))
+    cancel = take_bool(params, "cancel", default=False)
+    out = status_for(params.get("requestId"), take_bool(params, "includeResult", default=False))
+    return cancel_script(out) if cancel else out
+
+
+SCRIPT_STOP = [None]        # run_python's stop function while a script runs, else None (ops_scene._Watchdog)
+
+
+def cancel_script(out):
+    """Stop the running script a status answer is about. Asked for by a person's assistant that no longer wants the result: a
+    measured build waited six minutes on a bake it had given up, and looked three times for a way to end it (2026-12-27)."""
+    stop = SCRIPT_STOP[0]
+    if out.get("state") != "running":
+        out["cancelled"] = False
+        out["cancelNote"] = "nothing to stop: the call is not running."
+    elif out.get("requestEndpoint") != "run_python" or stop is None:
+        out["cancelled"] = False
+        out["cancelNote"] = ("only a run_python script can be stopped this way, and %s is not one at this moment. A job of "
+                             "bl_bake_texture_set or bl_render_still background has its own cancel." % out.get("requestEndpoint"))
+    else:
+        out["cancelled"] = bool(stop())
+        out["cancelNote"] = ("the script stops at its next line of Python: a bake, a render or a modifier that is being worked out "
+                             "now ends first. What it changed stays changed; its own reply will say cancelled.")
+    return out
 
 
 def status_for(rid, include=False):

@@ -8,7 +8,7 @@ turned into tools:
 - rbx_remote_fuzz: every remote fired from a client with forged arguments, the server's state compared around each.
 - rbx_module_values and rbx_odds_check: a ModuleScript's returned table, and a roll function sampled against the odds
   the game shows, both through the plugin's module_require op (edit mode, a fresh clone, nothing runs a server).
-- rbx_script_scaffold's kinds save, action, prompt_once, economy and analytics (templates()).
+- rbx_script_scaffold's fixed template kinds (templates() and TEMPLATE_KINDS).
 - rbx_save_audit and rbx_analytics_audit: static checks of a game's scripts (save_audit.py, analytics_audit.py),
   from the open Studio or, with no Studio, from a saved place or a folder.
 - rbx_place_manifest: one canonical hash of a saved place file and the diff of two (place_manifest.py), read with
@@ -379,6 +379,33 @@ def play_restart(probe_kwargs, restart):
     return out
 
 
+def _runner_silence(r, got, seconds, settle):
+    """(runner, why): how far the census and self-test runner came when it never printed that it was done. It prints a
+    start line, and the play server lists what its MifScratch holds (plugin 0.17.26), so a runner the test copy left out,
+    one that never printed and one the session cut off are three different answers."""
+    copied = r.get("scratchCopied")
+    # an empty Luau table comes back as {} or []: both say the folder held nothing beside the probe
+    names = ([x.get("name") for x in copied if isinstance(x, dict)] if isinstance(copied, list)
+             else [] if copied == {} else None)
+    start = (got.get("start") or [None])[-1]
+    runner = {"inPlayServer": None if names is None else RUNNER in names, "started": isinstance(start, dict),
+              "start": start, "scratchCopied": names}
+    if runner["started"]:
+        return runner, ("the runner started but did not finish: the session ended after %g s, with %s of %s players in when "
+                        "it started. It waits up to 30 s for players, so raise seconds" % (
+                            seconds + settle, start.get("players"), start.get("want")))
+    if not r.get("ok") and names is None:
+        return runner, "the runner printed nothing back: the play probe itself brought no answer"
+    if names is None:
+        return runner, ("the runner printed nothing back, and the play server did not say whether it held the runner (a "
+                        "MifBridge plugin before 0.17.26, or a result read back from a log)")
+    if not runner["inPlayServer"]:
+        return runner, ("the runner was not in the play server: the copy of the place this test ran left it out. Its "
+                        "MifScratch held %s. Run it again; nothing was measured" % (", ".join(map(str, names)) or "nothing"))
+    return runner, ("the runner was in the play server but printed nothing: its script did not run, or the session ended "
+                    "within its first second")
+
+
 def play_with_logic(probe_kwargs, fault_store=None, seed=None, census=None, self_test=None):
     """rbx_play_probe with the stand-in, the census and the self-tests staged under Workspace.MifScratch for one run."""
     T = _T()
@@ -450,7 +477,8 @@ def play_with_logic(probe_kwargs, fault_store=None, seed=None, census=None, self
     if not r.get("ok"):
         problems.append("the play probe failed: %s" % r.get("error"))
     if "done" not in got:
-        problems.append("the runner printed nothing back (its script did not run, or the session ended first)")
+        out["runner"], why = _runner_silence(r, got, seconds, settle)
+        problems.append(why)
     if cen:
         rep = census_report(got.get("census") or [])
         out["census"] = rep
@@ -492,7 +520,7 @@ def play_with_logic(probe_kwargs, fault_store=None, seed=None, census=None, self
         res = {}
         printed = marked(r, TEST_MARK)
         for t in tests:
-            # each template of that name prints under <name>.<kind>: save, action, prompt_once, economy
+            # Each template of that name prints under <name>.<kind>.
             mine = {tag: v[-1] for tag, v in printed.items() if tag.split(".")[0] == t and v}
             res[t] = mine or None
             if not mine:
@@ -659,26 +687,35 @@ def _race_verdict(got, cfg):
 
 
 # ---------------------------------------------------------------- module_require: rbx_module_values, rbx_odds_check
+def _module_gate(parts, setup=False):
+    T = _T()
+    # require() runs the module's top level, and every function call runs its body, as the plugin: with the plugin's
+    # identity, able to write anywhere in the place, Studio's settings or the live game's data. So it is code, not a read
+    # (found 2026-11-22: read and scratch mode let any ModuleScript run, two allowed calls past every rule of the gate).
+    # It runs in full mode, or in scratch mode on MifBridge's own scratch place, where all of the place is scratch.
+    ping = T._rbx("ping", nonce="run_setup_script" if setup else "module_require", timeout=15)
+    if not ping.get("ok"):
+        return None, ping
+    mode = ping.get("mode")
+    if not (mode == "full" or (mode == "scratch" and ping.get("placeName") == SCRATCH_PLACE)):
+        action = ("running a setup script on %s runs code" if setup else
+                  "requiring %s runs its code (its top level, and any function called)") % V.join_path(parts)
+        return None, _no("%s with the plugin's identity, which can write anywhere: it runs only in full mode, or in "
+                         "scratch mode on MifBridge's own scratch place, and the panel is in %s mode%s: nothing was run"
+                         % (action, mode, "" if mode == "read" else " on %s" % ping.get("placeName")),
+                         refusedRule="read-mode" if mode == "read" else "full-mode", mode=mode,
+                         unlock="Raise the mode to full in the MifBridge panel.")
+    return ping, None
+
+
 def _module_require(target, call=None, timeout=30, spec=False, name_filter=None):
     T = _T()
     parts, err = T._target(target)
     if err:
         return None, err
-    # require() runs the module's top level, and every function call runs its body, as the plugin: with the plugin's
-    # identity, able to write anywhere in the place, Studio's settings or the live game's data. So it is code, not a read
-    # (found 2026-11-22: read and scratch mode let any ModuleScript run, two allowed calls past every rule of the gate).
-    # It runs in full mode, or in scratch mode on MifBridge's own scratch place, where all of the place is scratch.
-    ping = T._rbx("ping", nonce="module_require", timeout=15)
-    if not ping.get("ok"):
-        return None, ping
-    mode = ping.get("mode")
-    if not (mode == "full" or (mode == "scratch" and ping.get("placeName") == SCRATCH_PLACE)):
-        return None, _no("requiring %s runs its code (its top level, and any function called) with the plugin's identity, "
-                         "which can write anywhere: it runs only in full mode, or in scratch mode on MifBridge's own "
-                         "scratch place, and the panel is in %s mode%s: nothing was run"
-                         % (V.join_path(parts), mode, "" if mode == "read" else " on %s" % ping.get("placeName")),
-                         refusedRule="read-mode" if mode == "read" else "full-mode", mode=mode,
-                         unlock="Raise the mode to full in the MifBridge panel.")
+    ping, err = _module_gate(parts)
+    if err:
+        return None, err
     args = {"path": parts}
     if spec:
         # An older copy can have the same release number and silently ignore spec. Check the capability too.
@@ -700,6 +737,136 @@ def _module_require(target, call=None, timeout=30, spec=False, name_filter=None)
     if not r.get("ok") and "module_require" in str(r.get("error") or "") and "unknown" in str(r.get("error") or "").lower():
         r = dict(r, error="%s: the module_require op is in plugin 0.17.5 and later; install it and restart Studio" % r.get("error"))
     return parts, r
+
+
+_SETUP_OUTPUT = 100
+_SETUP_DIFF = 200
+
+
+def _setup_result(r):
+    """Check the plugin's evidence and convert its paths and property values as rbx_get_props does."""
+    if not isinstance(r, dict):
+        return {"ok": False, "outcomeUnknown": True,
+                "error": "no setup report came back. Inspect the model before trying again"}
+    if r.get("ok") is False and r.get("ran") is not True:
+        return r
+    diff = r.get("diff")
+    output = r.get("output")
+    counts = diff.get("counts") if isinstance(diff, dict) else None
+    if (type(r.get("ok")) is not bool or r.get("ran") is not True
+            or not isinstance(output, list) or type(r.get("outputCount")) is not int
+            or r["outputCount"] < len(output) or type(r.get("outputTruncated")) is not bool
+            or not isinstance(counts, dict) or type(diff.get("truncated")) is not bool
+            or type(r.get("prefixLines")) is not int or r["prefixLines"] < 0
+            or type(r.get("wrappedLine")) is not int or r["wrappedLine"] < 0
+            or type(r.get("instancesBefore")) is not int or r["instancesBefore"] < 1
+            or type(r.get("instancesAfter")) is not int or r["instancesAfter"] < 0
+            or not isinstance(r.get("cannotSee"), list) or not r["cannotSee"]
+            or any(type(r.get(k)) is not bool for k in ("yielded", "timedOut", "recorded", "selectionRestored",
+                                                        "moduleRemoved"))):
+        return dict(r, ok=False, error=str(r.get("error") or "") +
+                    " Incomplete setup report. Inspect the model and install the current plugin.")
+    r["line"] = max(0, r["wrappedLine"] - r["prefixLines"])
+    if r["wrappedLine"] and isinstance(r.get("error"), str):
+        r["error"] = r["error"].replace("setup:%d:" % r["wrappedLine"], "setup:%d:" % r["line"], 1)
+    if any(not isinstance(x, dict) or x.get("kind") not in ("print", "warn")
+           or not isinstance(x.get("message"), str) for x in output):
+        return dict(r, ok=False, error="invalid setup output. Check Studio Output and update the plugin")
+    r["output"] = output[:_SETUP_OUTPUT]
+    r["outputTruncated"] = r["outputTruncated"] or r["outputCount"] > len(r["output"])
+    for row in r["output"]:
+        raw = row["message"].encode("utf-8")
+        if len(raw) > 2048:
+            row["message"] = raw[:2048].decode("utf-8", errors="ignore")
+            r["outputTruncated"] = True
+    for key in ("changed", "added", "removed"):
+        rows = diff.get(key)
+        if not isinstance(rows, list) or type(counts.get(key)) is not int or counts[key] < len(rows):
+            return dict(r, ok=False, error="incomplete setup diff. Read the model before running another script")
+        diff[key] = rows[:_SETUP_DIFF]
+        diff["truncated"] = diff["truncated"] or counts[key] > len(diff[key])
+        for i, row in enumerate(diff[key]):
+            if key == "changed":
+                if (not isinstance(row, dict) or not isinstance(row.get("property"), str) or not row["property"]
+                        or "before" not in row or "after" not in row):
+                    return dict(r, ok=False, error="incomplete property change. Inspect the model in Studio")
+                path = row.get("path")
+            else:
+                path = row
+            if not isinstance(path, list) or not path or not all(isinstance(p, str) for p in path):
+                return dict(r, ok=False, error="missing path in the setup diff. Inspect the model in Studio")
+            if key == "changed":
+                diff[key][i] = dict(row, path=V.join_path(path), before=V.decode(row["before"]),
+                                    after=V.decode(row["after"]))
+            else:
+                diff[key][i] = V.join_path(path)
+    if r["instancesBefore"] + counts["added"] - counts["removed"] != r["instancesAfter"]:
+        return dict(r, ok=False, error="the setup diff disagrees with the instance counts. Inspect the model in Studio")
+    if (not r["recorded"] or not r["selectionRestored"] or not r["moduleRemoved"] or r["yielded"]
+            or r["timedOut"] or r.get("error") or not r["ok"]):
+        r.update(ok=False, error=r.get("error") or
+                 "setup did not finish cleanly. Inspect the model, Selection and undo history")
+    return r
+
+
+@_tool
+def rbx_run_setup_script(target: str | list[str], file: str = None, source: str = None, timeout: float = 10,
+                         confirm: bool = False) -> dict:
+    """Roblox Studio runs a Command Bar setup script in edit mode with the target selected and reports output, errors and model changes. Give target as a path and exactly one of file (UTF-8) or source (Luau text). Leave confirm false to preview the target, byte size, sha256 and line count. Set confirm true only for trusted code. timeout is 1-60 seconds, default 10. This tool has not been tested in live Studio.
+
+The script runs with the plugin's identity in full mode or in scratch mode on the bridge's own scratch place. Stop play and close any undo group first. The temporary ModuleScript stays outside the place. The bridge restores Selection and reports recorded, selectionRestored and moduleRemoved. A script error can leave partial changes in the single undo recording. A yield stops the script. A non-yielding loop cannot be interrupted by another Luau task, so an overrun can only be reported once control returns.
+
+Output keeps up to 100 direct print or warn calls, each up to 2048 bytes. The error line excludes prefixLines and is zero when unavailable. The diff compares the target and descendants by identity, with up to 200 changed properties or attributes, 200 added paths and 200 removed paths. Counts include omitted rows. Check diff.truncated, outputTruncated, unread and cannotSee for limits.
+
+Example call rbx_run_setup_script(target='Workspace.Model', file='setup.luau', timeout=5, confirm=True)."""
+    T = _T()
+    parts, err = T._target(target)
+    if err:
+        return err
+    if (file is None) == (source is None):
+        return _no("give exactly one of file (a UTF-8 script) or source (Luau text)")
+    if type(timeout) not in (int, float) or not 1 <= timeout <= 60:
+        return _no("give timeout in seconds from 1 to 60")
+    if not isinstance(confirm, bool):
+        return _no("give confirm as true to run or false to preview")
+    if file is not None:
+        if not isinstance(file, str) or not os.path.isfile(file):
+            return _no("cannot read the script file %r. Give the path to an existing UTF-8 file" % file)
+        try:
+            with open(file, "rb") as fh:
+                source = fh.read().decode("utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            return _no("cannot read %s (%s). Check permissions and save it as UTF-8" % (file, exc))
+    if not isinstance(source, str) or not source.strip() or "\x00" in source:
+        return _no("give non-empty Luau text without null bytes")
+    info = {"target": V.join_path(parts), "size": len(source.encode("utf-8")), "sha256": T._sha(source),
+            "lines": len(source.splitlines())}
+    if not confirm:
+        return _no("review the script and target, then pass confirm=true to run with the plugin's identity",
+                   refusedRule="confirm", **info)
+    ping, err = _module_gate(parts, setup=True)
+    if err:
+        return err
+    have, older, bad = T._plugin_older((0, 17, 25), {"plugin": ping})
+    if bad:
+        return bad
+    if older is not False or ping.get("setupScript") is not True:
+        return _no("this Studio's plugin (%s) lacks setup script support. Install the current plugin and restart Studio"
+                   % have, refusedRule="plugin-version", plugin=have, steps=[T.PLUGIN_RESTART_STEP])
+    if ping.get("isEdit") is not True or ping.get("undoGroupOpen"):
+        return _no("stop play and finish any open undo group before running the setup script", refusedRule="setup-edit")
+    from mif_roblox import domain_analysis as A
+    cat, err = T._catalog()
+    if err:
+        return err
+    # The plugin holds instance identities, so a rename or move can be read alongside the tree diff's properties.
+    props = {cls: A._studio_props(cat, cls, skip=("Source",)) for cls in cat.classes}
+    r = T._rbx("run_setup_script", timeout=timeout + 30, callTimeout=timeout, target=parts, source=source,
+               confirm=True, propsByClass=props, outputLimit=_SETUP_OUTPUT, diffLimit=_SETUP_DIFF)
+    if isinstance(r, dict) and r.get("refusedRule") == "unknown-op":
+        return dict(r, ok=False, error="this plugin lacks run_setup_script. Install the current plugin and restart Studio",
+                    steps=[T.PLUGIN_RESTART_STEP])
+    return dict(_setup_result(r), **info)
 
 
 def _spec_result(r, name_filter=None):
@@ -746,7 +913,7 @@ def rbx_module_values(target: Any, timeout: float = 10, spec: bool = False, name
     return out
 
 
-def _audit_sources(root, file, folder, max_scripts):
+def _audit_sources(root, file, folder, max_scripts, blob=None):
     """The scripts a static audit reads: ((sources, origin, truncated, {file | folder | root: ...}), None), or
     (None, refusal). From the connected Studio (script_scan under root), a saved place (file: .rbxlx or binary .rbxl)
     or a folder of .lua/.luau files - the last two need no Studio."""
@@ -756,13 +923,13 @@ def _audit_sources(root, file, folder, max_scripts):
     if file is not None and folder is not None:
         return None, _no("give file or folder, not both")
     if file is not None:
-        if not isinstance(file, str) or not os.path.isfile(file):
+        if not isinstance(file, str) or (blob is None and not os.path.isfile(file)):
             return None, _no("file is an existing place file (.rbxlx or .rbxl): %r" % (file,))
         ext = os.path.splitext(file)[1].lower()
         if ext not in (".rbxlx", ".rbxl"):
             return None, _no("file is a .rbxlx or .rbxl place (got %s)" % (ext or "no extension"))
         try:
-            sources, origin = SA.sources_from_file(file)
+            sources, origin = SA.sources_from_file(file, blob=blob)
         except Exception as exc:  # noqa: BLE001 - an unreadable place is named with its reason
             return None, _no("%s could not be read as a place: %s: %s" % (os.path.basename(file), type(exc).__name__, exc),
                              ran=True)
@@ -818,25 +985,57 @@ def rbx_analytics_audit(root: Any = "game", file: str = None, folder: str = None
     return out
 
 
+def _open_place_manifest(keep, wait_seconds, args):
+    """rbx_place_manifest of the place open in Studio: a copy through rbx_place_save_copy, then the file reader. The
+    copy's proving Folder is left out by the reader, so the hash is the place's own."""
+    import shutil
+    import tempfile
+    from mif_roblox import tools as T
+    folder = None
+    if keep is None:
+        folder = tempfile.mkdtemp(prefix="mif_open_place_")
+    path = os.path.join(folder, "open_place.rbxl") if folder else keep
+    try:
+        saved = T.rbx_place_save_copy(path, wait_seconds=wait_seconds, confirm=True)
+        said = {k: saved.get(k) for k in ("sourceSha256", "bytes", "nonceRemoved", "openedFile", "studioPid")
+                if saved.get(k) is not None}
+        if saved.get("ok") is not True:
+            return dict(saved, ok=False, step="save", error="the open place was not read: %s"
+                        % (saved.get("error") or "the copy was not proved"))
+        ans = rbx_place_manifest(path, **args)
+    finally:
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+    ans.update(openPlace=True, saved=said, file=None if folder else path)
+    return ans
+
+
 @_tool
-def rbx_place_manifest(file: str, against: str = None, services: list = None, out: str = None, must_match: bool = False,
-                       limit: int = 200) -> dict:
-    "Roblox: one canonical sha256 of a saved place, and with against the diff of two - did a rebuild make the same place, and what did a change touch, before a publish. Offline: file is a saved place (.rbxlx, or binary .rbxl), no Studio. Every instance is a row - path, className, each property the file stores as {t: type, v: value}, attributes, tags, a script's sha256, bytes and lines - hashed, and the rows are hashed in path order into sha256; services gives each top-level instance its own count and sha256. Left out, and named in leftOut with the reason: the referent ids a file gives its instances (a Ref property is kept as the path it points at), UniqueId, HistoryId, ScriptGuid, the bridge's own ServerStorage.MifBridgePort marker and the order a file lists children in - two saves of one place differ in those and hash equal. No default is filtered (defaults says why): a file stores every serialized property. A string or binary value over 160 bytes is its sha256 and length; attributes are decoded when they hold only strings, booleans and numbers, else given as a sha256 (attributesAs). services names the top-level instances to keep (['Workspace', 'ServerScriptService']); a name the file does not hold is refused. out writes the whole manifest as JSON (read back before the answer); the answer itself carries the first limit rows as path, className and sha256. against is the earlier place file or a manifest written by out: the answer's diff has same, counts, and added, removed and changed rows, each changed row naming its properties with was and now (Attributes, Tags, Source and ClassName among them); siblings of one path are matched equal rows first, and an added or removed subtree is one row with its descendants counted. A renamed instance reads as one removed and one added. must_match true fails the call (ok false) when the two differ - the gate for a build that should not have changed. A manifest carries its format and a diff across .rbxlx and .rbxl is refused: the two store values differently. A binary property this reader does not decode is never guessed: it is left out, named in undecoded, and complete is false. An empty or unreadable file, a place with no instance and an edited manifest fail. Read only apart from out."
+def rbx_place_manifest(file: str = None, against: str = None, services: list = None, out: str = None, must_match: bool = False,
+                       limit: int = 200, changed_only: bool = False, open_place: bool = False, wait_seconds: int = 300) -> dict:
+    "Roblox: one canonical sha256 of a saved place, and with against the diff of two - did a rebuild make the same place, and what did a change touch, before a publish. Offline: file is a saved place (.rbxlx, or binary .rbxl), no Studio. Every instance is a row - path, className, each property the file stores as {t: type, v: value}, attributes, tags, a script's sha256, bytes and lines - hashed, and the rows are hashed in path order into sha256; services gives each top-level instance its own count and sha256. Left out, and named in leftOut with the reason: the referent ids a file gives its instances (a Ref property is kept as the path it points at), UniqueId, HistoryId, ScriptGuid, the bridge's own ServerStorage.MifBridgePort marker and the order a file lists children in - two saves of one place differ in those and hash equal. A file stores every serialized property, and all are kept; changed_only true leaves out each one equal to a new instance's of its class (a new Part lists none; one with no known default is kept and counted in withoutDefault), hashes what is left and adds properties to each answered row, so its sha256 is another than the full form's and against is filtered the same way. A string or binary value over 160 bytes is its sha256 and length; attributes are decoded when they hold only strings, booleans and numbers, else given as a sha256 (attributesAs). services names the top-level instances to keep (['Workspace', 'ServerScriptService']); a name the file does not hold is refused. out writes the whole manifest as JSON (read back before the answer); the answer itself carries the first limit rows as path, className and sha256. against is the earlier place file or a manifest written by out: the answer's diff has same, counts, and added, removed and changed rows, each changed row naming its properties with was and now (Attributes, Tags, Source and ClassName among them); siblings of one path are matched equal rows first, and an added or removed subtree is one row with its descendants counted. A renamed instance reads as one removed and one added. must_match true fails the call (ok false) when the two differ - the gate for a build that should not have changed. A manifest carries its format and a diff across .rbxlx and .rbxl is refused: the two store values differently. A binary property this reader does not decode is never guessed: it is left out, named in undecoded, and complete is false. An empty or unreadable file, a place with no instance and an edited manifest fail. open_place true reads the place open in Studio instead of a saved file, unsaved changes included: rbx_place_save_copy waits up to wait_seconds for Studio's own Auto Recovery save (that needs a connected Studio, and puts one empty Folder into the place and takes it out again), and the copy is read as a binary .rbxl, so against is a binary .rbxl or its manifest; file is then a new .rbxl path to keep the copy at, or left out to drop it. Read only apart from out and that copy."
+    from mif_roblox import place_defaults as PD
     from mif_roblox import place_manifest as PM
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 5000:
         return _no("limit is 1-5000")
     if not isinstance(must_match, bool):
         return _no("must_match is true or false")
+    if not isinstance(changed_only, bool):
+        return _no("changed_only is true or false")
     if must_match and against is None:
         return _no("must_match needs against: the earlier place file or manifest to match")
     if services is not None and (not isinstance(services, list) or not services
                                  or not all(isinstance(s, str) and s for s in services)):
         return _no("services is a list of top-level instance names, such as ['Workspace', 'ServerScriptService']")
-    if not isinstance(file, str) or not os.path.isfile(file):
-        return _no("file is an existing place file (.rbxlx or .rbxl): %r" % (file,))
-    ext = os.path.splitext(file)[1].lower()
-    if ext not in (".rbxlx", ".rbxl"):
-        return _no("file is a .rbxlx or .rbxl place (got %s)" % (ext or "no extension"))
+    if not isinstance(open_place, bool):
+        return _no("open_place is true or false")
+    if not open_place:
+        if not isinstance(file, str) or not os.path.isfile(file):
+            return _no("file is an existing place file (.rbxlx or .rbxl): %r; open_place true reads the place open in "
+                       "Studio" % (file,))
+        ext = os.path.splitext(file)[1].lower()
+        if ext not in (".rbxlx", ".rbxl"):
+            return _no("file is a .rbxlx or .rbxl place (got %s)" % (ext or "no extension"))
     if against is not None:
         if not isinstance(against, str) or not os.path.isfile(against):
             return _no("against is an existing place file or a manifest written by out: %r" % (against,))
@@ -850,13 +1049,29 @@ def rbx_place_manifest(file: str, against: str = None, services: list = None, ou
             return _no("out's folder does not exist: %s" % os.path.dirname(os.path.abspath(out)))
         if os.path.exists(out) and against is not None and os.path.samefile(out, against):
             return _no("out would overwrite against: write the new manifest to another file")
+    if open_place:
+        # every other argument has been checked: the save can take minutes
+        if against is not None and aext == ".rbxlx":
+            return _no("the open place is read as a binary .rbxl, and a .rbxlx stores values differently: give against as "
+                       "a .rbxl or a manifest of one", refusedRule="format-mismatch")
+        return _open_place_manifest(file, wait_seconds, dict(against=against, services=services, out=out, limit=limit,
+                                                             must_match=must_match, changed_only=changed_only))
+
+    kept = {}
 
     def load(path):
         with open(path, "rb") as fh:
             blob = fh.read()
         if path.lower().endswith(".json"):
-            return PM.load_manifest(blob.decode("utf-8", "replace"))
+            text = blob.decode("utf-8", "replace")
+            got = PM.load_manifest(text)
+            if bool(json.loads(text).get("changedOnly")) != changed_only:
+                raise PM.ManifestError("the manifest was written %s changed_only: compare it the same way"
+                                       % ("without" if changed_only else "with"))
+            return got
         fmt, rows, undecoded = PM.read(blob, os.path.splitext(path)[1].lower())
+        if changed_only:
+            rows, kept[path] = PD.changed_only(rows)
         return fmt, rows, undecoded, None
 
     def unread(path, exc):
@@ -877,18 +1092,24 @@ def rbx_place_manifest(file: str, against: str = None, services: list = None, ou
     sha = PM.place_sha(rows)
 
     def short(r):
-        return {"path": V.join_path(r["path"]), "className": r["className"], "sha256": r["sha256"]}
+        row = {"path": V.join_path(r["path"]), "className": r["className"], "sha256": r["sha256"]}
+        return dict(row, properties={n: pv["v"] for n, pv in r["properties"].items()}) if changed_only else row
     ans = {"ok": True, "file": file, "format": fmt, "sha256": sha, "instances": len(rows),
            "classes": len({r["className"] for r in rows}), "scripts": sum(1 for r in rows if r.get("script")),
-           "services": PM.per_service(rows), "leftOut": PM.LEFT_OUT, "defaults": PM.DEFAULTS_NOTE,
+           "services": PM.per_service(rows), "leftOut": PM.LEFT_OUT,
+           "defaults": PM.CHANGED_NOTE if changed_only else PM.DEFAULTS_NOTE,
            "undecoded": undecoded, "complete": not undecoded, "rows": [short(r) for r in rows[:limit]],
            "truncated": len(rows) > limit}
+    if changed_only:
+        ans.update(defaultsLeftOut=kept[file]["leftOut"], withoutDefault=kept[file]["withoutDefault"],
+                   defaultsFrom="Studio %s" % PD.load()["studio"])
     if undecoded:
         ans["note"] = ("%d binary propert%s could not be decoded and %s left out of the hash (undecoded): a change there "
                        "is not seen. Save the place as .rbxlx for a complete manifest"
                        % (len(undecoded), "y" if len(undecoded) == 1 else "ies", "is" if len(undecoded) == 1 else "are"))
     if out is not None:
-        doc = PM.manifest(fmt, rows, undecoded, source=os.path.basename(file), services=services)
+        doc = PM.manifest(fmt, rows, undecoded, source=os.path.basename(file), services=services,
+                          changed_only=changed_only)
         with open(out, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(doc, fh, indent=1, sort_keys=True)
         try:
@@ -1130,7 +1351,7 @@ def rbx_odds_check(target: Any, function: str, levels: list, n: int = 20000, alp
 
 # ---------------------------------------------------------------- rbx_script_scaffold's kinds
 TEMPLATE_KINDS = ("save", "action", "prompt_once", "economy", "scenery", "warps", "subscription", "analytics",
-                  "filtered_text", "stand_in")
+                  "filtered_text", "config", "stand_in")
 PROMPT_KINDS = ("favorite", "notifications")
 
 
@@ -1182,6 +1403,10 @@ def templates(kind, name, prompt="favorite"):
                 ("Script", SSS, name + "SubscriptionServer", srv, LU.render(LU.SUB_SERVER, name)),
                 ("LocalScript", SPS, name + "SubscriptionClient", None, LU.render(LU.SUB_CLIENT, name)),
                 ("Script", SSS, name + "SubscriptionSelfTest", srv, LU.render(LU.SUB_SELFTEST, name))]
+    if kind == "config":
+        return [("ModuleScript", SSS, name + "Config", None, LU.render(LU.CONFIG_MODULE, name)),
+                ("Script", SSS, name + "ConfigServer", srv, LU.render(LU.CONFIG_SERVER, name)),
+                ("Script", SSS, name + "ConfigSelfTest", srv, LU.render(LU.CONFIG_SELFTEST, name))]
     if kind == "analytics":
         return [("ModuleScript", SSS, name + "Analytics", None, LU.render(LU.ANALYTICS_MODULE, name)),
                 ("Script", SSS, name + "AnalyticsServer", srv, LU.render(LU.ANALYTICS_SERVER, name)),
