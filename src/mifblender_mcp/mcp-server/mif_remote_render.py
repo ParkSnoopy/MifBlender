@@ -123,7 +123,7 @@ def exchange(sock, receive, token, params, pairs):
         return reply, None
     if reply.get("transport") != "tcp":
         raise ValueError("invalid native worker response")
-    if params["action"] not in ("download", "render"):
+    if params["action"] not in ("download", "render", "artifact"):
         return reply, None
     size = reply.get("bytes")
     if type(size) is not int or not 0 <= size <= 512 * 1024 * 1024:

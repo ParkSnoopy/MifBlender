@@ -186,11 +186,12 @@ def _layer_values(geom, element, values_name, index_name, n_polyverts, poly_vert
 DAMAGED = (struct.error, IndexError, KeyError, TypeError, AttributeError, OverflowError, RecursionError, zlib.error)
 
 
-def load(path):
+def load(path, *, data=None):
     """The Scene of a binary FBX. A cut or damaged file raises ValueError naming it, never struct.error or IndexError:
     every caller catches (OSError, ValueError) and answers "did not read"."""
-    with open(path, "rb") as fh:
-        data = fh.read()
+    if data is None:
+        with open(path, "rb") as fh:
+            data = fh.read()
     if data[:18] != b"Kaydara FBX Binary":
         raise ValueError("%s is not a binary FBX (an ASCII FBX or another format); Blender's exporter writes binary" % path)
     try:

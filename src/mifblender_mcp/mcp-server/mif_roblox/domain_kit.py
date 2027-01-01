@@ -844,7 +844,7 @@ def _socket_cf(s):
     return None
 
 
-def kit_check(m, base, scenes=None):
+def kit_check(m, base, scenes=None, load=F.load):
     """The part-kit check over a loaded manifest. scenes {file: fbx_mesh.Scene} (read here when None). -> dict."""
     parts, assembly = m.get("parts"), m.get("assembly")
     probs = []
@@ -923,7 +923,7 @@ def kit_check(m, base, scenes=None):
             continue
         path = f if os.path.isabs(f) or not base else os.path.join(base, f)
         try:
-            sc = scenes.get(path) or F.load(path)
+            sc = scenes.get(path) or load(path)
             scenes[path] = sc
         except (OSError, ValueError) as e:
             fails.append("parts.%s: %s did not read (%s)" % (k, f, e))
@@ -1008,10 +1008,14 @@ def kit_check(m, base, scenes=None):
 
 def rbx_kit_check(manifest: Any) -> dict:
     "Roblox: check a part kit's manifest and its exported files offline: every socket an assembly slot mounts on present on each part of its parent slot; each slot's parts within one box (slotTolerance, default 15% per axis); each part's .fbx box on Roblox axes against its manifest size and center (sizeTolerance, default 2%); each slot's largest part against budgets[slot] and the assembly total (the largest part of every slot) against assemblyCap; and every combination (combinations {name: {slot: part}}, default the i-th part of every slot) assembled from the manifest alone - part.CFrame = socket * roll * CFrame.new(center), sockets chained from the root slot - into placements bl_roblox_kit_check renders. manifest: {parts {key: {slot, file, size, center, sockets {name: [x,y,z] | {position, yaw?, roll?}}}}, assembly {slot: {root: true} | {socket: \"<slot>.<socket>\", roll?}}, budgets?, assemblyCap?, combinations?}, or a path to its JSON (files relative to it). Per-mesh checks (materials, UVs, n-gons) are rbx_mesh_preflight's."
+    return check_manifest(manifest, F.load)
+
+
+def check_manifest(manifest, load):
     m, base, err = K.read_manifest(manifest)
     if err:
         return _no(err)
-    r = kit_check(m, base)
+    r = kit_check(m, base, load=load)
     if not r.get("ok") and "error" not in r:
         r["error"] = "%d check(s) failed: %s" % (len(r["failed"]), "; ".join(r["failed"][:4]))
     return r

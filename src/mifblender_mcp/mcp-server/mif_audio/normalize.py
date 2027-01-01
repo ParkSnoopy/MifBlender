@@ -95,7 +95,7 @@ def _measured(m):
 
 
 def run(blender, target="ebu_r128", filepath=None, out_path=None, set_scene_volume=None, true_peak=None,
-        bit_format="S24"):
+        bit_format="S24", scratch_wav=None, readback=None):
     """Measure, compute the gain, and apply it - to out_path (a normalized WAV) and/or the scene's master volume.
     With no filepath the scene is mixed down first (its one mixdown on a 5.2 background session), and the scene's
     volume is set by default; with a filepath only a file is written unless set_scene_volume is asked for."""
@@ -115,32 +115,47 @@ def run(blender, target="ebu_r128", filepath=None, out_path=None, set_scene_volu
     # the temp directory is the leak the Blender version matrix had (4672fdc7)
     work = tempfile.mkdtemp(prefix="mif_normalize_")
     try:
-        return _apply(blender, t, filepath, out_path, set_scene_volume, bit_format, work)
+        return _apply(blender, t, filepath, out_path, set_scene_volume, bit_format, work, scratch_wav, readback)
+    except OSError as exc:
+        return _fail("readback", str(exc))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _apply(blender, t, filepath, out_path, set_scene_volume, bit_format, work):
+def _apply(blender, t, filepath, out_path, set_scene_volume, bit_format, work, scratch_wav, readback):
     """run()'s body, with its scratch folder made and removed by run()."""
+    def measure(path):
+        if readback is None:
+            return M.measure(path)
+        local = os.path.join(work, "measure.wav")
+        with open(local, "wb") as stream:
+            stream.write(readback(path))
+        return M.measure(local)
+
     steps = {}
     source = filepath
     if source is None:
-        mix = os.path.join(work, "mixdown.wav")
+        mix = scratch_wav or os.path.join(work, "mixdown.wav")
         r = blender("mixdown_audio", filepath=mix, container="WAV", bitFormat="S24")
         steps["mixdown"] = {k: r.get(k) for k in ("ok", "error", "wroteFile", "durationSeconds", "silentSpeakers")}
-        if r.get("ok") is not True or not os.path.isfile(mix):
+        if r.get("ok") is not True or (not readback and not os.path.isfile(mix)):
             return _fail("mixdown", r.get("error") or "mixdown_audio wrote no file", steps=steps)
         source = mix
     wav = source
-    m = M.measure(wav) if os.path.splitext(wav)[1].lower() == ".wav" else {"ok": False}
+    # On a different host, decode even WAV input on Blender's side. Only a generated
+    # output can be transferred, never an arbitrary path supplied by the caller.
+    direct = filepath is None or (not readback and os.path.splitext(wav)[1].lower() == ".wav")
+    m = measure(wav) if direct else {"ok": False}
     if not m.get("ok"):
         # not a WAV this meter reads (FLAC, a video's soundtrack...): Blender decodes it first, at no gain
-        wav = os.path.join(work, "source.wav")
+        if scratch_wav and filepath is None:
+            return _fail("measure", m.get("error"), steps=steps)
+        wav = scratch_wav or os.path.join(work, "source.wav")
         r = blender("extract_audio", filepath=source, outPath=wav, bitFormat="S24")
         steps["decode"] = {k: r.get(k) for k in ("ok", "error", "wroteFile", "durationSeconds")}
-        if r.get("ok") is not True or not os.path.isfile(wav):
+        if r.get("ok") is not True or (not readback and not os.path.isfile(wav)):
             return _fail("decode", r.get("error") or "extract_audio wrote no file", steps=steps)
-        m = M.measure(wav)
+        m = measure(wav)
         if not m.get("ok"):
             return _fail("measure", m.get("error"), steps=steps)
     g = gain_for(m, t)
@@ -158,9 +173,9 @@ def _apply(blender, t, filepath, out_path, set_scene_volume, bit_format, work):
     if out_path:
         r = blender("extract_audio", filepath=source, outPath=out_path, gainDb=g["gainDb"], bitFormat=bit_format)
         steps["write"] = {k: r.get(k) for k in ("ok", "error", "wroteFile", "clippedSamples", "peakDbfs")}
-        if r.get("ok") is not True or not os.path.isfile(str(out_path)):
+        if r.get("ok") is not True or (not readback and not os.path.isfile(str(out_path))):
             return dict(out, ok=False, stage="write", error=r.get("error") or "extract_audio wrote no file")
-        n = M.measure(str(out_path))
+        n = measure(r.get("wroteFile") if readback else str(out_path))
         got = _measured(n) if n.get("ok") else {}
         lufs_ok = got.get("integratedLufs") is not None and abs(got["integratedLufs"] - g["expectedLufs"]) <= CHECK_LU
         tp_ok = got.get("truePeakDbtp") is not None and got["truePeakDbtp"] <= t["truePeakDbtp"] + CHECK_TP_DB

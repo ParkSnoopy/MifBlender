@@ -234,16 +234,72 @@ def _list_blends():
     return rows
 
 
+# Only files produced by these typed operations can be read back. Do not turn
+# a manifest entry into an arbitrary file read, even with run_python disabled.
+_OUTPUTS = {}
+_OUTPUT_LOCK = threading.Lock()
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _remember(path, suffix):
+    if not isinstance(path, str) or not path.lower().endswith(suffix):
+        return
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISREG(info.st_mode):
+        with _OUTPUT_LOCK:
+            _OUTPUTS.pop(path, None)
+            _OUTPUTS[path] = _identity(info)
+            if len(_OUTPUTS) > 1024:
+                _OUTPUTS.pop(next(iter(_OUTPUTS)))
+
+
+def _artifact(path):
+    with _OUTPUT_LOCK:
+        recorded = _OUTPUTS.get(path) if isinstance(path, str) else None
+    if not recorded or _identity(os.lstat(path)) != recorded:
+        raise ValueError('not an unchanged worker output; export it again')
+    if recorded[2] > TRANSFER_LIMIT:
+        raise ValueError('worker output exceeds 512 MiB')
+    with open(path, 'rb') as stream:
+        if _identity(os.fstat(stream.fileno())) != recorded:
+            raise ValueError('worker output replaced')
+        data = stream.read(recorded[2] + 1)
+        if len(data) != recorded[2] or _identity(os.fstat(stream.fileno())) != recorded:
+            raise ValueError('worker output changed during transfer')
+    return data
+
+
 def prepare_reply(endpoint, request, response):
     """Attach only pictures produced by this successful operation, never a requested read path."""
-    if endpoint == "ping" and response.get("ok"):
+    if not response.get("ok"):
+        return
+    if endpoint == "ping":
         response["nativeTransfer"] = 1
-    if not request.get("returnPictures") or not response.get("ok"):
+        response["workerScratch"] = os.path.join(WORK_ROOT, "") if WORK_ROOT else None
+    elif endpoint == "export_mesh" and response.get("fileExists"):
+        _remember(response.get("file"), ".fbx")
+    elif endpoint == "kit_preview":
+        for row in response.get("rendered") or []:
+            _remember(row.get("file"), ".png")
+    elif endpoint in ("mixdown_audio", "extract_audio") and response.get("wroteFile"):
+        _remember(response.get("filepath") if endpoint == "mixdown_audio" else response["wroteFile"], ".wav")
+    if not request.get("returnPictures"):
         return
     if endpoint == "render_viewport":
         files = response.get("files") or []
-    elif endpoint == "preview_garment":
+    elif endpoint in ("preview_garment", "capture_views"):
         files = [v["file"] for v in response.get("views", []) if v.get("file")]
+    elif endpoint == "look":
+        # Existing pictures passed in show have only show/file, not render dimensions.
+        files = [v["file"] for v in response.get("pictures", []) if v.get("width") and v.get("file")]
+    elif endpoint == "material_preview_render" and response.get("file"):
+        files = [response["file"]]
     else:
         return
     import base64
@@ -328,6 +384,20 @@ def _native_result(sock, framing, params):
     if not isinstance(params, dict):
         raise ValueError("expected native transfer parameters")
     action = params.get("action")
+    if action == "artifact":
+        data = _artifact(params.get("path"))
+        return {"ok": True, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}, data
+    if action == "release_audio":
+        name = params.get("name")
+        if not WORK_ROOT or not isinstance(name, str) or not re.fullmatch(r"normalize_[a-f0-9]{32}\.wav", name):
+            raise ValueError("invalid audio scratch name")
+        path = os.path.join(WORK_ROOT, name)
+        with _OUTPUT_LOCK:
+            if _OUTPUTS.get(path) != _identity(os.lstat(path)):
+                raise ValueError("not a worker audio scratch output")
+            os.unlink(path)
+            del _OUTPUTS[path]
+        return {"ok": True}, None
     if action == "list":
         with STATE_LOCK:
             return {"ok": True, "blends": _list_blends()}, None

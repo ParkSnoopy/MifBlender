@@ -2145,12 +2145,16 @@ def _bl_close():
         _BL_SOCK = None
 
 
+def _remote_blender():
+    return BLENDER_HOST not in ("127.0.0.1", "localhost", "::1")
+
+
 def _bl_identify(port: int):
     """Raise OSError, before any token goes out, when the Blender port's listener may not be sent one (FOUND
     2026-11-22: a process that bound the port first was handed each configured token in turn on its bad_token replies).
     A host that is not this machine needs MIF_BLENDER_ALLOW_REMOTE=1: a token sent there crosses the network in clear,
     and the add-on itself binds 127.0.0.1 only. Called after the connect, so the process checked is the one reached."""
-    if BLENDER_HOST not in ("127.0.0.1", "localhost", "::1") and os.environ.get("MIF_BLENDER_ALLOW_REMOTE") != "1":
+    if _remote_blender() and os.environ.get("MIF_BLENDER_ALLOW_REMOTE") != "1":
         raise OSError("MIF_BLENDER_HOST is %s, not this machine; MifBlender listens on 127.0.0.1 only and its token "
                       "would cross the network in clear. Set MIF_BLENDER_ALLOW_REMOTE=1 to send it there anyway"
                       % BLENDER_HOST)
@@ -2302,7 +2306,7 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
     if gap:
         return gap            # an older add-on would refuse a key this server's add-on takes: said before sending (L13030)
     frame = {"endpoint": op, "token": BLENDER_TOKEN, "params": body}
-    if op in ("render_viewport", "preview_garment") and BLENDER_HOST not in ("localhost", "127.0.0.1", "::1"):
+    if op in ("render_viewport", "preview_garment", "capture_views", "material_preview_render", "look") and _remote_blender():
         frame["returnPictures"] = _IMAGE_MODE.get() is not False
     agent = _agent_tag()
     if agent:
@@ -6634,6 +6638,39 @@ def bl_roblox_preflight(object: str = None, objects: list[str] = None) -> dict:
     return _also_in_mifbridge(_PF.check(_ops, object), "roblox-export")
 
 
+def _output_channel():
+    # Output files belong to the live Blender, not an optional HTTP render farm.
+    status = _blender("ping")
+    if not status.get("ok") or not status.get("workerScratch"):
+        raise OSError(status.get("error") or "update the Blender add-on for remote output readback")
+    token = None if status.get("tokenSource") == "none" else BLENDER_TOKEN
+    connect = functools.partial(_native_transfer, BLENDER_PORT)
+    return functools.partial(_remote_render()._native, connect, token), status["workerScratch"]
+
+
+def _worker_output(path, channel=None):
+    if not _remote_blender():
+        with open(path, "rb") as stream:
+            return stream.read()
+    if channel is None:
+        channel, _ = _output_channel()
+    reply, data = channel("artifact", path=path)
+    if not reply.get("ok"):
+        raise OSError(reply.get("error") or "worker output unavailable")
+    return data
+
+
+def _worker_fbx(path):
+    from mif_roblox import fbx_mesh
+    return fbx_mesh.load(path, data=_worker_output(path))
+
+
+def _offline_fbx(path):
+    # Manifest-only checks have always accepted local files without a running Blender.
+    from mif_roblox import fbx_mesh
+    return fbx_mesh.load(path) if os.path.isfile(path) else _worker_fbx(path)
+
+
 @mcp.tool()
 def bl_kit_preview(parts: Any, manifest: Any, output: str, cameras: list = None, prefix: str = "kit",
                    resolution: list = None, markers: list = None, color_type: str = None, keep_scene: bool = False) -> dict:
@@ -6675,7 +6712,7 @@ def bl_kit_preview(parts: Any, manifest: Any, output: str, cameras: list = None,
         path = f if os.path.isabs(f) or not base else os.path.join(base, f)
         if path not in mesh_box:
             try:
-                sc = _F.load(path)
+                sc = _worker_fbx(path)
             except (OSError, ValueError) as exc:
                 return {"ok": False, "ran": False, "error": "%s did not read: %s" % (path, exc)}
             if not sc.rbx_axes():
@@ -6713,7 +6750,7 @@ def bl_kit_preview(parts: Any, manifest: Any, output: str, cameras: list = None,
         blank = []
         for row in r.get("rendered") or []:
             try:
-                w, h, rgba = _PNG.decode_rgba(open(row["file"], "rb").read())
+                w, h, rgba = _PNG.decode_rgba(_worker_output(row["file"]))
                 row["frame"] = _PNG.frame_stats(w, h, rgba)
                 if row["frame"]["blank"]:
                     blank.append(row["camera"])
@@ -6750,7 +6787,7 @@ def bl_roblox_fit_check(manifest: Any, output: str = None, resolution: list = No
     for p in pieces:
         if base and not os.path.isabs(p["file"]):
             p["file"] = os.path.join(base, p["file"])
-    placed, err = _FT.plan(pieces)
+    placed, err = _FT.plan(pieces, load=_worker_fbx if output else _offline_fbx)
     if err:
         return {"ok": False, "ran": False, "error": err}
     rows = [{k: p[k] for k in ("name", "file", "attachment", "pose", "center", "fileCentre", "centerMatchesFile",
@@ -6786,7 +6823,7 @@ def bl_roblox_fit_check(manifest: Any, output: str = None, resolution: list = No
             break
         for row in r.get("rendered") or []:
             try:
-                w, h, rgba = _PNG.decode_rgba(open(row["file"], "rb").read())
+                w, h, rgba = _PNG.decode_rgba(_worker_output(row["file"]))
                 row["blank"] = _PNG.frame_stats(w, h, rgba)["blank"]
             except (OSError, ValueError) as exc:
                 row["blank"] = "unreadable: %s" % exc
@@ -6816,7 +6853,7 @@ def bl_roblox_kit_check(manifest: Any, output: str = None, resolution: list = No
     # each combination is then rendered by the add-on's kit_preview op from the files alone (an aerial and a
     # three-quarter view), the way a hand-written assembler caught a plate lying flat and a hidden texture.
     from mif_roblox import domain_kit as _DK, kit as _K, fbx_mesh as _F
-    rep = _DK.rbx_kit_check(manifest)
+    rep = _DK.check_manifest(manifest, _worker_fbx if output else _offline_fbx)
     if output is None or not rep.get("combinations"):
         return rep
     renders = {}
@@ -6826,7 +6863,7 @@ def bl_roblox_kit_check(manifest: Any, output: str = None, resolution: list = No
             path = pl.get("file")
             if not path:
                 continue
-            sc = _F.load(path)
+            sc = _worker_fbx(path)
             size, center = _F.scene_rbx_box(sc)
             k = 100.0 / sc.unit_scale_cm
             row = files.setdefault(path, {"file": path, "studsPerUnit": k, "meshSize": size, "instances": [],
@@ -6883,7 +6920,7 @@ def bl_export_mirrored_side(object: str, file: str, mirrored_file: str = None, n
         if not e.get("ok"):
             return dict(out, ok=False, error="export of %s failed: %s" % (obj, e.get("error")))
         try:
-            sc = _F.load(path)
+            sc = _worker_fbx(e.get("file") or path)
         except (OSError, ValueError) as exc:
             return dict(out, ok=False, error="%s did not read back: %s" % (path, exc))
         out["files"][obj] = {"file": path, "signedVolume": round(sum(m["signedVolume"] for m in sc.meshes), 9),
@@ -11915,9 +11952,20 @@ def bl_normalize_audio(target="ebu_r128", filepath: str = None, out_path: str = 
     # THE TRANSPORT ITSELF, as render_flipbook_atlas hands its module _blender: normalize.py names its three ops
     # (mixdown_audio, extract_audio, set_scene_audio) as literals, and test_blender_audio_mux BM102 sends them to a real
     # add-on. A lambda calling _blender(op, ...) here left parity_check a call site it cannot read.
-    return _audio("normalize").run(functools.partial(_blender, _timeout=600.0), target=target,
-                                   filepath=filepath, out_path=out_path, set_scene_volume=set_scene_volume,
-                                   true_peak=true_peak)
+    run = functools.partial(_audio("normalize").run, functools.partial(_blender, _timeout=600.0), target=target,
+                            filepath=filepath, out_path=out_path, set_scene_volume=set_scene_volume, true_peak=true_peak)
+    if not _remote_blender():
+        return run()
+    import uuid
+    try:
+        channel, scratch = _output_channel()
+    except OSError as exc:
+        return {"ok": False, "stage": "plan", "error": str(exc)}
+    name = "normalize_%s.wav" % uuid.uuid4().hex
+    try:
+        return run(scratch_wav=scratch + name, readback=functools.partial(_worker_output, channel=channel))
+    finally:
+        channel("release_audio", name=name)
 
 
 @mcp.tool()
@@ -15943,7 +15991,8 @@ def _with_look(reply, show):
     got = _blender("look", show=show, _timeout=600.0)
     if not isinstance(got, dict) or got.get("ok") is not True:
         return dict(reply, look={"error": str((got or {}).get("error") or got)[:600]})
-    return dict(reply, look={k: v for k, v in got.items() if k in _LOOK_KEYS})
+    return dict(reply, look={k: v for k, v in got.items() if k in _LOOK_KEYS},
+                **{k: got[k] for k in ("workerImages", "imageTransport", "imageError") if k in got})
 
 
 _LOOK_KEYS = ("pictures", "size", "lowest", "triangles", "missingTextures", "groundNotFramed", "changedWithoutKey", "notInFile",

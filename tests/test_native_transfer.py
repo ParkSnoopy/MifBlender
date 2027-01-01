@@ -74,6 +74,8 @@ class NativeTest(unittest.TestCase):
         for path in images:
             path.write_bytes(b'\x89PNG\r\n\x1a\n' + path.name.encode())
         for endpoint, fields in [('preview_garment', {'views': [{'file': str(p)} for p in images]}),
+                                 ('capture_views', {'views': [{'file': str(p)} for p in images]}),
+                                 ('look', {'pictures': [{'file': str(p), 'width': 32} for p in images]}),
                                  ('render_viewport', {'files': list(map(str, images))})]:
             result: dict = dict(ok=True, **fields)
             worker.prepare_reply(endpoint, {}, result)
@@ -82,6 +84,41 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(result.get('imageTransport'), 'tcp')
             self.assertEqual(list(result['workerImages']), list(map(str, images[:4])))
             self.assertEqual(client.base64.b64decode(result['workerImages'][str(images[0])]), images[0].read_bytes())
+
+    def test_look_never_attaches_a_caller_supplied_file(self):
+        path = str(self.local)
+        reply = {'ok': True, 'pictures': [{'show': path, 'file': path}]}
+        with patch('builtins.open', side_effect=AssertionError('input opened')):
+            worker.prepare_reply('look', {'returnPictures': True}, reply)
+        self.assertEqual(reply.get('workerImages'), {})
+
+    def test_only_unchanged_worker_outputs_can_be_read_back(self):
+        path = self.local.with_suffix('.fbx')
+        path.write_bytes(b'Kaydara FBX Binary  \x00\x1a\x00test')
+        params = dict(action='artifact', path=str(path))
+        self.assertFalse(self.connect(None, params, ())[0]['ok'])
+        worker.prepare_reply('export_mesh', {}, dict(ok=True, fileExists=True, file=str(path)))
+        self.assertEqual(self.connect(None, params, ())[1], path.read_bytes())
+        path.write_bytes(b'changed')
+        self.assertFalse(self.connect(None, params, ())[0]['ok'])
+        path.unlink()
+        path.symlink_to(self.local)
+        worker.prepare_reply('export_mesh', {}, dict(ok=True, fileExists=True, file=str(path)))
+        self.assertFalse(self.connect(None, params, ())[0]['ok'])
+
+    def test_audio_release_is_scoped_to_generated_scratch(self):
+        self.enterContext(patch.object(worker, 'WORK_ROOT', str(self.store)))
+        name = 'normalize_' + '1'*32 + '.wav'
+        scratch, final = self.store/name, self.store/'final.wav'
+        for path in (scratch, final):
+            path.write_bytes(b'fixture')
+            self.assertFalse(self.connect(None, dict(action='release_audio', name=path.name), ())[0]['ok'])
+            worker.prepare_reply('extract_audio', {}, dict(ok=True, wroteFile=str(path)))
+        for bad in (final.name, '../'+name, str(scratch)):
+            self.assertFalse(self.connect(None, dict(action='release_audio', name=bad), ())[0]['ok'])
+        self.assertTrue(self.connect(None, dict(action='release_audio', name=name), ())[0]['ok'])
+        self.assertFalse(scratch.exists())
+        self.assertTrue(final.exists())
 
     def test_corrupt_and_incomplete_upload_preserve_previous(self):
         bundle = self.store/'kept.blend'
