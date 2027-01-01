@@ -24,42 +24,13 @@ bl_info = {
     "name": "MifBlender (MifBridge backend)",
     "author": "Mifsopo",
     "version": (1, 5, 8),
-    "blender": (3, 6, 0),
+    "blender": (5, 0, 0),
     "location": "View3D > Sidebar (N) > MifBridge",
     "description": "Framed-JSON socket backend so the MifBridge MCP server can drive "
                    "Blender alongside Unreal.",
-    "warning": "Exposes a local socket that can import/export files and optionally run "
-               "Python. Loopback only, token gated.",
+    "warning": "Token defaults to None. Bind only to loopback or a restricted private network.",
     "category": "Import-Export",
 }
-
-# THE FLOOR IS 3.6 SINCE 2026-11-09, the bottom of the certified range (the release's
-# claimed lowest Blender, which its version check holds this to). It said 4.4 until then, so the add-on list showed a 3.6 or 4.2 user an add-on
-# for a newer Blender while every suite passed there. The history below is why 4.4 was the first value.
-#
-# By 2026-08-27 the 4.4 value was CONSERVATIVE rather than unverified. Measured then with
-# a dev tool and a dev test, on four real installs:
-#
-#   version     imports  registers  33 ops  FBX kwargs  op suite
-#   3.6.23        yes      yes        yes    all present   12/12
-#   4.2.17 LTS    yes      yes        yes    all present   12/12
-#   4.4.0         yes      yes        yes    all present   12/12
-#   5.0.1         yes      yes        yes    all present   12/12
-#
-# The worry this comment used to carry was real but did not bite: the exporter's
-# properties DO move between releases -- use_ascii is gone in 4.4 -- but that is one
-# this addon never passes. All 17 kwargs in FBX_EXPORT_ARGS, all 3 in FBX_IMPORT_ARGS,
-# the 4 enum values (FBX_SCALE_NONE / FACE / SRGB / AUTO) and all 6 bmesh.ops are still
-# real on 5.0.1.
-#
-# Blender 5.0 still ships 25 legacy bl_info addons of its own and still has
-# addon_utils.enable, so the extensions manifest is NOT required. Determined by running
-# it, not by reading release notes.
-#
-# 4.4 was kept then because the op suite did not yet exercise the FBX mesh round trip on 3.6 - the kwargs were
-# present, the round trip through them unproven. Every release now certifies the full suite set, FBX round trips and
-# the hand-off to Unreal included, on 3.6, so bl_info says 3.6 (a dev tool check_addon_version holds a
-# comment here that states another floor to it).
 
 import importlib
 import os

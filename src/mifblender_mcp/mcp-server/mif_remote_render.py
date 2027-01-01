@@ -1,10 +1,10 @@
 """Local MCP side of the remote Blender server: .blend file management and full-size renders.
 
 .blend files live on the remote server. This module exposes save, overwrite,
-download, delete and list over plain HTTP, plus a render call that returns the
+download, delete and list over native TCP or explicit HTTP, plus a render call that returns the
 full-size PNG bytes as base64 for an MCP image block. It needs no local Blender.
 
-The server URL comes from worker_url or MIF_RENDER_URL.
+The live server supplies a checked connection; worker_url or MIF_RENDER_URL selects HTTP.
 """
 import base64
 import hashlib
@@ -37,7 +37,18 @@ def _connection_failure(url, exc):
     return {"ok": False, "code": exc.code, "error": "worker request to %s failed: %s" % (url, exc)}
 
 
+def report_rows(log):
+    """Map the worker's existing call_log response to the local report reader's rows."""
+    sessions = [dict(s, died=bool(s.get('died'))) for s in log['sessions']]
+    indexes = {(s['pid'], s['t']): i for i, s in enumerate(sessions)}
+    calls = [dict(c, err=c.get('error'), keys=c.get('keys') or [],
+                  session=indexes.get((c['pid'], c.get('session')))) for c in reversed(log['calls'])]
+    return calls, sessions, log.get('unreadableLines', 0)
+
+
 def _url(worker_url):
+    if callable(worker_url):  # only the live client can supply a checked socket factory
+        return worker_url
     u = (worker_url or os.environ.get("MIF_RENDER_URL") or "").strip().rstrip("/")
     return u or None
 
@@ -76,6 +87,72 @@ def _multipart(files):
     chunks.append(("--%s--\r\n" % boundary).encode("utf-8"))
     boundary_body = b"".join(chunks)    # shortcut: whole bundle in memory; stream for very large scenes
     return boundary, boundary_body
+
+
+def exchange(sock, receive, token, params, pairs):
+    """One authenticated request per connection. Never retry ambiguous mutations."""
+    def header():
+        size, = struct.unpack(">I", receive(sock, 4))
+        if not 0 < size <= 4 * 1024 * 1024:
+            raise ValueError("invalid worker control length")
+        msg = json.loads(receive(sock, size))
+        if not isinstance(msg, dict) or type(msg.get("ok")) is not bool:
+            raise ValueError("invalid worker response")
+        return msg
+
+    control = json.dumps({"endpoint": "worker_transfer_v1", "token": token, "params": params}).encode()
+    if len(control) > 1024 * 1024:
+        raise ValueError("bundle manifest too large")
+    sock.settimeout(DEFAULT_TIMEOUT if params["action"] == "render" else 300)
+    sock.sendall(struct.pack(">I", len(control)) + control)
+    reply = header()
+    if pairs and reply["ok"]:
+        if reply.get("ready") is not True:
+            raise ValueError("worker did not acknowledge upload")
+        for (_, path), item in zip(pairs, params["files"], strict=True):
+            remaining = item["bytes"]
+            with open(path, "rb") as stream:
+                while remaining:
+                    chunk = stream.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError("file changed during transfer")
+                    sock.sendall(chunk)
+                    remaining -= len(chunk)
+        reply = header()
+    if not reply["ok"]:
+        return reply, None
+    if reply.get("transport") != "tcp":
+        raise ValueError("invalid native worker response")
+    if params["action"] not in ("download", "render"):
+        return reply, None
+    size = reply.get("bytes")
+    if type(size) is not int or not 0 <= size <= 512 * 1024 * 1024:
+        raise ValueError("invalid download length")
+    data = receive(sock, size)
+    if hashlib.sha256(data).hexdigest() != reply.get("sha256"):
+        raise ValueError("worker SHA-256 mismatch")
+    return reply, data
+
+
+def _native(connect, token, action, name=None, pairs=(), **extra):
+    params = dict(action=action, name=name, **extra)
+    try:
+        if pairs:
+            manifest = []
+            total = 0
+            for rel, path in pairs:
+                with open(path, "rb") as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                    total += size
+                    if total > 512 * 1024 * 1024:
+                        raise ValueError("bundle exceeds 512 MiB")
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                manifest.append(dict(path=rel, bytes=size, sha256=digest))
+            params["files"] = manifest
+        return connect(token, params, pairs)
+    except (OSError, ValueError, EOFError, struct.error) as exc:
+        return {"ok": False, "error": "native transfer failed: %s" % exc, "retryable": False,
+                "outcomeUnknown": action in ("save", "overwrite", "delete", "render")}, None
 
 
 def _http(url, method="GET", data=None, headers=None, timeout=DEFAULT_TIMEOUT, auth_token=None):
@@ -129,6 +206,8 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
         return {"ok": False, "error": "no worker URL: pass worker_url or set MIF_RENDER_URL."}
     act = (action or "").strip().lower()
     if act == "list":
+        if callable(url):
+            return _native(url, auth_token, act)[0]
         try:
             code, _h, data = _http(url + "/blends", timeout=60, auth_token=auth_token)
         except WorkerConnectionError as exc:
@@ -158,6 +237,8 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
                     return {"ok": False, "error": "dependency %s must be under %s and not named scene.blend."
                                                   % (lp, base_dir)}
                 pairs.append((safe, lp))
+        if callable(url):
+            return _native(url, auth_token, act, nm, pairs)[0]
         try:
             boundary, body = _multipart(pairs)
         except (OSError, ValueError) as exc:
@@ -173,16 +254,22 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
         nm = _safe_blend_name(name)
         if nm is None:
             return {"ok": False, "error": "download needs name: a stored .blend file name."}
-        try:
-            code, headers, data = _http(url + "/blends/" + urllib.parse.quote(nm), auth_token=auth_token)
-        except WorkerConnectionError as exc:
-            return _connection_failure(url, exc)
-        if code != 200:
-            return _json_result(code, data)
-        digest = hashlib.sha256(data).hexdigest()
-        want = headers.get("X-Mif-Sha256") if headers is not None else None
-        if not want or want != digest:
-            return {"ok": False, "error": "downloaded .blend failed its sha256 check; nothing was saved."}
+        if callable(url):
+            reply, data = _native(url, auth_token, "download", nm)
+            if data is None:
+                return reply
+            digest = reply["sha256"]
+        else:
+            try:
+                code, headers, data = _http(url + "/blends/" + urllib.parse.quote(nm), auth_token=auth_token)
+            except WorkerConnectionError as exc:
+                return _connection_failure(url, exc)
+            if code != 200:
+                return _json_result(code, data)
+            digest = hashlib.sha256(data).hexdigest()
+            want = headers.get("X-Mif-Sha256") if headers is not None else None
+            if not want or want != digest:
+                return {"ok": False, "error": "downloaded .blend failed its sha256 check; nothing was saved."}
         out = os.path.abspath(os.path.expanduser(output)) if output else os.path.abspath(nm)
         if os.path.exists(out) and not overwrite:
             return {"ok": False, "error": "output already exists: %s. Pass overwrite true." % out}
@@ -203,11 +290,14 @@ def blend_tool(action=None, name=None, file=None, files=None, output=None, overw
         finally:
             if tmp is not None:
                 os.unlink(tmp)
-        return {"ok": True, "blend": nm, "file": out, "bytes": len(data), "sha256": digest}
+        return {"ok": True, "blend": nm, "file": out, "bytes": len(data), "sha256": digest,
+                "transport": "tcp" if callable(url) else "http"}
     if act == "delete":
         nm = _safe_blend_name(name)
         if nm is None:
             return {"ok": False, "error": "delete needs name: a stored .blend file name."}
+        if callable(url):
+            return _native(url, auth_token, act, nm)[0]
         try:
             code, _h, data = _http(url + "/blends/" + urllib.parse.quote(nm), "DELETE", b"", auth_token=auth_token)
         except WorkerConnectionError as exc:
@@ -225,31 +315,37 @@ def render(blend=None, frame=None, scene=None, worker_url=None, auth_token=None)
     if nm is None:
         return {"ok": False, "error": "blend is required: the stored .blend name on the server (ending .blend). "
                                       "Nothing was rendered."}
-    query = {"blend": nm}
-    if frame is not None:
-        query["frame"] = str(frame)
-    if scene:
-        query["scene"] = str(scene)
-    target = url + "/render?" + urllib.parse.urlencode(query)
-    try:
-        code, headers, data = _http(target, "POST", b"", {"Accept": "image/png"}, auth_token=auth_token)
-    except WorkerConnectionError as exc:
-        return _connection_failure(url, exc)
-    if code != 200:
-        return _json_result(code, data)
-    ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
-    if ctype != "image/png":
-        return {"ok": False, "error": "worker answered %s, not image/png: %s"
-                                      % (ctype or "no content type", data[:300].decode("utf-8", "replace"))}
-    digest = hashlib.sha256(data).hexdigest()
-    want = headers.get("X-Mif-Sha256")
-    if not want or want != digest:
-        return {"ok": False, "error": "rendered PNG failed its sha256 check; nothing was returned."}
+    if callable(url):
+        reply, data = _native(url, auth_token, "render", nm, frame=frame, scene=scene)
+        if data is None:
+            return reply
+        digest = reply["sha256"]
+    else:
+        query = {"blend": nm}
+        if frame is not None:
+            query["frame"] = str(frame)
+        if scene:
+            query["scene"] = str(scene)
+        target = url + "/render?" + urllib.parse.urlencode(query)
+        try:
+            code, headers, data = _http(target, "POST", b"", {"Accept": "image/png"}, auth_token=auth_token)
+        except WorkerConnectionError as exc:
+            return _connection_failure(url, exc)
+        if code != 200:
+            return _json_result(code, data)
+        ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "image/png":
+            return {"ok": False, "error": "worker answered %s, not image/png: %s"
+                                          % (ctype or "no content type", data[:300].decode("utf-8", "replace"))}
+        digest = hashlib.sha256(data).hexdigest()
+        want = headers.get("X-Mif-Sha256")
+        if not want or want != digest:
+            return {"ok": False, "error": "rendered PNG failed its sha256 check; nothing was returned."}
     width, height = _png_size(data)
     if width is None:
         return {"ok": False, "error": "worker answered image/png but not a readable PNG."}
     reply = {"ok": True, "blend": nm, "bytes": len(data), "sha256": digest, "width": width, "height": height,
-             "image": base64.b64encode(data).decode("ascii")}
+             "image": base64.b64encode(data).decode("ascii"), "transport": "tcp" if callable(url) else "http"}
     if frame is not None:
         reply["frame"] = frame
     if scene:

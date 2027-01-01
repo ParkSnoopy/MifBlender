@@ -39,6 +39,10 @@ class DistributionContracts(unittest.TestCase):
     def check_archive(self, path):
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
+            addon = ast.parse(archive.read("MifBlender/__init__.py"))
+            info = next(ast.literal_eval(n.value) for n in addon.body if isinstance(n, ast.Assign)
+                        and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'bl_info')
+            self.assertEqual(info['blender'], (5, 0, 0))
             self.assertEqual(len(names), len(set(names)), "duplicate ZIP entries")
             self.assertTrue(all(n.startswith("MifBlender/") and ".." not in Path(n).parts for n in names))
             manifest = json.loads(archive.read("MifBlender/MANIFEST.json"))
@@ -100,6 +104,37 @@ class DistributionContracts(unittest.TestCase):
     def test_embedded_blender_entrypoints_compile(self):
         compile(setup.BLENDER_SCRIPT, "installation-helper", "exec")
         compile(setup.HEADLESS_EXPR, "headless-entrypoint", "exec")
+
+    def test_headless_auth_and_optional_host(self):
+        addon = Mock()
+        token_path = self.root / 'chosen-token'
+        def launch(cmd, env, port):
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'stdout', Mock()), \
+                    patch.dict(sys.modules, {'addon_utils': Mock(), 'MifBlender': addon}):
+                with self.assertRaises(SystemExit) as stopped:
+                    exec(cmd[-1], {})
+                return stopped.exception.code
+        os.environ.pop('MIFBLENDER_HOST', None)
+        with patch.object(setup, 'find_blender_installs', return_value=[{'exe': sys.executable}]), \
+                patch.object(setup, '_serve_blender', launch):
+            self.assertEqual(setup.serve_headless([]), 0)
+            addon.start_server.assert_called_once_with(port=8792, token=None, verbose=True)
+            addon.token_store.read_or_create.assert_not_called()
+            addon.reset_mock()
+            args = ['--host', '127.0.0.1', '--token-file', str(token_path)]
+            addon.token_store.read_or_create.return_value = ('fixture', None)
+            addon.token_store.token_path.return_value = str(token_path)
+            self.assertEqual(setup.serve_headless(args), 0)
+            addon.start_server.assert_called_once_with(port=8792, token='fixture', verbose=True, host='127.0.0.1')
+            addon.reset_mock()
+            addon.token_store.read_or_create.return_value = ('unused', 'unwritable')
+            self.assertEqual(setup.serve_headless(args), 4)
+            addon.start_server.assert_not_called()
+
+    def test_sidebar_exposes_mode_before_custom_secret(self):
+        panel = (Path(setup.ADDON_DIR) / 'ui_panel.py').read_text(encoding='utf-8')
+        self.assertIn('col.prop(settings, "token_mode")', panel)
+        self.assertIn('if settings.token_mode == "CUSTOM":\n                col.prop(settings, "token")', panel)
 
     def test_timed_out_native_installer_recovers_before_returning(self):
         target = self.root / "scripts/addons/MifBlender"

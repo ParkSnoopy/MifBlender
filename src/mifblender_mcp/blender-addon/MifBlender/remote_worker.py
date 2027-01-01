@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared HTTP service: stores .blend bundles and returns full-size still renders.
+"""Shared native TCP and legacy HTTP service: .blend bundles and full-size renders.
 
 The Blender add-on serves this on its native port automatically. The standalone
 entry point remains available for deployments using a separate worker or gateway.
@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 DEFAULT_PORT = 8792
@@ -231,6 +232,157 @@ def _list_blends():
         rows.append({"blend": name, "bytes": info.st_size, "files": files,
                      "modified": int(info.st_mtime)})
     return rows
+
+
+def prepare_reply(endpoint, request, response):
+    """Attach only pictures produced by this successful operation, never a requested read path."""
+    if endpoint == "ping" and response.get("ok"):
+        response["nativeTransfer"] = 1
+    if not request.get("returnPictures") or not response.get("ok"):
+        return
+    if endpoint == "render_viewport":
+        files = response.get("files") or []
+    elif endpoint == "preview_garment":
+        files = [v["file"] for v in response.get("views", []) if v.get("file")]
+    else:
+        return
+    import base64
+    response.update(workerImages={}, imageTransport="tcp")
+    remaining = 16_000_000
+    for path in files[:4]:
+        try:
+            with open(path, "rb") as image:
+                raw = image.read(remaining + 1)
+            if len(raw) > remaining or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("expected PNG previews totaling at most 16 MB")
+            remaining -= len(raw)
+            response["workerImages"][path] = base64.b64encode(raw).decode("ascii")
+        except (ValueError, OSError) as exc:
+            response["imageError"] = str(exc)
+            break
+
+
+def handoff(server, sock, state, background, framing, params):
+    """After native authentication transfer ownership of one counted socket."""
+    def run():
+        try:
+            serve_native(sock, framing, params)
+        except OSError:
+            server._log("native transfer disconnected")
+        finally:
+            server._close_counted(sock)
+
+    state["transfer"] = True
+    if background:  # never occupy the select loop while waiting for binary data
+        try:
+            threading.Thread(target=run, name="MifBlenderTransfer", daemon=True).start()
+        except RuntimeError:
+            state.pop("transfer", None)
+            raise
+    else:
+        run()
+    return False
+
+
+# One authenticated native control frame, then a bounded binary body, never a
+# second command. Keep uploads out of the render/store lock until verified.
+TRANSFER_LIMIT = 512 * 1024 * 1024
+_TRANSFER_SLOT = threading.BoundedSemaphore(1)
+
+
+def _receive_bundle(sock, framing, params):
+    files = params.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= 1024:
+        raise ValueError("expected a bundle file list")
+    names, total = set(), 0
+    for item in files:
+        path = item.get("path") if isinstance(item, dict) else None
+        if not isinstance(path, str) or not path or _safe_name(path) != path or path.casefold() in names:
+            raise ValueError("unsafe or duplicate bundle path")
+        names.add(path.casefold())
+        if path.lower().endswith(".blend") and path != "scene.blend":
+            raise ValueError("only scene.blend may be a Blender file")
+        size = item.get("bytes")
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256"))):
+            raise ValueError("invalid size or SHA-256")
+        total += size
+    if "scene.blend" not in names or total > TRANSFER_LIMIT:
+        raise ValueError("missing scene.blend or bundle exceeds 512 MiB")
+    framing.send_json_message(sock, {"ok": True, "ready": True})
+    deadline = time.monotonic() + 300
+    parts = []
+    for item in files:
+        remaining = item["bytes"]
+        data = bytearray()
+        while remaining:
+            chunk = framing.recv_exact(sock, min(remaining, 1024 * 1024), deadline=deadline)
+            data.extend(chunk)
+            remaining -= len(chunk)
+        if hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise ValueError("upload SHA-256 mismatch; nothing published")
+        parts.append((item["path"], data))
+    return parts
+
+
+def _native_result(sock, framing, params):
+    if not isinstance(params, dict):
+        raise ValueError("expected native transfer parameters")
+    action = params.get("action")
+    if action == "list":
+        with STATE_LOCK:
+            return {"ok": True, "blends": _list_blends()}, None
+    name = params.get("name")
+    if not isinstance(name, str) or _blend_name(name) != name or not name:
+        raise ValueError("expected a single .blend name")
+    parts = _receive_bundle(sock, framing, params) if action in ("save", "overwrite") else None
+    with STATE_LOCK:
+        _require_storage()
+        if parts is not None:
+            return _save_bundle(name, parts, action == "overwrite"), None
+        folder = _bundle_path(name)
+        path = os.path.join(folder, "scene.blend")
+        if action == "delete":
+            removed = os.path.isfile(path)
+            if removed:
+                shutil.rmtree(folder)
+            return {"ok": True, "blend": name, "removed": removed}, None
+        if not os.path.isfile(path):
+            raise FileNotFoundError(name)
+        if action == "download":
+            with open(path, "rb") as f:
+                body = f.read(TRANSFER_LIMIT + 1)
+        elif action == "render":
+            frame, scene = params.get("frame"), params.get("scene")
+            if (frame is not None and type(frame) is not int) or (scene is not None and not isinstance(scene, str)):
+                raise ValueError("invalid frame or scene")
+            body = _render_stored(name, frame, scene)
+        else:
+            raise ValueError("unknown native transfer action")
+    if len(body) > TRANSFER_LIMIT:
+        raise ValueError("reply exceeds 512 MiB")
+    return {"ok": True, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}, body
+
+
+def serve_native(sock, framing, params):
+    sock.settimeout(30)
+    if not _TRANSFER_SLOT.acquire(False):
+        framing.send_json_message(sock, {"ok": False, "error": "another file transfer is active"})
+        return
+    try:
+        try:
+            result, body = _native_result(sock, framing, params)
+        except FileExistsError:
+            result, body = {"ok": False, "error": "blend already exists; use overwrite"}, None
+        except FileNotFoundError:
+            result, body = {"ok": False, "error": "stored blend not found"}, None
+        except (ValueError, RuntimeError, OSError) as exc:
+            result, body = {"ok": False, "error": str(exc)}, None
+        sock.settimeout(60)
+        framing.send_json_message(sock, dict(result, transport="tcp"))
+        if body is not None:
+            sock.sendall(body)
+    finally:
+        _TRANSFER_SLOT.release()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

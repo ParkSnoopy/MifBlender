@@ -1011,6 +1011,7 @@ def _execute(request):
         was = mesh_check.before() if checking and "variants" not in params else None
         response = ({"ok": False, "endpoint": endpoint, "nothingWritten": True, "error": refused} if refused else
                     _late_refusal(endpoint) or _dispatch(request, started))
+        remote_worker.prepare_reply(endpoint, request, response)
         response = game_ready_build.finish(endpoint, built, response)
         response = mesh_check.finish(was, response)
     except BaseException as exc:                                  # noqa: BLE001 - recorded, then re-raised untouched
@@ -1981,8 +1982,8 @@ class MifBlenderServer:
             self._clients = max(0, self._clients - 1)
 
     def _drop(self, client, st, why):
-        if st.get("http"):
-            return  # the HTTP handler owns this socket and its counted client slot
+        if st.get("http") or st.get("transfer"):
+            return  # the dedicated handler owns this socket and its counted client slot
         if why:
             self._log("client dropped: %s" % why)
         with self._count_lock:
@@ -2109,6 +2110,8 @@ class MifBlenderServer:
             bad = reqids.valid(rid)
             if bad:
                 return self._reply(client, {"ok": False, "endpoint": endpoint, "error": bad})
+        if endpoint == "worker_transfer_v1":
+            return remote_worker.handoff(self, client, st, background, framing, request.get("params"))
         if endpoint == "request_status":
             try:
                 answer = reqids.answer_status(dict(request.get("params") or {}))

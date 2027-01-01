@@ -671,7 +671,9 @@ class VIEW3D_PT_mifblender(Panel):
             col.prop(settings, "port")
             if hasattr(settings, "bind_host"):
                 col.prop(settings, "bind_host")
-            col.prop(settings, "token")
+            col.prop(settings, "token_mode")
+            if settings.token_mode == "CUSTOM":
+                col.prop(settings, "token")
             col.prop(settings, "job_timeout")
             body.prop(settings, "auto_start")
             body.prop(settings, "allow_run_python")

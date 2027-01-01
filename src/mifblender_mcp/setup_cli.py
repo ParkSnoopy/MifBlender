@@ -894,7 +894,15 @@ HEADLESS_EXPR = (
     "    print('MIFBLENDER_HEADLESS_ERROR the MifBlender add-on is not installed in this Blender: run mifblender-mcp setup, '\n"
     "          'or pass --scripts-dir to use a private copy', flush=True)\n"
     "    sys.exit(3)\n"
-    "ok = m.start_server(port=int(os.environ['MIFBLENDER_PORT']), token=os.environ.get('MIF_BLENDER_TOKEN'), verbose=True, host=os.environ.get('MIFBLENDER_HOST') or None)\n"   # blocks while it serves
+    "tok = os.environ.get('MIF_BLENDER_TOKEN')\n"
+    "if os.environ.get('MIFBLENDER_USE_TOKEN_FILE') == '1':\n"
+    "    tok, err = m.token_store.read_or_create()\n"
+    "    if err or not tok:\n"
+    "        print('MIFBLENDER_HEADLESS_ERROR ' + (err or 'empty token file'), flush=True)\n"
+    "        sys.exit(4)\n"
+    "    print('MIFBLENDER_HEADLESS_TOKENFILE ' + m.token_store.token_path(), flush=True)\n"
+    "host = os.environ.get('MIFBLENDER_HOST')\n"
+    "ok = m.start_server(port=int(os.environ['MIFBLENDER_PORT']), token=tok, verbose=True, **({'host': host} if host else {}))\n"
     "sys.exit(0 if ok else 5)\n"
 )
 
@@ -921,7 +929,7 @@ def parse_headless_args(argv):
     ap.add_argument("--host", help="IP address to bind (default 127.0.0.1; use a LAN IP or 0.0.0.0 to expose it)")
     ap.add_argument("--scripts-dir", help="a private scripts folder: the add-on is installed into it and Blender uses it "
                                           "(BLENDER_USER_SCRIPTS) instead of your own")
-    ap.add_argument("--token-file", help="where the token is kept (MIF_BLENDER_TOKEN_FILE); give the MCP server the same")
+    ap.add_argument("--token-file", help="require authentication with this token file (created if absent); set MIF_BLENDER_TOKEN_FILE on the client")
     ap.add_argument("--ready-timeout", type=float, default=180.0, help="seconds to wait for the add-on to listen")
     return ap.parse_args(argv)
 
@@ -967,6 +975,10 @@ def serve_headless(argv=None):
     env = dict(os.environ, MIFBLENDER_PORT=str(a.port))
     if a.host:
         env["MIFBLENDER_HOST"] = a.host
+    if a.token_file is not None and not a.token_file.strip():
+        print("mifblender serve-headless: --token-file needs a path", file=sys.stderr)
+        return 2
+    env["MIFBLENDER_USE_TOKEN_FILE"] = "1" if a.token_file is not None else "0"
     token_path = os.path.abspath(os.path.expanduser(a.token_file)) if a.token_file else token_file_path()
     env["MIF_BLENDER_TOKEN_FILE"] = token_path
     scripts = None

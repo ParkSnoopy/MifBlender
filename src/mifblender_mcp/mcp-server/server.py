@@ -2159,6 +2159,8 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
     if gap:
         return gap            # an older add-on would refuse a key this server's add-on takes: said before sending (L13030)
     frame = {"endpoint": op, "token": BLENDER_TOKEN, "params": body}
+    if op in ("render_viewport", "preview_garment") and BLENDER_HOST not in ("localhost", "127.0.0.1", "::1"):
+        frame["returnPictures"] = _IMAGE_MODE.get() is not False
     agent = _agent_tag()
     if agent:
         # The same caller tag the UE side gets as X-Mif-Agent. A top-level key beside endpoint and token,
@@ -5699,20 +5701,27 @@ def _er_server_version():
 @mcp.tool()
 def bl_error_report(file: str = None, days: int = 30, include_args: bool = False, journal: str = None,
                     overwrite: bool = None) -> dict:
-    "Write an anonymised report of failed MifBlender calls to a local JSON file; nothing is sent. It reads the call journal, so it works after a crash. include_args=True adds argument values."
+    "Write an anonymised report of failed calls locally. A remote session reads the worker's recent call_log window unless a local journal is specified. include_args=True adds argument values."
     if isinstance(days, bool) or not isinstance(days, (int, float)) or not 0 < days <= 3650:
         return {"ok": False, "error": "days is how far back to read, a number from 1 to 3650 (default 30). Nothing was written."}
     if include_args is not None and not isinstance(include_args, bool):
         return {"ok": False, "error": "include_args is true or false (default false). Nothing was written."}
     cur, prev = _er_journal_files(journal)
-    if not os.path.isfile(cur) and not os.path.isfile(prev):
+    remote = not journal and BLENDER_HOST not in ("127.0.0.1", "localhost", "::1")
+    if not remote and not os.path.isfile(cur) and not os.path.isfile(prev):
         return {"ok": False, "journal": cur, "error": (
             "no call journal at %s, so there is nothing to report. The add-on writes it unless its preference \"Write "
             "the call journal to disk\" is off; a Blender started with MIF_BLENDER_JOURNAL writes where that names - "
             "pass journal=<that file>. Nothing was written." % cur)}
     since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - float(days) * 86400))
     try:
-        calls, sessions, bad = _er_read([prev, cur], since)
+        if remote:
+            log = _blender("call_log", disk=True, since=since + "Z", limit=1000)
+            if not log.get("ok"):
+                return log
+            calls, sessions, bad = _remote_render().report_rows(log)
+        else:
+            calls, sessions, bad = _er_read([prev, cur], since)
     except OSError as exc:
         return {"ok": False, "journal": cur, "error": "the journal could not be read: %s. Nothing was written." % exc}
     if not calls:
@@ -5778,6 +5787,8 @@ def bl_error_report(file: str = None, days: int = 30, include_args: bool = False
         "unfinished": unfinished,
         "thisSession": session_ops,
     }
+    if remote:
+        report["journal"] = "remote call_log window (latest 512 KiB, up to 1000 calls and 20 sessions)"
     report["replaced"] = dict(counts)
     if not file:
         file = os.path.join(os.path.dirname(cur), "MifBlender_error_report_%s.json" % time.strftime("%Y%m%d-%H%M%S"))
@@ -5794,7 +5805,7 @@ def bl_error_report(file: str = None, days: int = 30, include_args: bool = False
             fh.write("\n")
     except OSError as exc:
         return {"ok": False, "file": file, "error": "the report could not be written: %s" % exc}
-    return {"ok": True, "file": file, "bytes": os.path.getsize(file), "journal": cur, "totals": report["totals"],
+    return {"ok": True, "file": file, "bytes": os.path.getsize(file), "journal": report.get("journal", cur), "totals": report["totals"],
             "topFailures": [{"op": g["op"], "count": g["count"], "errorShape": g["errorShape"][:120]}
                             for g in report["failures"][:5]],
             "replaced": report["replaced"], "argsIncluded": bool(include_args), "sent": False,
@@ -8446,7 +8457,7 @@ def bl_measure_neckline(body: str, center: list = None, neck_z: float = None, ar
 
 
 @mcp.tool()
-def bl_build_collar(neckline, center: list = None, segments: int = None, stand_height: float = None, ease: float = None,
+def bl_build_collar(neckline: list | dict, center: list | None = None, segments: int | None = None, stand_height: float | None = None, ease: float | None = None,
                     stand_rows: int = None, fold_gap: float = None, fall_width: float = None, fall_angle: float = None,
                     fall_rows: int = None, front_angle: float = None, front_gap: float = None,
                     point_drop: float = None, point_angle: float = None, point_span: float = None, shirt: str = None,
@@ -8979,7 +8990,7 @@ def bl_gather_loop(object: str, strength: float, loop: dict = None, group: str =
 
 
 @mcp.tool()
-def bl_trim_to_outline(object: str, radii, center: list = None, bone: dict = None, axis: list = None,
+def bl_trim_to_outline(object: str, radii: list | dict, center: list | None = None, bone: dict | None = None, axis: list | None = None,
                        front: list = None, keep: str = None, relax: int = None) -> dict:
     "Trim a Blender sheet to a smooth outline round an axis or bone - radii {front, side, back} or [[angleDeg, r], ...] - cutting along the curve, its new edge snapped onto it and relaxed on the original surface."
     return _blender("trim_to_outline", object=object, radii=radii, center=center, bone=bone, axis=axis, front=front,
@@ -9293,7 +9304,7 @@ def bl_uv_pack(object: str = None, uv_layer: str = None, margin: float = None, r
 
 
 @mcp.tool()
-def bl_uv_set_texel_density(object: str, texture_size, target: float = None, unit: str = None,
+def bl_uv_set_texel_density(object: str, texture_size: int | list, target: float | None = None, unit: str | None = None,
                             from_screen: dict = None, uv_layer: str = None, faces: list = None,
                             islands: list = None, mode: str = None, ladder: list = None, pack: bool = None,
                             margin: float = None) -> dict:
@@ -10014,7 +10025,7 @@ def bl_list_custom_properties(object: str, bone: str = None, limit: int = None, 
 
 
 @mcp.tool()
-def bl_set_custom_property(object: str, key: str, value=None, bone: str = None,
+def bl_set_custom_property(object: str, key: str, value: Any = None, bone: str | None = None,
                            min: float = None, max: float = None, description: str = None,
                            delete: bool = None, data: bool = None, library_overridable: bool = None,
                            type: Literal["FLOAT", "INT", "BOOL", "STRING"] = None) -> dict:
@@ -11490,7 +11501,8 @@ def bl_track_clip(clip: str = None, object: str = None, markers: list = None, de
 
 
 @mcp.tool()
-def bl_solve_clip(clip: str = None, object: str = None, keyframes=None, tripod: bool = None, refine: list = None,
+def bl_solve_clip(clip: str | None = None, object: str | None = None, keyframes: list[int] | Literal["AUTO"] | None = None,
+                  tripod: bool | None = None, refine: list | None = None,
                   clean: dict = None, rounds: dict = None) -> dict:
     "Solve a Blender movie clip's camera or object motion, then delete the worst tracks and re-solve in rounds to a target error; reports the error per round and per frame. Call mif_help(\"bl_solve_clip\") first."
     return _blender("solve_clip", clip=clip, object=object, keyframes=keyframes, tripod=tripod, refine=refine,
@@ -14990,14 +15002,24 @@ def _remote_worker_connection(worker_url):
     status = _blender("ping")  # reuse native listener identity checks and negotiated authentication
     if status.get("ok") is False or status.get("error"):
         return url, None, status
-    return _remote_worker_url(None), BLENDER_TOKEN if status.get("tokenSource") != "none" else None, None
+    token = BLENDER_TOKEN if status.get("tokenSource") != "none" else None
+    if status.get("nativeTransfer") == 1:
+        return functools.partial(_native_transfer, BLENDER_PORT), token, None
+    return _remote_worker_url(None), token, None
+
+
+def _native_transfer(port, token, params, pairs):
+    # The RPC socket must stay framed even after a cancelled binary transfer.
+    with socket.create_connection((BLENDER_HOST, port), timeout=BLENDER_CONNECT_TIMEOUT) as sock:
+        _bl_identify(port)
+        return _remote_render().exchange(sock, _bl_recv_exact, token, params, pairs)
 
 
 @mcp.tool()
 def bl_remote_blend(action: Literal["save", "overwrite", "download", "delete", "list"], name: str = None,
                     file: str = None, files: list[str] = None, output: str = None, overwrite: bool = None,
                     worker_url: str = None) -> dict:
-    "Manage .blend files stored on Blender over HTTP: save uploads a local .blend (files lists dependency files under its folder); overwrite replaces a stored name; download saves a stored .blend locally; delete removes it; list names them. worker_url defaults to MIF_RENDER_URL or the live Blender host and port. The implicit live endpoint reuses Blender authentication; an explicit worker_url or MIF_RENDER_URL uses MIF_RENDER_TOKEN instead."
+    "Manage .blend files on Blender over native TCP (explicit HTTP workers supported): save uploads a local .blend (files lists dependency files under its folder); overwrite replaces a stored name; download saves a stored .blend locally; delete removes it; list names them. worker_url defaults to MIF_RENDER_URL or the live Blender host and port. The implicit live endpoint reuses Blender authentication; an explicit worker_url or MIF_RENDER_URL uses MIF_RENDER_TOKEN instead."
     url, token, refusal = _remote_worker_connection(worker_url)
     if refusal is not None:
         return refusal
@@ -15007,7 +15029,7 @@ def bl_remote_blend(action: Literal["save", "overwrite", "download", "delete", "
 
 @mcp.tool()
 def bl_remote_render(blend: str, frame: int = None, scene: str = None, worker_url: str = None) -> dict:
-    "Render a .blend stored on Blender once as a full-size PNG over HTTP and return the full-size image directly; frame defaults to 1 and scene to the file's active scene. worker_url defaults to MIF_RENDER_URL or the live Blender host and port. The implicit live endpoint reuses Blender authentication; an explicit worker_url or MIF_RENDER_URL uses MIF_RENDER_TOKEN instead."
+    "Render a .blend stored on Blender once as a full-size PNG over native TCP (explicit HTTP workers supported) and return the full-size image directly; frame defaults to 1 and scene to the file's active scene. worker_url defaults to MIF_RENDER_URL or the live Blender host and port. The implicit live endpoint reuses Blender authentication; an explicit worker_url or MIF_RENDER_URL uses MIF_RENDER_TOKEN instead."
     url, token, refusal = _remote_worker_connection(worker_url)
     if refusal is not None:
         return refusal
@@ -16097,6 +16119,7 @@ def _with_pictures(name, arguments, blocks):
         return [first.model_copy(update={"text": json.dumps(reply)}) if b is first else b for b in blocks] + [
             ImageContent.model_validate({"type": "image", "data": raw_b64, "mimeType": "image/png"})]
     limits = reply.pop("_imageLimits", None) or [None, None]
+    worker_images = reply.pop("workerImages", None)
     inline = reply.get("image") if tool == "bl_render_still" else None
     if tool == "bl_render_still":
         files = []
@@ -16137,7 +16160,12 @@ def _with_pictures(name, arguments, blocks):
     fetched = []
     for path in files[:_IMAGES_PER_CALL]:
         try:
-            if os.environ.get("MIF_REMOTE_FILES") and not os.path.isfile(path):
+            if worker_images is not None:
+                if path not in worker_images:
+                    continue
+                raw = base64.b64decode(worker_images[path], validate=True)
+                shown.append((path, image.fit(raw, path, limits[0], limits[1])))
+            elif os.environ.get("MIF_REMOTE_FILES") and not os.path.isfile(path):
                 import remote_files
                 with remote_files.fetch(path) as (local, facts):
                     source, _kind = _picture_frame(local, os.path.dirname(local))

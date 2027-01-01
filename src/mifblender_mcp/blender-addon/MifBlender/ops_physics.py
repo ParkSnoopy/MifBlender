@@ -1734,7 +1734,8 @@ def op_add_fluid(params):
                          "settings and dropping it silently would leave you believing it was set. "
                          "NOTHING was changed." % (key, owner or "(unknown role)", kind))
 
-    obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
+    # With an explicit object, name belongs to the modifier (default "Fluid").
+    obj = get_object(take(params, "object" if "object" in params else "name", required=True), want_mesh=True)
     if any(m.type == "FLUID" for m in obj.modifiers):
         raise MifOpError("'%s' already has a fluid modifier. One object is one role - a domain that "
                          "is also a flow is not a thing Mantaflow solves. NOTHING was changed."

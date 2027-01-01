@@ -9,12 +9,13 @@ The add-on build workflow runs these checks against its actual ZIP before upload
 ```sh
 PYTHONPATH=src MIF_TEST_ADDON_ZIP=dist python3 tests/test_distribution.py -v
 python3 tests/test_install_transaction.py -v
+python3 tests/test_native_transfer.py -v
 python3 src/mifblender_mcp/mcp-server/mif_render_worker.py --selftest
 ```
 
 They verify archive/manifest correspondence, the packaged service and write-policy files, installer identity checks, default authentication, preservation of existing client settings, the open-Blender installation guard, and the shared-port service contracts. Filesystem transaction tests also exercise owned-process death, lock contention, interrupted restoration and commit cleanup, malformed journals and cross-filesystem preference restoration. The worker selftest uses an explicitly synthetic backend. These checks **do not certify real rendering or a Mac installation**.
 
-The hosted workflow also installs the exact release ZIP against the wheel in Blender 4.5.3 LTS, including cold restart, rejected updates and interrupted upgrade recovery. `--install-only --addon-zip <zip>` writes `installation-only.json`, never `verified.json`. Releases use a version and full commit ID; reruns compare existing ZIP bytes instead of replacing them.
+The hosted workflow also installs the exact release ZIP against the wheel in Blender 5.3.1, including cold restart, rejected updates and interrupted upgrade recovery. `--install-only --addon-zip <zip>` writes `installation-only.json`, never `verified.json`. Releases use a version and full commit ID; reruns compare existing ZIP bytes instead of replacing them.
 
 ## Real installed-wheel acceptance
 
@@ -36,7 +37,7 @@ Each case runs the same complete workflow through `mif_call`:
 3. Render with hardware GPU required and CPU fallback disabled. Validate the saved and returned PNG and inspect pixel statistics.
 4. Save the created scene directly into the managed blend store without adding a write-root exception.
 5. Download **that newly saved scene**, and compare its complete bytes with the saved file.
-6. Upload it, render through the HTTP worker and verify the returned PNG.
+6. Upload it, render through the native TCP worker and verify the returned PNG.
 7. Download it again, compare bytes, reopen with script execution disabled, and verify the same geometry. Delete the task-owned upload and read back its absence.
 
 No Blender, no working hardware GPU, an unavailable service or any incomplete step is a failure, not a skipped success. The verifier writes `verified.json` only after both cases pass. The report records the exact wheel SHA-256, device and output identities. Failed attempts produce `failed.json` instead; an existing output directory is refused to prevent stale success records.
@@ -58,6 +59,12 @@ uv pip install --python "$run/env/bin/python" "$run"/dist/*.whl
 ```
 
 These shell commands are for Linux/macOS; on Windows use the environment's `Scripts/python.exe`. Keep the selected device a physical GPU. The verifier refuses a software/CPU rendering route; it does not enable a fallback to make the check green.
+
+## Blender 5 tunnel sweep
+
+Run `python tests/verify_worker.py --host 10.77.0.2 --out .verification/sweep` in a source environment with `jsonschema` and Pillow. Use a fresh output directory and the worker's assigned address. This starts disposable GUI profiles on test port 18792, accepts only the same host, and uses separate client and worker homes. It does not test a second machine or change the running add-on. Use `--auth` for an ephemeral token.
+
+`summary.json` counts tools with a schema-valid success separately from worker dispatches and failed calls. Inspect each group's `calls.jsonl` for individual refusals. Service-dependent probes deliberately exercise guards without contacting ComfyUI, Roblox Studio or SSH seats. The overlap audit tests both refusal and success. The full run exits nonzero on any refusal; tool coverage is not a functional pass.
 
 ## Installation handoff
 

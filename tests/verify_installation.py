@@ -297,7 +297,23 @@ os._exit(23)
                 port = probe.getsockname()[1]
             server_env = dict(env)
             command = [sys.executable, "-m", "mifblender_mcp", "serve-headless", "--blender", str(blender),
-                       "--host", "127.0.0.1", "--port", str(port)]
+                       "--port", str(port)]
+            if not upgrade:
+                token_file = root / "explicit-token"
+                with OwnedProcess(command + ["--token-file", str(token_file)], server_env, root, "file-auth") as auth:
+                    auth.next_matching(lambda line: line.startswith("MifBlender serving on "))
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    request = urllib.request.Request("http://127.0.0.1:%d/blends" % port)
+                    try:
+                        opener.open(request, timeout=10).close()
+                    except urllib.error.HTTPError as error:
+                        require(error.code == 401, "wrong --token-file rejection")
+                    else:
+                        raise RuntimeError("--token-file accepted an unauthenticated request")
+                    request.add_header("Authorization", "Bearer " + token_file.read_text().strip())
+                    with opener.open(request, timeout=10) as response:
+                        require(response.status == 200, "--token-file authentication failed")
+            command += ["--host", "127.0.0.1"]
             # Do NOT pass --scripts-dir: it would reinstall and hide a broken installer result.
             with OwnedProcess(command, server_env, root, "blender") as server:
                 server.next_matching(lambda line: line.startswith("MifBlender serving on "))
@@ -350,12 +366,14 @@ os._exit(23)
                     verify_pixels(mcp, native)
                     saved = home / "remote_blends/native.blend/scene.blend"
                     mcp.call("bl_save_file", filepath=str(saved), copy=True)
-                    mcp.call("bl_remote_blend", action="list")
+                    listed = mcp.call("bl_remote_blend", action="list")
+                    require(listed.get("transport") == "tcp", "native file transport not negotiated")
                     downloaded = root / "downloaded-native.blend"
                     mcp.call("bl_remote_blend", action="download", name="native.blend", output=str(downloaded))
                     require(saved.read_bytes() == downloaded.read_bytes(), "the newly saved scene did not download intact")
                     mcp.call("bl_remote_blend", action="save", name="uploaded.blend", file=str(downloaded))
                     result = mcp.call("bl_remote_render", blend="uploaded.blend", scene=scene, frame=1)
+                    require(result.get("transport") == "tcp", "remote render did not use native transport")
                     png = mcp.images[0] if mcp.images else base64.b64decode(result.get("image", ""), validate=True)
                     verify_png(png, (128, 96))
                     worker = root / "worker-render.png"

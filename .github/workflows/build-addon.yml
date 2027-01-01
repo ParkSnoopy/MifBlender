@@ -34,14 +34,15 @@ jobs:
           set -euo pipefail
           python3 tests/test_distribution.py -v
           python3 tests/test_install_transaction.py -v
+          python3 tests/test_native_transfer.py -v
           python3 src/mifblender_mcp/mcp-server/mif_render_worker.py --selftest
       - name: Verify the release ZIP in isolated Blender profiles
         shell: bash
         run: |
           set -euo pipefail
-          archive=blender-4.5.3-linux-x64.tar.xz
-          curl -fsSL --retry 3 "https://download.blender.org/release/Blender4.5/$archive" -o "$RUNNER_TEMP/$archive"
-          printf '%s  %s\n' 975c58fcb244273838534bba771e64ad87739216b0f9b39a888531a49a72d845 "$RUNNER_TEMP/$archive" | sha256sum -c -
+          archive=blender-5.3.1-linux-x64.tar.xz
+          curl -fsSL --retry 3 "https://download.blender.org/release/Blender5.3/$archive" -o "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe "$RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
           python -m pip wheel --no-deps -w dist .
           python -m pip install dist/*.whl

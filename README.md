@@ -1,5 +1,7 @@
 # MifBlender
 
+This fork targets Blender 5.x. Worker verification uses Blender 5.3.1.
+
 ## Install MCP
 
 With [uv](https://docs.astral.sh/uv/) installed and Blender closed:
@@ -26,32 +28,23 @@ uvx --from git+https://github.com/ParkSnoopy/MifBlender.git \
 
 ## Remote file downloads and rendering
 
-Use upstream's **TCP `8792`** for both live Blender control and HTTP file/render
-requests. The gateway distinguishes the protocols and forwards native requests
-to a separate loopback listener without changing the add-on's token checks.
+For the bundled add-on, set its bind address to the worker’s trusted tunnel
+address. On the client set `MIF_BLENDER_HOST` to that same address and
+`MIF_BLENDER_ALLOW_REMOTE=1`. Leave the default TCP port `8792`. Fresh
+installs default to **Token: None**; an existing custom token is preserved.
+Use only a private, restricted tunnel: any peer that can reach a tokenless
+listener can control Blender, including running Python when enabled.
 
-On the Blender machine, set the add-on's bind address to `127.0.0.1` and its
-port to `18792`, or pass `--host 127.0.0.1 --port 18792` to `serve-headless`.
-Start the gateway from this checkout, after creating the workspace scratch
-directory:
+Leave `MIF_RENDER_URL` and `MIF_RENDER_TOKEN` unset for native transfers.
+`bl_remote_blend` and `bl_remote_render` use authenticated-as-configured,
+length-framed TCP connections to the live port. No extra service or shared
+folder is required. The bundle limit is 512 MiB. Explicit HTTP worker URLs
+and legacy HTTP-capable add-ons still work. Failed transfers are not replayed.
 
-```bash
-TMPDIR=/path/to/existing/workspace/tmp \
-  python3 src/mifblender_mcp/mcp-server/mif_render_worker.py \
-    --host 127.0.0.1 --addon-port 18792 --storage /path/to/workspace/blends
-```
-
-Forward tunnel traffic on `8792` to `127.0.0.1:8792` with a TCP proxy, not an
-HTTP-only proxy. The live MCP client keeps port `8792`, and `MIF_RENDER_URL`
-or the tool's `worker_url` should point to `http://<blender-host>:8792`. Set
-`MIF_BLENDER_ALLOW_REMOTE=1` only for a trusted tunnel: the native protocol
-does not encrypt its token, and the HTTP API does not authenticate clients.
-For HTTP-only operation, omit `--addon-port`; the worker still defaults to
-`8792` and the port must be free.
-
-`GET /blends` returns `200` even when the worker's store is empty. If the worker
-returns `503 storage_unavailable`, check its storage directory and stderr. If
-the connection closes without an HTTP response, compare the tunnel endpoint
-with `http://127.0.0.1:8792/blends` on the Blender machine. Live `bl_save_file`
-writes on the Blender host but does not publish a bundle to the worker. The
-download tool can only fetch a bundle in the worker's store.
+`bl_save_file` takes a **worker** path. To publish a new scene for download,
+save a copy to `<worker-home>/.mifbridge/remote_blends/example.blend/scene.blend`
+(or the configured storage root). Then use `bl_remote_blend` with
+`action="download"`, `name="example.blend"` and a **client** output path.
+Ordinary project saves are not published. Remote viewport and garment previews
+return up to four PNGs over TCP (16 MB total). Originals stay on the worker.
+The legacy SSH render-farm tools are separate from this workflow.
