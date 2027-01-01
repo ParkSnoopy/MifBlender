@@ -627,6 +627,8 @@ def op_render_viewport(params):
     sil_undo, sil_reply = [], None
     temp_wire = []
     written_frames = []
+    from .ops_look import KeptPose                                     # noqa: PLC0415
+    pose = KeptPose(sc).__enter__()
     try:
         sc.camera = cam
         if params.get("resolutionX") is not None:
@@ -700,6 +702,7 @@ def op_render_viewport(params):
         r.filepath = saved["fp"]
         r.image_settings.file_format = saved["fmt"]
         sc.frame_set(saved["frame"])
+        pose.__exit__()
     secs = time.time() - t0
     looks = [(p, _rv_is_blank(p)) for p in written]
     blank = [p for p, flat in looks if flat]
@@ -710,7 +713,7 @@ def op_render_viewport(params):
                                          "no window of this session shows a 3D View: a Workbench render with solid "
                                          "shading stands in for the viewport. Open a 3D View for the viewport route"),
            "frames": len(frames), "framesWritten": len(written), "files": written[:20], "camera": cam.name,
-           "seconds": round(secs, 3), "secondsPerFrame": round(secs / max(len(frames), 1), 4), **drew}
+           "seconds": round(secs, 3), "secondsPerFrame": round(secs / max(len(frames), 1), 4), **drew, **pose.reply}
     if route == "viewport":
         out["shading"] = drawn_as = next((s for h, a, s in view_drawn if a == "type"), None)
         if shader_wait is not None:

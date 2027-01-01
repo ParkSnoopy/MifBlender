@@ -35,6 +35,7 @@ its own, without the server - and a dev test fails when the two differ. Edit thi
 Standard library only.
 """
 
+import dis
 import json
 import math
 import os
@@ -550,7 +551,7 @@ def graphics_memory(pid):
 
 def _graphics_memory_pdh(pid):
     more_data, no_data, fmt_large = 0x800007D2, 0x800007D5, 0x400
-    none_here = ("Windows has no \"GPU Process Memory\" counter for this process: it has not used the graphics card "
+    none_here = ("Windows has no \"GPU Process Memory\" counter for this process: it holds none now "
                  "(a background Blender draws nothing until it renders)")
 
     class _Item(ctypes.Structure):              # PDH_FMT_COUNTERVALUE_ITEM_W with the 64-bit member of its union
@@ -643,7 +644,7 @@ def _graphics_memory_nvml(pid):
             if best is not None:
                 total, adapters = total + best, adapters + 1
         if not adapters:
-            return None, "the NVIDIA driver lists no graphics memory for this process: it has not used the graphics card"
+            return None, "the NVIDIA driver lists no graphics memory for this process: it holds none now"
         return {"dedicated": total, "shared": None, "adapters": adapters, "source": "the NVIDIA driver (libnvidia-ml)"}, None
     finally:
         nv.nvmlShutdown()
@@ -1018,6 +1019,92 @@ def busy_message(kind, held):
 
 # ---- the watchdog ----------------------------------------------------------------------------------------------------
 
+# HELPER THREADS ARE PARKED DURING A CALL, ON THE BLENDERS THAT DIE OF THEM (FOUND 2026-12-29). With Python 3.10 and 3.11
+# (Blender 3.6 to 5.0) the process dies when another Python thread runs at the moment an operator under temp_override looks
+# up its context. Bare bpy, no add-on: 3.6.23, 4.2.23, 4.4.3 and 5.0.1 die within seconds beside a thread that naps 0.1 ms;
+# 5.2.1 and 5.3.0 (Python 3.13) never, and none without the thread or without the override. The job watchdog walks every
+# process of the machine twice a second while a render or bake runs, and a mode change beside a running render killed 5.0.1
+# in 5 of 16 suite runs. So there server._execute brackets each call with main_enter / main_leave, and a helper thread
+# sleeps in Parker.nap: main_enter wakes it, waits until it stands at the gate, and only then lets the call begin. A call
+# longer than the thread's patience is looked in on all the same: a job may not eat the machine behind a long call.
+HOLD_THREADS = sys.version_info < (3, 12)
+WATCH_PATIENCE = 5.0
+_CALL = [None]                  # the running call's gate: a lock the main thread holds until the call ends, new for each call
+_PARKERS = []
+
+
+def _block(gate, seconds):
+    return gate.acquire(True, seconds)
+
+
+_ASLEEP = {i.offset for i in dis.get_instructions(_block) if i.opname in ("PRECALL", "CALL", "CALL_METHOD")}
+
+
+class Parker:
+    """How one helper thread sleeps between its looks. `patience`: seconds it stays parked in one call. `poke`: wakes it out
+    of a wait of its own (the sentry's select)."""
+
+    def __init__(self, patience, poke=None):
+        self.patience, self.poke, self.tid = patience, poke, None
+        self.kick = threading.Lock()
+        self.kick.acquire()
+        _PARKERS.append(self)
+
+    def nap(self, seconds):
+        """Sleep `seconds`, or until a call that began meanwhile has ended or outlasted `patience`."""
+        self.tid = threading.get_ident()
+        if not HOLD_THREADS:
+            time.sleep(seconds)
+            return
+        if _CALL[0] is None and not self.kick.acquire(True, seconds) and _CALL[0] is None:
+            return
+        gate = _CALL[0]
+        if gate is not None and _block(gate, self.patience):
+            gate.release()
+
+    def asleep(self):
+        """Is it inside this call's own wait (not still on its way out of the last one's)? "Parked" said by the thread itself comes a few instructions too early: 4.2.23
+        died in that gap. The caller holds the GIL, so a thread whose frame stands on that call runs no Python."""
+        f = sys._current_frames().get(self.tid)
+        return (f is not None and f.f_code is _block.__code__ and f.f_lasti in _ASLEEP
+                and f.f_locals.get("gate") is _CALL[0])
+
+    def settle(self, limit=2.0):
+        """The main thread, in a call: wait until this thread sleeps at the call's gate."""
+        end = time.monotonic() + limit
+        while self in _PARKERS and not self.asleep() and time.monotonic() < end:
+            time.sleep(0.0002)
+
+    def close(self):
+        if self in _PARKERS:
+            _PARKERS.remove(self)
+
+
+def main_enter():
+    """The main thread begins a call: returns once every helper thread sleeps. True goes to main_leave."""
+    if not HOLD_THREADS or _CALL[0] is not None:
+        return False                            # another Python, or a call inside a call
+    gate = threading.Lock()
+    gate.acquire()
+    _CALL[0] = gate
+    for p in list(_PARKERS):
+        try:
+            p.kick.release()
+        except RuntimeError:                    # still has the last call's
+            pass
+        if p.poke is not None:
+            p.poke()
+    for p in list(_PARKERS):
+        p.settle()
+    return True
+
+
+def main_leave(entered):
+    if entered:
+        gate, _CALL[0] = _CALL[0], None
+        gate.release()
+
+
 class Watch:
     """A job under watch: its peak tree memory, and whether the watchdog ended it."""
 
@@ -1056,9 +1143,18 @@ def watch(proc, sid=None, limit=None, kind="job", interval=0.5):
     if sid:
         attach(sid, proc.pid)
 
+    parker = Parker(WATCH_PATIENCE)
+
     def run():
         try:
+            looked = 0.0
             while proc.poll() is None:
+                due = looked + interval - time.monotonic()
+                if due > 0 or (HOLD_THREADS and not looked and _CALL[0] is not None):
+                    looked = looked or time.monotonic() - interval
+                    parker.nap(max(due, 0.0))
+                    continue
+                looked = time.monotonic()
                 used, _n = tree_memory_bytes(proc.pid)
                 w.peak = max(w.peak, used)
                 lim = w.limit
@@ -1067,26 +1163,29 @@ def watch(proc, sid=None, limit=None, kind="job", interval=0.5):
                     w.killed = {"bytes": used, "limit": lim, "pids": pids,
                                 "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
                     break
-                time.sleep(interval)
         finally:
+            parker.close()
             release(sid)
             w.done.set()
 
     threading.Thread(target=run, name="mif-childjob-%s" % kind, daemon=True).start()
+    if HOLD_THREADS and _CALL[0] is not None:   # started inside a call, as render_animation does
+        parker.settle()
     return w
 
 
-def start(args, kind, label="", limit_gb=None, **popen_kwargs):
+def start(args, kind, label="", limit_gb=None, slot=True, **popen_kwargs):
     """Start a heavy job: a slot, the child with no window, the watchdog. (Popen, Watch, None) or (None, None, the
-    refusal) when every slot is taken or the program could not start (the slot is freed again then)."""
+    refusal) when every slot is taken or the program could not start (the slot is freed again then). slot False is for a
+    child that is known to be light (a small file read): the watchdog and its memory ceiling, no place in the queue."""
     # the ceiling first (FOUND 2026-11-22): memory_limit_bytes raises on a non-finite one, and read after Popen that left
     # a child running with its slot held and no watchdog
     try:
         limit = None if limit_gb is None else memory_limit_bytes(limit_gb)
     except ValueError as exc:
         return None, None, "%s not started: %s" % (kind, exc)
-    sid, held = acquire(kind, label)
-    if sid is None:
+    sid, held = acquire(kind, label) if slot else (None, None)
+    if slot and sid is None:
         return None, None, busy_message(kind, held)
     try:
         proc = subprocess.Popen(args, **hidden(popen_kwargs))
@@ -1096,7 +1195,7 @@ def start(args, kind, label="", limit_gb=None, **popen_kwargs):
     return proc, watch(proc, sid, limit, kind), None
 
 
-def run(args, kind, label="", limit_gb=None, timeout=None, **popen_kwargs):
+def run(args, kind, label="", limit_gb=None, timeout=None, slot=True, **popen_kwargs):
     """subprocess.run's shape for a heavy job: (CompletedProcess or None, the watch report, the refusal or None). The
     output is read through pipes (stdout and stderr captured as text unless the caller says otherwise); past `timeout`
     seconds the tree is ended and the report says timedOut."""
@@ -1104,7 +1203,7 @@ def run(args, kind, label="", limit_gb=None, timeout=None, **popen_kwargs):
     popen_kwargs.setdefault("stdout", subprocess.PIPE)
     popen_kwargs.setdefault("stderr", subprocess.PIPE)
     popen_kwargs.setdefault("text", True)
-    proc, w, refusal = start(args, kind, label, limit_gb, **popen_kwargs)
+    proc, w, refusal = start(args, kind, label, limit_gb, slot, **popen_kwargs)
     if proc is None:
         return None, None, refusal
     timed_out = False

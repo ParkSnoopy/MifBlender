@@ -37,7 +37,7 @@ from .ops_common import (MifOpError, finite_floats, get_object, reject_unknown, 
                          take_int)
 from . import drawcheck
 from . import ops_nodes as N
-from .ops_material import is_stop_pair
+from .ops_material import _check_ramp_stops, _write_ramp_stops, is_stop_pair
 
 SPEC_FORMAT = "mif.nodegraph/1"
 _TREE_TYPES = ("GeometryNodeTree", "ShaderNodeTree", "CompositorNodeTree")
@@ -299,6 +299,7 @@ def _check_spec(spec, tail, what="spec"):
             raise MifOpError("%s node '%s' has unknown key(s) %s. %s" % (what, row["name"], extra, tail))
         names.append(row["name"])
         _check_socket_rows(what, row, tail)
+        _check_shape_rows(what, row, tail)
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         raise MifOpError("%s names node(s) %s more than once. %s" % (what, dup, tail))
@@ -392,47 +393,162 @@ def _set_items(node, items, tail):
                 coll[len(coll) - 1].name = row["name"]
 
 
+_RAMP_KEYS = ("interpolation", "colorMode", "hueInterpolation", "stops", "elements", "stopCount")
+_CURVES_KEYS = ("curves", "useClip", "clip")
+
+
+def ramp_stops_asked(ramp):
+    """A colorRamp's stops, under our name (stops) or under Blender's own (elements)."""
+    return ramp.get("stops") if ramp.get("stops") is not None else ramp.get("elements")
+
+
+def _check_shape_rows(what, row, tail):
+    """A node's colorRamp, curveMapping and items, refused before anything is built (found in use 2026-12-27): a ramp
+    written {elements: [...]}, Blender's own word, built with its colors dropped, the ramp black to white, and the reply
+    said matchesSpec true. A key nobody reads is refused here, and the read-back compares ramps and curves."""
+    who = "%s node '%s'" % (what, row["name"])
+    ramp = row.get("colorRamp")
+    if ramp is not None:
+        if not isinstance(ramp, dict):
+            raise MifOpError("%s colorRamp is {stops [{position, color}], interpolation, colorMode, hueInterpolation}, got "
+                             "%r. %s" % (who, ramp, tail))
+        extra = sorted(str(k) for k in set(ramp) - set(_RAMP_KEYS))
+        if extra:
+            raise MifOpError("%s colorRamp has unknown key(s) %s - it takes stops (or elements), interpolation, colorMode, "
+                             "hueInterpolation. %s" % (who, extra, tail))
+        if ramp.get("stops") is not None and ramp.get("elements") is not None:
+            raise MifOpError("%s colorRamp has both stops and elements, two names for one list - pass one. %s" % (who, tail))
+        if ramp_stops_asked(ramp) is not None:
+            try:
+                _check_ramp_stops(ramp_stops_asked(ramp), tail)
+            except MifOpError as exc:
+                raise MifOpError("%s colorRamp: %s" % (who, exc)) from None
+    cm = row.get("curveMapping")
+    if cm is not None:
+        if not isinstance(cm, dict):
+            raise MifOpError("%s curveMapping is {curves {component: [[x, y, handle]]}, useClip, clip}, got %r. %s"
+                             % (who, cm, tail))
+        extra = sorted(str(k) for k in set(cm) - set(_CURVES_KEYS))
+        if extra:
+            raise MifOpError("%s curveMapping has unknown key(s) %s - it takes curves {component: [[x, y, handle]]}, useClip, "
+                             "clip. %s" % (who, extra, tail))
+        curves = cm.get("curves")
+        if curves is not None and not isinstance(curves, dict):
+            raise MifOpError("%s curveMapping curves is {component: [[x, y, handle]]} (R, G, B, C; X, Y, Z; VALUE), got %r. %s"
+                             % (who, curves, tail))
+        for comp, pts in (curves or {}).items():
+            if not isinstance(pts, list) or len(pts) < 2 or not all(
+                    isinstance(p, (list, tuple)) and len(p) in (2, 3) and (len(p) == 2 or isinstance(p[2], str))
+                    for p in pts):
+                raise MifOpError("%s curveMapping curve %s is two or more [x, y] or [x, y, handle], got %r. %s"
+                                 % (who, comp, pts, tail))
+            for p in pts:
+                finite_floats(list(p[:2]), "curveMapping.curves.%s" % comp)
+                if len(p) == 3 and p[2].upper() not in N._CURVEMAP_HANDLES:
+                    raise MifOpError("%s curveMapping curve %s has handle %r; use %s. %s"
+                                     % (who, comp, p[2], ", ".join(N._CURVEMAP_HANDLES), tail))
+        clip = cm.get("clip")
+        if clip is not None:
+            if not isinstance(clip, list) or len(clip) != 4:
+                raise MifOpError("%s curveMapping clip is [minX, minY, maxX, maxY], got %r. %s" % (who, clip, tail))
+            lo_x, lo_y, hi_x, hi_y = finite_floats(clip, "curveMapping.clip")
+            if lo_x > hi_x or lo_y > hi_y:
+                raise MifOpError("%s curveMapping clip %r has a minimum above its maximum ([minX, minY, maxX, maxY]). %s"
+                                 % (who, clip, tail))
+    items = row.get("items")
+    if items is not None:
+        if not isinstance(items, dict):
+            raise MifOpError("%s items is {collection: [{name, type}]}, got %r. %s" % (who, items, tail))
+        for cname, rows in items.items():
+            for k, it in enumerate(rows if isinstance(rows, list) else [rows] if rows is not None else []):
+                extra = sorted(str(x) for x in set(it) - {"name", "type"}) if isinstance(it, dict) else None
+                if not isinstance(rows, list) or extra is None or extra:
+                    raise MifOpError("%s items %s is a list of {name, type}%s, got %r. %s"
+                                     % (who, cname, "; unknown key(s) %s in row %d" % (extra, k) if extra else "",
+                                        it if isinstance(rows, list) else rows, tail))
+
+
 def _set_ramp(node, ramp, tail):
+    if not isinstance(ramp, dict):
+        return
     cr = getattr(node, "color_ramp", None)
-    if cr is None or not isinstance(ramp, dict):
-        return
-    stops = ramp.get("stops") or []
-    if len(stops) < 1:
-        return
-    for k in ("interpolation", "colorMode", "hueInterpolation"):
-        attr = {"interpolation": "interpolation", "colorMode": "color_mode", "hueInterpolation": "hue_interpolation"}[k]
+    if cr is None:
+        raise MifOpError("node '%s' (%s) has no color ramp on this build, and the spec gives it a colorRamp. %s"
+                         % (node.name, node.bl_idname, tail))
+    # the mode first: in HSV or HSL the interpolation's names are the hue's
+    for k, attr in (("colorMode", "color_mode"), ("interpolation", "interpolation"), ("hueInterpolation", "hue_interpolation")):
         if ramp.get(k) is not None and hasattr(cr, attr):
-            setattr(cr, attr, ramp[k])
-    els = cr.elements
-    while len(els) > len(stops):
-        els.remove(els[len(els) - 1])
-    while len(els) < len(stops):
-        els.new(0.5)
-    stops = [{"position": s[0], "color": s[1]} if is_stop_pair(s) else s for s in stops]
-    for s in stops:
-        if not isinstance(s, dict):
-            raise MifOpError("node '%s' colorRamp stops are {position, color} objects or [position, color] pairs, got %r. %s"
-                             % (node.name, s, tail))
-    for e, st in zip(els, sorted(stops, key=lambda s: s.get("position", 0.0))):
-        e.position = float(st.get("position", 0.0))
-        rgba = finite_floats(list(st.get("color") or [0, 0, 0, 1]), "colorRamp.color")
-        e.color = tuple(rgba + [1.0] if len(rgba) == 3 else rgba)
+            try:
+                setattr(cr, attr, ramp[k])
+            except (TypeError, ValueError) as exc:
+                raise MifOpError("node '%s' colorRamp.%s would not take %r: %s. %s" % (node.name, k, ramp[k], exc, tail))
+    if ramp_stops_asked(ramp) is not None:
+        _write_ramp_stops(cr, _check_ramp_stops(ramp_stops_asked(ramp), tail))
 
 
-def _set_curves(node, cm):
-    if not isinstance(cm, dict) or getattr(node, "mapping", None) is None:
-        return
+def _curve_names(node):
     names = N._CURVEMAP_COMPONENTS.get(node.bl_idname)
-    rows = []
-    for i, cu in enumerate(node.mapping.curves):
-        key = names[i] if names and i < len(names) else ("VALUE" if len(node.mapping.curves) == 1 else str(i))
-        pts = (cm.get("curves") or {}).get(key)
-        if pts:
-            rows.append((i, [(float(p[0]), float(p[1]), str(p[2])) for p in pts]))
-    if "useClip" in cm:
-        node.mapping.use_clip = bool(cm["useClip"])
+    n = len(node.mapping.curves)
+    return [names[i] if names and i < len(names) else ("VALUE" if n == 1 else str(i)) for i in range(n)]
+
+
+def _set_curves(node, cm, tail):
+    if not isinstance(cm, dict):
+        return
+    mp = getattr(node, "mapping", None)
+    if mp is None or not hasattr(mp, "curves"):
+        raise MifOpError("node '%s' (%s) has no curves on this build, and the spec gives it a curveMapping. %s"
+                         % (node.name, node.bl_idname, tail))
+    names, curves = _curve_names(node), cm.get("curves") or {}
+    unknown = sorted(set(curves) - set(names))
+    if unknown:
+        raise MifOpError("node '%s' (%s) has no curve %s; its curves are %s. %s"
+                         % (node.name, node.bl_idname, ", ".join(unknown), ", ".join(names), tail))
+    if cm.get("clip") is not None:
+        lo_x, lo_y, hi_x, hi_y = (float(v) for v in cm["clip"])
+        # Blender holds each side of the range against the other, so the range is opened before it is closed
+        mp.clip_min_x, mp.clip_min_y = min(lo_x, mp.clip_min_x), min(lo_y, mp.clip_min_y)
+        mp.clip_max_x, mp.clip_max_y = hi_x, hi_y
+        mp.clip_min_x, mp.clip_min_y = lo_x, lo_y
+    if cm.get("useClip") is not None:
+        mp.use_clip = bool(cm["useClip"])
+    rows = [(i, sorted(((float(p[0]), float(p[1]), str(p[2]).upper() if len(p) == 3 else "AUTO") for p in curves[key]),
+                       key=lambda t: t[0])) for i, key in enumerate(names) if curves.get(key)]
     if rows:
         N._curvemap_write(node, rows)
+
+
+def _shape_differences(name, a, b):
+    """What a node's color ramp and curves read, against what its spec row asked: only what the spec names is compared."""
+    out = []
+
+    def far(x, y):
+        return len(x) != len(y) or any(abs(float(p) - float(q)) > 1e-4 for p, q in zip(x, y))
+    want, got = a.get("colorRamp"), b.get("colorRamp")
+    if isinstance(want, dict):
+        got = got or {}
+        for k in ("interpolation", "colorMode", "hueInterpolation"):
+            if want.get(k) is not None and want[k] != got.get(k):
+                out.append("%s.colorRamp.%s reads %r, spec %r" % (name, k, got.get(k), want[k]))
+        if ramp_stops_asked(want) is not None:
+            ws = sorted(_check_ramp_stops(ramp_stops_asked(want)), key=lambda s: s[0])
+            gs = _check_ramp_stops(ramp_stops_asked(got)) if ramp_stops_asked(got) else []
+            if len(ws) != len(gs) or any(far([p] + c, [q] + d) for (p, c), (q, d) in zip(ws, gs)):
+                out.append("%s.colorRamp stops read %s, spec %s" % (name, [[p, c] for p, c in gs], [[p, c] for p, c in ws]))
+    want, got = a.get("curveMapping"), b.get("curveMapping")
+    if isinstance(want, dict):
+        got = got or {}
+        if want.get("useClip") is not None and bool(want["useClip"]) != got.get("useClip"):
+            out.append("%s.curveMapping.useClip reads %r, spec %r" % (name, got.get("useClip"), want["useClip"]))
+        if want.get("clip") is not None and far(want["clip"], got.get("clip") or []):
+            out.append("%s.curveMapping.clip reads %s, spec %s" % (name, got.get("clip"), want["clip"]))
+        for comp, pts in (want.get("curves") or {}).items():
+            have = (got.get("curves") or {}).get(comp) or []
+            wp = sorted((list(p) for p in pts), key=lambda p: p[0])
+            if len(wp) != len(have) or any(far(p[:2], q[:2]) or (len(p) == 3 and p[2].upper() != q[2])
+                                           for p, q in zip(wp, have)):
+                out.append("%s.curveMapping curve %s reads %s, spec %s" % (name, comp, have, wp))
+    return out
 
 
 def _check_socket_rows(what, row, tail):
@@ -612,7 +728,7 @@ def _fill(tree, spec, group_map, tail, read_as=None):
                 unwritten.append("%s.%s: %s" % (node.name, key, (text[:-len(tail)] if tail and text.endswith(tail)
                                                                  else text).strip().rstrip(".")))
         _set_ramp(node, row.get("colorRamp"), tail)
-        _set_curves(node, row.get("curveMapping"))
+        _set_curves(node, row.get("curveMapping"), tail)
     if unwritten:
         raise MifOpError("%d node setting(s) would not go in: %s. %s" % (len(unwritten), "; ".join(unwritten[:8]),
                                                                         tail))
@@ -689,6 +805,7 @@ def spec_differences(want, got):
             for i, val in av.items():
                 if i in bv and _norm(val) != _norm(bv[i]):
                     diffs.append("%s %s %d reads %r, spec %r" % (name, side[:-1], i, bv[i], val))
+        diffs += _shape_differences(name, a, b)
     wl = sorted(tuple(x) for x in want.get("links") or [])
     gl = sorted(tuple(x) for x in got.get("links") or [])
     for lk in sorted(set(wl) ^ set(gl)):
@@ -759,7 +876,9 @@ def op_build_node_graph(params):
                        open, description, parent, sockets [interface index]}] (4.0+; nested panels 4.4+), nodes [{name,
                        type (bl_idname), location, width, label, parent, mute, hide, properties, nodeGroup,
                        pairedOutput, items {collection: [{name, type}]}, inputs [{i, id, value}] (one number on a
-                       colour input is that grey), outputs [{i, value}] (a Value or RGB node's own value), colorRamp, curveMapping}], links [[fromNode, output, toNode, input]] (a socket's index, name or
+                       colour input is that grey), outputs [{i, value}] (a Value or RGB node's own value), colorRamp {stops [{position,
+                       color}] (elements is read as stops), interpolation, colorMode, hueInterpolation}, curveMapping {curves
+                       {component: [[x, y, handle]]}, useClip, clip}}], links [[fromNode, output, toNode, input]] (a socket's index, name or
                        identifier; linksReadAs gives the index each name was read as), groups {name: spec}}
       specFile (str)   instead of spec: a .json file holding it (a generator's output, so a big spec does not pass
                        inline); refused beside spec, or when missing or not JSON
@@ -859,7 +978,7 @@ def op_build_node_graph(params):
            "differences": diffs[:_LIMIT_DIFFS]}
     if read_as:
         out["linksReadAs"] = read_as[:_LIMIT_DIFFS]
-    pairs = [r["name"] for r in spec["nodes"] if any(is_stop_pair(s) for s in (r.get("colorRamp") or {}).get("stops") or [])]
+    pairs = [r["name"] for r in spec["nodes"] if any(is_stop_pair(s) for s in ramp_stops_asked(r.get("colorRamp") or {}) or [])]
     if pairs:
         out["stopsReadAs"] = {"nodes": pairs, "form": "[position, color]"}
     if len(diffs) > _LIMIT_DIFFS:

@@ -101,6 +101,8 @@ Add a light and a camera, then render one small still and have it returned as a 
 
 **Render small, and look.** `bl_render_still` can return the image to the model as a picture, at a cost of about 800 tokens. A file path in a reply shows the agent nothing.
 
+**Look without touching the scene.** `bl_look` (1.5.9) shows what is there now from up to four sides, framed and lit for you, and changes nothing. Name an object to go close, or a spot on a joined mesh; ask for `frames` to see an animation as one sheet, or `light` viewer to see the colors as a file viewer shows them. Use it after each step, and keep `bl_render_still` for the picture you want to keep.
+
 **Then put the settings back.** A still render writes its resolution, sample count, output path and frame into the scene, and they stay there after the render. A small test still leaves the scene small.
 
 > **What goes wrong: the lighting that "wasn't there"**

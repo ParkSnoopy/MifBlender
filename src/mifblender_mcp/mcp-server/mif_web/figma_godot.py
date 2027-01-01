@@ -75,6 +75,10 @@ def _image(n, paint, images, target, project):
         if type(asset) is not int or asset <= 0:
             return "image needs its published Roblox image assetId alongside file"
         n["image"] = "rbxassetid://%d" % asset
+    elif target == "unreal":
+        if any(n.get(k + "Radius", n.get("cornerRadius", 0)) for k in _CORNERS) or n.get("strokes"):
+            return "a picture with round corners or a stroke is not mapped to UMG"
+        n["image"] = path
     else:
         if project:
             assets = os.path.realpath(os.path.join(project, "Assets"))
@@ -144,10 +148,10 @@ def _unsupported(n, positioned, target, images, project):
         widths = [n.get("stroke" + s + "Weight", n.get("strokeWeight")) for s in _SIDES]
         if not all(_number(w) and w >= 0 for w in widths):
             return "missing or mixed stroke widths"
-        if target == "roblox" and len(set(widths)) != 1:
-            return "UIStroke needs the same width on every side"
-        if target == "unity" and n.get("strokeAlign", "INSIDE") != "INSIDE":
-            return "UI Toolkit borders need inside strokes"
+        if target in ("roblox", "unreal") and len(set(widths)) != 1:
+            return "%s needs the same width on every side" % ("UIStroke" if target == "roblox" else "a Slate outline")
+        if target in ("unity", "unreal") and n.get("strokeAlign", "INSIDE") != "INSIDE":
+            return "%s need inside strokes" % ("UI Toolkit borders" if target == "unity" else "Slate outlines")
         n["border"] = {"color": stroke["color"], "widths": widths, "align": n.get("strokeAlign", "INSIDE")}
     if kind == "TEXT":
         if not isinstance(n.get("characters"), str) or not _number(n.get("fontSize")) or n["fontSize"] < 1:
@@ -387,16 +391,16 @@ def _read_back(gd, scene, expected):
 def send(node, scene, name, overwrite, dry_run, target="godot", folder=None, project=None, studio=None, images=None):
     if not isinstance(node, str) or not node.strip():
         return {"ok": False, "error": "Give a Figma frame id or name."}
-    if target not in ("godot", "unity", "roblox"):
-        return {"ok": False, "error": "Choose target godot, unity or roblox."}
-    if scene is not None and (target != "godot" or not isinstance(scene, str) or not scene.endswith((".tscn", ".scn"))):
+    if target not in ("godot", "unity", "roblox", "unreal"):
+        return {"ok": False, "error": "Choose target godot, unity, roblox or unreal."}
+    if scene is not None and target != "unreal" and (target != "godot" or not isinstance(scene, str) or not scene.endswith((".tscn", ".scn"))):
         return {"ok": False, "error": "Use scene only for Godot, for example res://_mif/Card.tscn."}
     if name is not None and not isinstance(name, str):
         return {"ok": False, "error": "Give a string for the root name."}
     if type(overwrite) is not bool or type(dry_run) is not bool:
         return {"ok": False, "error": "Give true or false for overwrite and dryRun."}
     if images is not None and (target == "godot" or not isinstance(images, dict)):
-        return {"ok": False, "error": "For Unity or Roblox give images as an object keyed by node id or image hash."}
+        return {"ok": False, "error": "For Unity, Roblox or Unreal give images as an object keyed by node id or image hash."}
     if project is not None:
         if target != "unity" or not isinstance(project, str) or not project.strip():
             return {"ok": False, "error": "Use project only for Unity and give the project's folder."}
@@ -405,7 +409,7 @@ def send(node, scene, name, overwrite, dry_run, target="godot", folder=None, pro
             return {"ok": False, "error": "Choose a Unity project folder containing Assets."}
     if studio is not None and (target != "roblox" or type(studio) is not int or studio <= 0):
         return {"ok": False, "error": "For Roblox give the connected Studio process id from rbx_status."}
-    if folder is not None and (target == "godot" or project or studio or not isinstance(folder, str) or not folder.strip()):
+    if folder is not None and (target in ("godot", "unreal") or project or studio or not isinstance(folder, str) or not folder.strip()):
         return {"ok": False, "error": "Use folder for Unity or Roblox file output without project or studio."}
     source = _read(node)
     if not source.get("ok"):
@@ -414,6 +418,9 @@ def send(node, scene, name, overwrite, dry_run, target="godot", folder=None, pro
     out["dryRun"] = dry_run
     if not out["ok"]:
         return out
+    if target == "unreal":
+        from mif_web import figma_umg
+        return figma_umg.write(out, layers, tokens, scene, overwrite)
     if target != "godot":
         from mif_web import figma_engines
         return figma_engines.write(out, layers, tokens, folder, project, studio, overwrite)

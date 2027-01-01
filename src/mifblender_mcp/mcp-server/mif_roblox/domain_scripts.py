@@ -11,8 +11,8 @@ and 5.10, the internal notes "Scripts and diagnostics").
                          types game, workspace and script from the place's tree and the catalog (luau_types.py) so a
                          wrong Instance member is found; format runs a formatter installed on this machine
     rbx_script_profile   ScriptProfilerService in a play server (rbx_play_probe kind profile): top functions
-    rbx_cloud_luau       Open Cloud Luau Execution: a script run on Roblox's servers against a published place version,
-                         with the person's own key; never inside the plugin
+    rbx_cloud_luau       Open Cloud Luau Execution: a script or specs on Roblox's servers, including a gate that saves
+                         a test place and runs against its returned version, with the person's own key
 
 Every Studio member used here is the dump's (0.748), cited in the internal notes. Nothing here edits the plugin: each composite is
 built from rbx_call, rbx_watch, rbx_run_mode, rbx_script_documents and the script_scan op, and every write is read back.
@@ -21,14 +21,17 @@ so importing either first works.
 
 NEVER RAISE: every failure is {"ok": False, ...}.
 """
+import base64
+import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, List, Union
 
 __all__ = ["rbx_script_readonly", "rbx_script_edit_range", "rbx_script_analyze", "rbx_script_profile", "rbx_device_state",
            "rbx_cloud_luau", "rbx_flagged"]
@@ -288,7 +291,7 @@ ANALYZE_TIMEOUT = 120
 # Roblox's own globals (create.roblox.com/docs/reference/engine/globals/RobloxGlobals), its data types
 # (/reference/engine/datatypes) and the task library: declared in .luaurc so a stock analyzer, which knows Luau's
 # builtins only, does not report every one as an unknown global. They are declared untyped: luau-analyze takes no
-# definitions file (0.748 measured), so in this pass a wrong member on an Instance is not caught (said in the answer).
+# definitions file (0.748 measured). Both passes declare the types named in annotations separately.
 # sourcemap true adds the typed pass (_typed_pass, luau_types.py), which binds typed values over these names.
 ROBLOX_GLOBALS = (
     "delay", "DebuggerManager", "elapsedTime", "PluginManager", "printidentity", "settings", "spawn", "stats", "tick",
@@ -328,7 +331,8 @@ FORMATTER = None
 # Typed-pass diagnostics that are the generated types' doing and not the script's (luau-analyze 0.748, new solver,
 # measured 2026-11-22): indexing a typed instance with a string that is not a literal (workspace[name]).
 NOT_FINDINGS = re.compile(r"^Cannot add indexer to table")
-_MEMBER = re.compile(r"^(?:Key '(?P<a>[^']+)' not found in table|Cannot add property '(?P<b>[^']+)' to table) '(?P<t>[NUGS]\w*)'")
+_MEMBER = re.compile(r"^(?:Key '(?P<a>[^']+)' not found in table|Cannot add property '(?P<b>[^']+)' to table) "
+                     r"'(?P<t>[NUG]\d+|S_\w+)'")
 BASE_PREFIX = "do end "
 
 
@@ -373,7 +377,11 @@ def _place_tree(T):
     return root, None
 
 
-def _typed_pass(cmd, tmp, sources, files, place):
+def _diagnostic_key(d):
+    return (str(d["script"]), d["line"], d["column"], d["kind"], d["message"])
+
+
+def _typed_pass(cmd, tmp, sources, files, place, annotations):
     """The strict pass with the place's types bound, less what the same strict pass reports without them. Answers
     (findings, info): each finding a diagnostic with source "roblox-types"; info counts the scripts the pass is proven
     on (its canary line was reported) and names the rest."""
@@ -389,41 +397,34 @@ def _typed_pass(cmd, tmp, sources, files, place):
         text, bound = place.module(s["source"], place.script_node(s.get("path")))
         with open(os.path.join(typed, "t%05d.luau" % i), "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        pre = LT.prefix("t%05d" % i, bound)
-        shift[name] = len(pre)
-        last[name] = s["source"].count("\n") + 1
+        declarations, code, _start = annotations[i]
+        pre = LT.prefix("t%05d" % i, bound) + declarations
+        shift[name] = (1, 0, len(pre))
+        last[name] = code.count("\n") + 1
         with open(os.path.join(typed, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(pre + s["source"] + LT.canary())
+            f.write(pre + code + LT.canary())
         with open(os.path.join(base, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(BASE_PREFIX + s["source"])
+            f.write(BASE_PREFIX + code)
     same = {n: n for n in files}
 
     def run(folder, shifts):
         p, err = _run_tool(cmd, folder, files)
         if err:
             return None, None, err
-        diags, raw = parse_diagnostics((p.stdout or "") + "\n" + (p.stderr or ""), same)
-        out = []
-        for d in diags:
-            if d["line"] == 1:
-                if d["column"] <= shifts[d["script"]]:
-                    continue                      # the prefix's own line: an unused typed local, never the script's
-                d = dict(d, column=d["column"] - shifts[d["script"]])
-            out.append(d)
-        return out, raw, None
+        diags, raw = parse_diagnostics((p.stdout or "") + "\n" + (p.stderr or ""), same, shifts)
+        return diags, raw, None
 
     t_diags, t_raw, err = run(typed, shift)
     if err:
         return None, err
-    b_diags, b_raw, err = run(base, {n: len(BASE_PREFIX) for n in files})
+    b_diags, b_raw, err = run(base, {n: (1, 0, len(BASE_PREFIX)) for n in files})
     if err:
         return None, err
-    known = {(d["script"], d["line"], d["column"], d["kind"], d["message"]) for d in b_diags}
+    known = {_diagnostic_key(d) for d in b_diags}
     proven = {d["script"] for d in t_diags if d["line"] > last[d["script"]]}
     findings = []
     for d in t_diags:
-        if d["line"] > last[d["script"]] or NOT_FINDINGS.match(d["message"]) \
-                or (d["script"], d["line"], d["column"], d["kind"], d["message"]) in known:
+        if d["line"] > last[d["script"]] or NOT_FINDINGS.match(d["message"]) or _diagnostic_key(d) in known:
             continue
         m = _MEMBER.match(d["message"])
         msg = d["message"]
@@ -480,8 +481,8 @@ def _format_pass(tmp, sources, files):
     return out
 
 
-def parse_diagnostics(text, files):
-    """(diagnostics, unparsed lines). files maps the written file's base name to the script path."""
+def parse_diagnostics(text, files, shifts=None):
+    """(diagnostics, unparsed lines). shifts maps a file to (line, bytes before the prefix, prefix length)."""
     diags, raw = [], []
     for line in (text or "").splitlines():
         s = line.strip()
@@ -492,7 +493,14 @@ def parse_diagnostics(text, files):
             if m:
                 base = os.path.basename(m.group("file").strip())
                 if base in files:
-                    diags.append({"script": files[base], "line": int(m.group("line")), "column": int(m.group("col")),
+                    lineno, col = int(m.group("line")), int(m.group("col"))
+                    if shifts and base in shifts:
+                        at, before, length = shifts[base]
+                        if lineno == at and col > before:
+                            if col <= before + length:
+                                break                 # a diagnostic on the generated prefix itself
+                            col -= length
+                    diags.append({"script": files[base], "line": lineno, "column": col,
                                   "kind": m.group("kind"), "message": m.group("msg").strip()})
                     break
         else:
@@ -543,12 +551,14 @@ def rbx_script_analyze(root: Any = "game", mode: str = None, max_scripts: int = 
         return {"ok": False, "scanned": r.get("scanned", 0),
                 "error": "no scripts under %s: nothing was analyzed" % (_V().join_path(parts) or "game")}
     sources = sources[:max_scripts]
-    place = None
-    if sourcemap:
-        from mif_roblox import luau_types
+    from mif_roblox import luau_types
+    scans = [luau_types.annotation_names(s["source"]) for s in sources]
+    place = cat = None
+    if sourcemap or any(names or enums for names, enums, _start in scans):
         cat, err = T._catalog()
         if err:
             return err
+    if sourcemap:
         tree, err = _place_tree(T)
         if err:
             return err
@@ -556,12 +566,19 @@ def rbx_script_analyze(root: Any = "game", mode: str = None, max_scripts: int = 
     typed = fmt = None
     tmp = tempfile.mkdtemp(prefix="mif_luau_")
     try:
-        files = {}
+        files, shifts, annotations = {}, {}, []
         for i, s in enumerate(sources):
             base = "s%05d.luau" % i
             files[base] = _V().join_path(s.get("path"))
+            declarations, code, start = luau_types.annotation_types(s["source"], scans[i], cat)
+            annotations.append((declarations, code, start))
+            if declarations:
+                # A prefix before --!strict or --!nocheck would silently change the script's mode.
+                head = code[:start]
+                shifts[base] = (head.count("\n") + 1, len(head.rsplit("\n", 1)[-1].encode("utf-8")), len(declarations))
+                code = head + declarations + code[start:]
             with open(os.path.join(tmp, base), "w", encoding="utf-8", newline="\n") as f:
-                f.write(s["source"])
+                f.write(code)
         with open(os.path.join(tmp, ".luaurc"), "w", encoding="utf-8") as f:
             json.dump({"languageMode": MODES[mode], "globals": list(ROBLOX_GLOBALS)}, f)
         t0 = time.time()
@@ -574,11 +591,14 @@ def rbx_script_analyze(root: Any = "game", mode: str = None, max_scripts: int = 
         except OSError as exc:
             return {"ok": False, "ran": False, "refusedRule": "tool-missing", "analyzer": cmd[-1],
                     "error": "the analyzer could not start: %s" % exc}
-        diags, raw = parse_diagnostics((p.stdout or "") + "\n" + (p.stderr or ""), files)
+        diags, raw = parse_diagnostics((p.stdout or "") + "\n" + (p.stderr or ""), files, shifts)
         if place is not None:
-            found, typed = _typed_pass(cmd, tmp, sources, files, place)
+            found, typed = _typed_pass(cmd, tmp, sources, files, place, annotations)
             if found is None:
                 return dict(typed, analyzer=cmd[-1])
+            # Strict scripts can already have reported the same annotated member in the plain pass.
+            added = {_diagnostic_key(d) for d in found}
+            diags = [d for d in diags if _diagnostic_key(d) not in added]
             diags = sorted(diags + found, key=lambda d: (d["script"], d["line"], d["column"]))
         if format:
             fmt = _format_pass(tmp, sources, files)
@@ -597,8 +617,9 @@ def rbx_script_analyze(root: Any = "game", mode: str = None, max_scripts: int = 
             out["types"]["error"] = ("the typed pass reported its canary on no script: this analyzer did not check "
                                      "the place's types, and the answer is the untyped one")
     else:
-        out["typesNote"] = ("ran untyped: a wrong member of an Instance is not found. sourcemap true types game, "
-                            "workspace and script from the place's tree and the catalog")
+        out["typesNote"] = ("Roblox globals are untyped. Class annotations use the catalog in both passes. "
+                            "Strict checks their members. sourcemap true also types game, workspace and script "
+                            "from the place's tree and the catalog")
     if fmt is not None:
         out["format"] = fmt
     if MODES[mode] == "nonstrict":
@@ -741,7 +762,14 @@ def rbx_flagged(limit: int = 50) -> dict:
 # scripts, ten unfinished tasks a place.
 CLOUD_DONE = ("COMPLETE", "FAILED", "CANCELLED")
 CLOUD_POLL_EVERY = 2.0  # get-task allows 200 a minute
+CLOUD_CREATES = 5
 MAX_SCRIPT = 4 * 1024 * 1024
+GATE_LOG_MESSAGES = 50
+GATE_LOG_CHARS = 4000
+GATE_LIMITS = ("Server and client scripts do not start, physics does not run and players are absent. "
+               "Run tests that need any of these in a Studio play session.")
+GATE_NOTE = ("This gate only saves a test version. Publishing is a separate call. Whether a task sees a Saved "
+             "version has not been measured on a live universe.")
 # Decision 5: a write to live data is refused unless the call says allow_live_write. A cloud task
 # runs against the published place's real data stores, so a script that names a live-data service or a write method is
 # refused without it. Players:BanAsync and UnbanAsync change the experience's real ban list and Player:Kick removes a
@@ -757,55 +785,389 @@ def _oc():
     return opencloud
 
 
-def _cloud_read(OC, key, task_path, poll_timeout, poll_every):
-    """Poll one task to the end, then its logs. (dict) - never raises."""
+def _cloud_read(OC, key, task_path, poll_timeout, poll_every, once=False):
+    """Poll to the end and read logs, or take one turn in a spec batch's poll loop."""
     t0 = time.time()
     polls, task, waited = 0, None, 0.0
+    options = {"timeout": min(60, poll_timeout), "tries": 1} if once else {}
     while True:
-        st, task, w = OC._call("GET", "/cloud/v2/" + task_path, key)
+        st, task, w = OC._call("GET", "/cloud/v2/" + task_path, key, **options)
         waited += w
         polls += 1
         if st != 200 or not isinstance(task, dict):
             return {"ok": False, "ran": True, "outcomeUnknown": True, "taskPath": task_path, "polls": polls,
                     "status": st, "body": task,
-                    "error": "reading %s answered %s%s" % (task_path, st, "; " + CLOUD_SCOPE_HINT if st in (401, 403) else "")}
-        if task.get("state") in CLOUD_DONE or time.time() - t0 >= poll_timeout:
+                    "error": "reading %s answered %s%s; read it again with task_path" % (
+                        task_path, st, "; " + CLOUD_SCOPE_HINT if st in (401, 403) else "")}
+        if once or task.get("state") in CLOUD_DONE or time.time() - t0 >= poll_timeout:
             break
         time.sleep(poll_every)
+    output = task.get("output")
     out = {"taskPath": task_path, "state": task.get("state"), "polls": polls, "rateLimitWaitSeconds": waited,
-           "results": (task.get("output") or {}).get("results"), "taskError": task.get("error"),
+           "results": output.get("results") if isinstance(output, dict) else None, "taskError": task.get("error"),
            "createTime": task.get("createTime"), "updateTime": task.get("updateTime")}
     if task.get("state") not in CLOUD_DONE:
-        out.update(ok=False, ran=True, outcomeUnknown=True,
-                   error="the task was %s after %ss; read it again with task_path" % (task.get("state"), poll_timeout))
+        if not once:
+            out.update(ok=False, ran=True, outcomeUnknown=True,
+                       error="the task was %s after %ss; read it again with task_path" % (task.get("state"), poll_timeout))
         return out
-    lst, logs, _w = OC._call("GET", "/cloud/v2/" + task_path + "/logs?view=STRUCTURED", key)
+    out["ok"] = task.get("state") == "COMPLETE"
+    out["ran"] = True
+    if not out["ok"]:
+        err = task.get("error")
+        err = err if isinstance(err, dict) else {"message": err}
+        out["error"] = "the task ended %s: %s %s" % (task.get("state"), err.get("code"), err.get("message") or "")
+    if once:
+        return out
+    return _cloud_logs(OC, key, out)
+
+
+def _cloud_logs(OC, key, out, bounded=False):
+    """Read the first structured log page. A gate shares the answer between several tasks."""
+    options = {"tries": 1} if bounded else {}
+    lst, logs, _w = OC._call("GET", "/cloud/v2/" + out["taskPath"] + "/logs?view=STRUCTURED", key, **options)
     messages = []
     if lst == 200 and isinstance(logs, dict):
         for page in logs.get("luauExecutionSessionTaskLogs") or []:
+            if not isinstance(page, dict):
+                continue
             for m in page.get("structuredMessages") or []:
-                messages.append({"type": m.get("messageType"), "message": m.get("message"), "time": m.get("createTime")})
+                if isinstance(m, dict):
+                    messages.append({"type": m.get("messageType"), "message": m.get("message"), "time": m.get("createTime")})
             if not page.get("structuredMessages"):
                 messages.extend({"type": None, "message": x} for x in page.get("messages") or [])
         out["logsMore"] = bool(logs.get("nextPageToken"))
     else:
-        out["logsError"] = {"status": lst, "body": logs}
+        out["logsError"] = {"status": lst, "error": "read this task's logs again with task_path"} if bounded else {
+            "status": lst, "body": logs}
+    if bounded:
+        # Redact before cutting, including keys that arrived as JSON escapes.
+        kept, left = [], GATE_LOG_CHARS
+        for m in OC.redact(messages, key):
+            if len(kept) == GATE_LOG_MESSAGES or left == 0:
+                break
+            text = str(m.get("message") or "")
+            kept.append(dict(m, message=text[:left]))
+            left -= len(kept[-1]["message"])
+            if len(text) > len(kept[-1]["message"]):
+                out["logsCut"] = True
+        out["logsCut"] = bool(out.get("logsCut") or out.get("logsMore") or len(kept) < len(messages))
+        messages = kept
     out["logs"] = messages
-    out["ok"] = task.get("state") == "COMPLETE"
-    out["ran"] = True
+    return out
+
+
+def _cloud_create(OC, key, path, script, timeout_seconds, timeout=60, tries=3):
+    body = json.dumps({"script": script, "timeout": "%ds" % timeout_seconds}).encode("utf-8")
+    # A lost create reply can mean the script is already running. Only a definite 429 permits a retry.
+    st, created, waited = OC._call("POST", path, key, body, "application/json", timeout=timeout, tries=tries)
+    task = created.get("path") if isinstance(created, dict) else None
+    if OC.outcome_unknown(st) or (st == 200 and not (isinstance(task, str) and task)):
+        return {"ok": False, "ran": None, "outcomeUnknown": True, "createStatus": st, "body": created,
+                "error": "POST %s answered %s without a usable task path. The script may be running. It was sent once "
+                         "and not again; read the place's Luau tasks before running it again" % (path, st or "nothing")}
+    if st != 200:
+        hint = "; " + CLOUD_SCOPE_HINT if st in (401, 403) else ""
+        return {"ok": False, "ran": st != 0, "createStatus": st, "body": created,
+                "error": "POST %s answered %s%s" % (path, st, hint)}
+    return {"ok": True, "taskPath": task, "createStatus": st, "createRateLimitWaitSeconds": waited}
+
+
+def _cloud_spec_sources(paths, file, allow_live_write, blob=None):
+    """Check the whole batch before spending a create. Each spec gets its own reachable store bindings."""
+    from mif_roblox import domain_logic as DL, logic_luau as LU, requires
+    V = _V()
+    got, refusal = DL._audit_sources("game", file, None, 20000, blob=blob)
+    info = {"sourcesRead": [], "sourcesUnread": [], "unresolved": []}
+    if got is None:
+        return None, dict(refusal, ok=False, ran=False, sourcesRead=[], sourcesUnread=[V.join_path(p) for p in paths])
+    sources, origin, truncated, where = got
+    info.update(where, origin=origin, truncated=truncated)
+    by_path = {}
+    for s in sources:
+        k = tuple(s["path"])
+        by_path[k] = None if k in by_path else s
+    unsafe, bindings, read, unread = [], [], set(), set()
+    live_write = None
+    for root in paths:
+        pending, seen, stores = [tuple(root)], set(), []
+        while pending:
+            p = pending.pop()
+            if p in seen:
+                continue
+            seen.add(p)
+            s = by_path.get(p)
+            if (not s or s.get("className") != "ModuleScript" or not isinstance(s.get("source"), str)
+                    or not s["source"].strip()):
+                unread.add(p)
+                continue
+            read.add(p)
+            src = s["source"].replace("\r\n", "\n")
+            store = None
+            for match in LIVE_WRITE.finditer(src):
+                text = match.group(0)
+                if text.endswith(("BanAsync", "UnbanAsync", "Kick")):
+                    if allow_live_write is not True and live_write is None:
+                        live_write = {"path": V.join_path(list(p)), "matched": text}
+                    # A later store write still refuses the batch even when moderation was allowed.
+                    continue
+                store = text
+                break
+            if store:
+                # A flag mentioned in a comment, or a real service call beside the seam, proves nothing.
+                name = p[-1]
+                save = name.endswith("Store") and LU.render(LU.SAVE_MODULE, name[:-5])
+                prompt = name.endswith("Prompt") and any(
+                    src.strip() == LU.render(LU.PROMPT_MODULE, name[:-6], kind=k).strip() for k in DL.PROMPT_KINDS)
+                if (save and src.strip() == save.strip()) or prompt:
+                    stores.append(list(p))
+                    # The only require in these exact templates is the Studio-only stand-in.
+                    continue
+                field = "matched" if store.startswith(":") else "service"
+                unsafe.append({"path": V.join_path(list(p)), field: store})
+            for line, _expr, target in requires.references(s):
+                if target:
+                    pending.append(tuple(target))
+                else:
+                    info["unresolved"].append({"path": V.join_path(list(p)), "line": line})
+        bindings.append(stores)
+    info["sourcesRead"] = [V.join_path(list(p)) for p in sorted(read)]
+    info["sourcesUnread"] = [V.join_path(list(p)) for p in sorted(unread)]
+    if unsafe:
+        return None, dict(info, ok=False, ran=False, refusedRule="stand-in-not-forced", unsafe=unsafe,
+                          error="a module names a live store service or write method without a verified test chooser. "
+                                "Use the current save or prompt scaffold, or run the spec in Studio")
+    if live_write:
+        return None, dict(info, ok=False, ran=False, refusedRule="live-write", **live_write,
+                          error="%s names %r, which can affect live players. Pass allow_live_write true only when "
+                                "that action is intended" % (V.path_text(live_write["path"]), live_write["matched"]))
+    if unread or info["unresolved"] or truncated:
+        return None, dict(info, ok=False, ran=False, refusedRule="source-unread",
+                          error="the spec or a dependency could not be checked. Give a complete place file, check "
+                                "ModuleScript paths and use static requires")
+    return bindings, info
+
+
+def _cloud_spec_result(row, task):
+    """Keep the task identity separate from the report returned by the place."""
+    from mif_roblox import domain_logic as DL
+    row["polls"] += task["polls"]
+    if task.get("state"):
+        row["state"] = task["state"]
+    if task.get("outcomeUnknown"):
+        row.update(outcomeUnknown=True, error=task["error"], status=task.get("status"))
+        return True
+    if row["state"] not in CLOUD_DONE:
+        return False
+    if not task.get("ok"):
+        row.update(error=task["error"], taskError=task.get("taskError"))
+        return True
+    results = task.get("results")
+    raw = results[0] if isinstance(results, list) and len(results) == 1 else None
+    report = DL._spec_result(raw)
+    # An explicit empty suite is a failure. A missing or damaged report leaves the outcome unknown.
+    if (not isinstance(raw, dict) or type(raw.get("ok")) is not bool
+            or not (raw.get("ok") is False and raw.get("error")) and (
+                not isinstance(raw.get("cases"), list)
+                or raw["cases"] and "cases" not in report)):
+        row["outcomeUnknown"] = True
+    cases = report.get("cases")
+    if isinstance(cases, list) and all(isinstance(c, dict) for c in cases):
+        row["cases"] = cases
+    passed = sum(c.get("ok") is True and c.get("timedOut") is False and c.get("error") == ""
+                 for c in row["cases"])
+    row.update(total=len(row["cases"]), passed=passed, failed=len(row["cases"]) - passed,
+               ok=report.get("ok") is True and bool(row["cases"]) and passed == len(row["cases"])
+               and not report.get("notRun") and not report.get("error") and not report.get("timedOut")
+               and not row.get("outcomeUnknown"), error=report.get("error"))
+    for field in ("refusedRule", "notRun", "timedOut"):
+        if field in report:
+            row[field] = report[field]
+    if not row["ok"] and not row["error"]:
+        row["error"] = "the spec did not finish every case; inspect cases and run it again"
+    return True
+
+
+def _cloud_specs(OC, key, path, paths, file, timeout_seconds, poll_timeout, plan, allow_live_write,
+                 blob=None, fixture=None):
+    from mif_roblox import logic_luau as LU
+    start = time.monotonic()
+    names = [_V().join_path(p) for p in paths]
+    bindings, info = _cloud_spec_sources(paths, file, allow_live_write, blob)
+    out = dict(info, createPlan=plan, ok=False, ran=False, notRun=names)
+    if bindings is None:
+        return out
+    # Each fixture byte takes four characters in the runner. Refuse a large one before expanding it.
+    if fixture is not None and len(fixture) * 4 >= MAX_SCRIPT:
+        return dict(out, refusedRule="size", error="the fixture alone fills the 4 MB script limit. Use a smaller fixture")
+    scripts = [LU.spec_runner(_T().PLUGIN_FILE, p, stores, fixture) for p, stores in zip(paths, bindings)]
+    if any(len(s.encode("utf-8")) > MAX_SCRIPT for s in scripts):
+        return dict(out, refusedRule="size", error="a spec runner exceeds 4 MB. Shorten the module paths or fixture")
+    if blob is not None:
+        # The source check and the save must see the same bytes even if Studio saves the file again.
+        save = "/universes/v1/%d/places/%d/versions?versionType=Saved" % (plan["universeId"], plan["placeId"])
+        ctype = "application/xml" if file.lower().endswith(".rbxlx") else "application/octet-stream"
+        st, answer, _w = OC._call("POST", save, key, blob, ctype, timeout=300, tries=1)
+        version = answer.get("versionNumber") if isinstance(answer, dict) else None
+        out["saveStatus"] = st
+        if OC.outcome_unknown(st) or (200 <= st < 300 and (st != 200 or type(version) is not int or version <= 0)):
+            return dict(out, ran=None, outcomeUnknown=True, gate="unknown",
+                        error="the save answered %s without a usable version number. It was sent once. Check the test "
+                              "place's versions before saving again. No task was created" % (st or "nothing"))
+        if st != 200:
+            step = "Check the place file and its universe and place ids"
+            if st in (401, 403):
+                step = "Give the key universe-places:write for this experience"
+            elif OC.session_held(answer):
+                step = "Close Studio sessions holding this test place and wait for the edit session to end"
+            elif st == 429:
+                step = "Wait for the place save rate limit to clear"
+            return dict(out, gate="fail", refusedRule="save-refused", answer=answer,
+                        error="Roblox refused the test place save (%s). %s. No task was created" % (st, step))
+        out.update(versionId=version, versionNumber=version)
+        path += "/versions/%d" % version
+        start = time.monotonic()
+    path += "/luau-execution-session-tasks"
+    deadline = start + poll_timeout
+    if plan["minimumWaitSeconds"]:
+        logging.getLogger(__name__).warning(plan["message"])
+    rows = [{"path": n, "taskPath": None, "state": "NOT_RUN", "cases": [], "error": None, "ok": False,
+             "polls": 0, "total": 0, "passed": 0, "failed": 0} for n in names]
+    out.update(specs=rows, notRun=[], specCount=len(rows))
+    pending, sent = [], []
+    i, next_poll = 0, start
+    while i < len(rows) or pending:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        # Keep polling earlier tasks while waiting for a slot in the rolling create window.
+        next_create = sent[-CLOUD_CREATES] + 60 if len(sent) >= CLOUD_CREATES else start
+        if i < len(rows) and now >= next_create:
+            row = rows[i]
+            sent.append(now)
+            created = _cloud_create(OC, key, path, scripts[i], timeout_seconds, min(60, deadline - now), tries=1)
+            row["createStatus"] = created["createStatus"]
+            if blob is not None and created["ok"]:
+                prefix = path.removeprefix("/cloud/v2/").rsplit("/", 1)[0] + "/luau-execution-sessions/"
+                if not created["taskPath"].startswith(prefix):
+                    created.update(ok=False, outcomeUnknown=True,
+                                   error="the returned task path does not identify the saved test version. "
+                                         "Check the place's tasks before running again")
+            if created["ok"]:
+                row.update(taskPath=created["taskPath"], state="QUEUED")
+                pending.append(row)
+                out["ran"] = True
+                i += 1
+                continue
+            row["error"] = created["error"]
+            out.update(createStatus=created["createStatus"], error=created["error"])
+            if created["createStatus"] == 429:
+                opened = sum(bool(r["taskPath"]) and r["state"] not in CLOUD_DONE for r in rows)
+                out.update(refusedRule="tasks-full", openTasks=opened,
+                           error="Roblox refused another task (429) with %d tasks still open from this call. "
+                                 "Wait for tasks to finish, then run only notRun" % opened)
+                row["error"] = out["error"]
+            elif created.get("outcomeUnknown"):
+                row.update(state="UNKNOWN", outcomeUnknown=True)
+                out["outcomeUnknown"] = True
+                if not out["ran"]:
+                    out["ran"] = None
+                i += 1
+            out["notRun"] = names[i:]
+            i = len(rows)
+            continue
+        if pending and now >= next_poll:
+            # One read per task per round. Ten open tasks need at least three seconds between rounds.
+            next_poll = now + max(CLOUD_POLL_EVERY, len(pending) * 60 / 200)
+            for row in pending[:]:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                task = _cloud_read(OC, key, row["taskPath"], left, 0, once=True)
+                if _cloud_spec_result(row, task):
+                    pending.remove(row)
+            continue
+        wake = min(deadline, next_create if i < len(rows) else deadline, next_poll if pending else deadline)
+        time.sleep(max(0, wake - time.monotonic()))
+    if i < len(rows) or pending:
+        out["timedOut"] = True
+        out.setdefault("error", "poll_timeout expired. Read unfinished tasks with task_path and run only notRun")
+        if i < len(rows):
+            out["notRun"] = names[i:]
+        for row in pending:
+            row.update(outcomeUnknown=True, error="poll_timeout expired; read this task again with task_path")
+    for row in rows:
+        if row["state"] == "NOT_RUN" and not row["error"]:
+            row["error"] = "no task was created; run this spec separately"
+    if any(r.get("outcomeUnknown") for r in rows):
+        out["outcomeUnknown"] = True
+    out.update(created=sum(bool(r["taskPath"]) for r in rows),
+               completed=sum(r["state"] == "COMPLETE" for r in rows),
+               specsPassed=sum(r["ok"] for r in rows), seconds=round(time.monotonic() - start, 2))
+    for field in ("total", "passed", "failed"):
+        out[field] = sum(r[field] for r in rows)
+    out["ok"] = bool(rows) and out["specsPassed"] == len(rows) and out["total"] > 0
     if not out["ok"]:
-        err = task.get("error") or {}
-        out["error"] = "the task ended %s: %s %s" % (task.get("state"), err.get("code"), err.get("message") or "")
+        out.setdefault("error", "one or more specs failed or could not be read; inspect specs and their taskPath values")
+    if blob is not None:
+        out.update(failures=[], logLimit={"messages": GATE_LOG_MESSAGES, "characters": GATE_LOG_CHARS})
+        for row in rows:
+            if row["ok"]:
+                continue
+            for case in row["cases"]:
+                if case.get("ok") is not True or case.get("timedOut") is not False or case.get("error") != "":
+                    out["failures"].append(dict(case, spec=row["path"]))
+            if row.get("refusedRule") == "spec-missing" or "published spec ModuleScript path" in str(row["error"]):
+                row["error"] += (" The task may not see the Saved version. Check the module path and verify this "
+                                 "version on the test place before relying on the gate.")
+            if row["taskPath"]:
+                _cloud_logs(OC, key, row, bounded=True)
+        if (out.get("outcomeUnknown") or out["notRun"] or out.get("timedOut")
+                or any(r.get("notRun") or r["state"] == "CANCELLED" for r in rows)):
+            out.update(gate="unknown", outcomeUnknown=True, ok=False)
+        elif out["ok"] and out["completed"] == len(rows) and out["passed"] == out["total"] and out["total"] > 0:
+            out["gate"] = "pass"
+        else:
+            out.update(gate="fail", ok=False)
     return out
 
 
 def rbx_cloud_luau(universe_id: int = None, place_id: int = None, script: str = None, version_id: int = None,
                    timeout_seconds: int = 60, confirm: bool = False, allow_live_write: bool = False,
-                   task_path: str = None, poll_timeout: float = 330, allow_ids: list = None) -> dict:
-    "Roblox Open Cloud: run a Luau script on Roblox's servers against a PUBLISHED place (its latest version, or version_id) with the person's own API key, and return the task's state, its return values (output.results), its error and its Output log. Not Studio, and never inside the plugin. confirm is required: it runs against the published experience and counts against Roblox's 5 creates a minute. A script naming DataStoreService, MemoryStoreService, MessagingService or a SetAsync/UpdateAsync/RemoveAsync/IncrementAsync/PublishAsync call is refused unless allow_live_write. The universe and place must be on the person's write-target list (roblox_write_targets.json) or named in allow_ids (refusedRule write-target): the key's scopes usually cover every experience. With task_path, reads an earlier task again instead of creating one. The key is never returned."
+                   task_path: str = None, poll_timeout: float = 330, allow_ids: list = None,
+                   specs: List[Union[str, List[str]]] = None, file: str = None, gate: bool = False,
+                   binary_input: str = None, binary_output: bool = False) -> dict:
+    "Roblox Open Cloud: run a Luau script or run ModuleScript specs together as tasks on a published place and return per-spec test cases, or gate a build by saving a test place and running its specs on that version. Roblox Open Cloud: run a Luau script on Roblox's servers against a PUBLISHED place (its latest version, or version_id) with the person's own API key, and return the task's state, its return values (output.results), its error and its Output log. Not Studio, and never inside the plugin. confirm is required: it runs against the published experience and counts against Roblox's 5 creates a minute. A script naming DataStoreService, MemoryStoreService, MessagingService or a SetAsync/UpdateAsync/RemoveAsync/IncrementAsync/PublishAsync call is refused unless allow_live_write. The universe and place must be on the person's write-target list (roblox_write_targets.json) or named in allow_ids (refusedRule write-target): the key's scopes usually cover every experience. With task_path, reads an earlier task again instead of creating one. The key is never returned. For universe_id and place_id give either script or specs, a non-empty list of ModuleScript paths. The source check reads the open Studio or a saved place file (.rbxlx or .rbxl). Use sources matching the published version. Each task has timeout_seconds and the batch shares poll_timeout, including waits after five creates per minute. Only verified scaffold store choosers can use the task's private stand-in. An unreadable dependency or an unguarded store service refuses the batch. With gate true give file, specs, universe_id and a place_id explicitly listed in testPlaces. Omit version_id. Full mode and confirm are required. The file is saved once and the returned version is used for every task. Publishing is a separate call. The first live run must verify that tasks see a Saved version. This has not been measured on a live universe. For a gate, binary_input supplies a base64 fixture and binary_output requests a base64 report."
     OC = _oc()
+    if type(gate) is not bool or type(binary_output) is not bool:
+        return {"ok": False, "ran": False, "error": "gate and binary_output are true or false"}
+    if not gate and (binary_input is not None or binary_output):
+        return {"ok": False, "ran": False, "error": "use binary_input and binary_output with gate true"}
+    blob, fixture, listed = None, None, None
+    if gate:
+        if version_id is not None:
+            return {"ok": False, "ran": False, "error": "omit version_id for a gate. The save supplies the version"}
+        if specs is None or script is not None or task_path is not None:
+            return {"ok": False, "ran": False, "error": "give specs for a gate and omit script and task_path"}
+        if (not isinstance(file, str) or os.path.splitext(file)[1].lower() not in (".rbxl", ".rbxlx")
+                or not os.path.isfile(file)):
+            return {"ok": False, "ran": False, "error": "give an existing .rbxl or .rbxlx place file for the gate"}
+        bad_ids = OC.allow_ids_error(allow_ids)
+        if bad_ids:
+            return bad_ids
+        if binary_input is not None:
+            try:
+                if not isinstance(binary_input, str):
+                    raise ValueError
+                fixture = base64.b64decode(binary_input, validate=True)
+            except ValueError:
+                return {"ok": False, "ran": False, "error": "give binary_input as a base64 string of fixture bytes"}
     if not isinstance(poll_timeout, (int, float)) or not 5 <= poll_timeout <= 900:
         return {"ok": False, "ran": False, "error": "poll_timeout is 5-900 seconds"}
+    if specs is not None and (script is not None or task_path is not None):
+        return {"ok": False, "ran": False, "error": "give specs, script or task_path separately"}
+    if file is not None and specs is None:
+        return {"ok": False, "ran": False, "error": "file supplies the sources for specs; omit it for a script or task_path"}
     if task_path is not None:
         if not isinstance(task_path, str) or not re.fullmatch(r"universes/\d+/places/\d+(/versions/\d+)?/"
                                                               r"luau-execution-sessions/[\w-]+/tasks/[\w-]+", task_path):
@@ -824,49 +1186,95 @@ def rbx_cloud_luau(universe_id: int = None, place_id: int = None, script: str = 
     for k, v in ids.items():
         if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
             return {"ok": False, "ran": False, "error": "%s is a positive whole number (the published experience's)" % k}
-    if not isinstance(script, str) or not script.strip():
-        return {"ok": False, "ran": False, "error": "script is the Luau source to run"}
-    if len(script.encode("utf-8")) > MAX_SCRIPT:
-        return {"ok": False, "ran": False, "refusedRule": "size", "error": "a script is at most 4 MB"}
+    if specs is not None:
+        paths = [_V().split_path(p) for p in specs] if isinstance(specs, list) else []
+        if not paths or any(not p or len(p) < 2 or any(not n.strip() for n in p) for p in paths):
+            return {"ok": False, "ran": False, "error": "specs is a non-empty list of ModuleScript paths from game"}
+        wait = 60 * ((len(paths) - 1) // CLOUD_CREATES)
+        plan = {"count": len(paths), "createsPerMinute": CLOUD_CREATES, "minimumWaitSeconds": wait,
+                "message": "%d specs at %d creates per minute. Allow at least %d seconds for the create windows, "
+                           "plus time for the tasks, within poll_timeout" % (len(paths), CLOUD_CREATES, wait)}
+    else:
+        if not isinstance(script, str) or not script.strip():
+            return {"ok": False, "ran": False, "error": "give script as Luau source or specs as ModuleScript paths"}
+        if len(script.encode("utf-8")) > MAX_SCRIPT:
+            return {"ok": False, "ran": False, "refusedRule": "size", "error": "a script is at most 4 MB"}
     if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= 300:
         return {"ok": False, "ran": False, "error": "timeout_seconds is 1-300 (Roblox's limit is 5 minutes)"}
-    m = LIVE_WRITE.search(script)
+    m = LIVE_WRITE.search(script) if specs is None else None
     if m and allow_live_write is not True:
         return {"ok": False, "ran": False, "refusedRule": "live-write", "matched": m.group(0),
                 "error": "the script names %r: a cloud task runs against the published experience's live data. Pass "
                          "allow_live_write true only when writing live data is intended" % m.group(0)}
-    if confirm is not True:
-        return {"ok": False, "ran": False, "refusedRule": "needs-confirm",
-                "error": "this runs on Roblox's servers against the published place %s of experience %s; pass confirm true"
-                         % (place_id, universe_id)}
-    gate = OC.write_target_check(universe_id, place_id, allow_ids)
     if gate:
-        return gate
+        listed = OC.write_targets()
+        if place_id not in listed.get("testPlaces", ()):
+            return {"ok": False, "ran": False, "sent": False, "refusedRule": "not-a-test-place",
+                    "placeId": place_id, "targetsFile": OC.write_targets_file(),
+                    "error": "choose a separate test place and list its id in testPlaces in roblox_write_targets.json. "
+                             "Neither places nor allow_ids can mark a place for testing"}
+        try:
+            with open(file, "rb") as f:
+                blob = f.read()
+        except OSError:
+            return {"ok": False, "ran": False, "error": "the place file could not be read. Check its path and permissions"}
+        plan.update(file=file, sha256=hashlib.sha256(blob).hexdigest(), bytes=len(blob), placeId=place_id,
+                    universeId=universe_id, versionType="Saved")
+        if fixture is not None:
+            plan["fixtureBytes"] = len(fixture)
+    if confirm is not True:
+        refusal = {"ok": False, "ran": False, "refusedRule": "needs-confirm",
+                   "error": "this runs on Roblox's servers against the published place %s of experience %s; pass confirm true"
+                            % (place_id, universe_id)}
+        if gate:
+            refusal.update(sent=False, note=GATE_NOTE,
+                           error="review createPlan, then pass confirm true to save the file to test place %d and "
+                                 "run %d tasks against that version" % (place_id, len(paths)))
+        if specs is not None:
+            refusal.update(createPlan=plan, error=refusal["error"] + ". " + plan["message"])
+        return refusal
+    refusal = OC.write_target_check(universe_id, place_id, allow_ids, listed=listed)
+    if refusal:
+        return refusal
+    if gate:
+        mode, _st = _T()._plugin_mode()
+        if mode != "full":
+            return {"ok": False, "ran": False, "sent": False, "refusedRule": "full-mode", "mode": mode,
+                    "error": "saving a test place writes to the account. Connect Studio and set the panel to full mode"}
     key, err = OC.read_key()
     if err:
         return err
     path = "/cloud/v2/universes/%d/places/%d" % (universe_id, place_id)
     if version_id is not None:
         path += "/versions/%d" % version_id
-    path += "/luau-execution-session-tasks"
     try:
-        body = json.dumps({"script": script, "timeout": "%ds" % timeout_seconds}).encode("utf-8")
-        t0 = time.time()
-        # retried on 429 only (_call): a create that got no answer or a 5xx may have started the script, and a second
-        # send would run it twice against the published place (found 2026-11-22)
-        st, created, waited = OC._call("POST", path, key, body, "application/json", timeout=60, tries=3)
-        if OC.outcome_unknown(st):
-            return OC.redact({"ok": False, "ran": None, "outcomeUnknown": True, "createStatus": st, "body": created,
-                              "error": "POST %s answered %s (no answer, or a server error): the task may have been made "
-                                       "and the script may be running. It was sent once and not again; read the place's "
-                                       "Luau tasks before running it again" % (path, st or "nothing")}, key)
-        if st != 200 or not isinstance(created, dict) or not created.get("path"):
-            hint = "; " + CLOUD_SCOPE_HINT if st in (401, 403) else ""
-            return OC.redact({"ok": False, "ran": st != 0, "createStatus": st, "body": created,
-                              "error": "POST %s answered %s%s" % (path, st, hint)}, key)
-        out = _cloud_read(OC, key, created["path"], poll_timeout, CLOUD_POLL_EVERY)
-        out.update(createStatus=st, createRateLimitWaitSeconds=waited, seconds=round(time.time() - t0, 2),
-                   universeId=universe_id, placeId=place_id, versionId=version_id)
-        return OC.redact(out, key)
+        if specs is not None:
+            out = _cloud_specs(OC, key, path, paths, file, timeout_seconds, poll_timeout, plan, allow_live_write,
+                               blob, fixture)
+        else:
+            t0 = time.time()
+            created = _cloud_create(OC, key, path + "/luau-execution-session-tasks", script, timeout_seconds)
+            if not created["ok"]:
+                return OC.redact(created, key)
+            out = _cloud_read(OC, key, created["taskPath"], poll_timeout, CLOUD_POLL_EVERY)
+            out.update(createStatus=created["createStatus"],
+                       createRateLimitWaitSeconds=created["createRateLimitWaitSeconds"],
+                       seconds=round(time.time() - t0, 2))
+        out.update(universeId=universe_id, placeId=place_id)
+        out.setdefault("versionId", version_id)
+        if gate:
+            out.update(sha256=plan["sha256"], limitations=GATE_LIMITS, note=GATE_NOTE)
+            out.setdefault("gate", "unknown")
+        out = OC.redact(out, key)
+        if gate and binary_output:
+            # Encode only the redacted answer. A key inside base64 would escape a later text redaction.
+            report = json.dumps(out, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+            out["reportBase64"] = base64.b64encode(report).decode("ascii")
+        return out
     except Exception as exc:  # noqa: BLE001
-        return OC.redact({"ok": False, "ran": None, "outcomeUnknown": True, "error": "cloud luau failed: %s" % OC.exc_text(exc, key)}, key)
+        out = {"ok": False, "ran": None, "outcomeUnknown": True, "error": "cloud luau failed: %s" % OC.exc_text(exc, key)}
+        if gate:
+            out.update(gate="unknown", sha256=plan["sha256"], universeId=universe_id, placeId=place_id,
+                       note=GATE_NOTE, limitations=GATE_LIMITS)
+            out["error"] += ". Check the test place's versions and tasks before trying again"
+        return OC.redact(out, key)

@@ -196,8 +196,12 @@ def _visibility(params):
     from .ops_common import take_int                                # noqa: PLC0415
     bad = [k for k in ("origin", "direction", "target", "rays", "objects", "object", "name", "frame", "allHits") if k in params]
     if bad:
-        raise MifOpError("fromCamera / targetObjects casts from the camera to each target, so it takes no %s. Nothing was cast."
-                         % ", ".join(bad))
+        # A RAY AT ONE THING, ASKED FOR WITH targetObjects (2026-12-27): origin and direction came with it, and the answer
+        # named what was wrong and not what was meant.
+        aimed = "origin" in params and params.get("fromCamera") is None
+        raise MifOpError("fromCamera / targetObjects casts from the camera to each target, so it takes no %s.%s Nothing was cast."
+                         % (", ".join(bad), " To cast this ray at certain objects, pass object (one name) or objects (a list) in "
+                            "place of targetObjects." if aimed else ""))
     cam_name = take(params, "fromCamera", kind=str)
     if not cam_name or params.get("targetObjects") is None:
         raise MifOpError("pass fromCamera (a camera or any object's name) together with targetObjects (a list of names). "

@@ -68,6 +68,9 @@ MAX_BODY = 8 << 20
 MAX_TIMEOUT = 600.0
 BLOBS_KEPT = 8
 BLOB_PARTS_KEEP = 300.0             # a blob still arriving after this long was abandoned (its sender gone): dropped
+# One post at the start, then at most one every five seconds of the longest window.
+SAMPLE_BATCHES = 361
+SAMPLE_BYTES = 8 << 20
 JOURNAL_ROLL = 16 << 20
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DAEMON_PY = os.path.abspath(__file__)
@@ -228,10 +231,11 @@ class PortInUse(OSError):
 
 
 class _Server(ThreadingHTTPServer):
-    """No address reuse. HTTPServer sets allow_reuse_address = 1, which on Windows is SO_REUSEADDR: a second bind on a
+    """No address reuse on Windows. HTTPServer sets allow_reuse_address = 1, which on Windows is SO_REUSEADDR: a second bind on a
     port a live daemon holds then SUCCEEDS and the port is split between two processes. Here the bind
     asks for SO_EXCLUSIVEADDRUSE on Windows, so a second start fails instead."""
-    allow_reuse_address = False
+    allow_reuse_address = os.name != "nt"   # POSIX: a second listener is refused either way, and without it a
+    # restart within a minute fails on the closed connections still in TIME_WAIT ("held by pid None", 2026-12-28, Linux)
     allow_reuse_port = False
     daemon_threads = True
 
@@ -408,6 +412,7 @@ class Daemon:
         self.verdicts = collections.deque(maxlen=256)   # the MCP side's judgement of each write, for the plugin's panel
         self.blob_parts = {}                             # blobId -> {"parts", "got": {index: bytes}} while arriving
         self.blobs = {}                                  # blobId -> bytes, oldest first, at most BLOBS_KEPT
+        self.sample_streams = {}                         # separate slots so samples never evict ordinary blobs
 
     # ---------------------------------------------------------------- lifecycle
     def start(self):
@@ -593,6 +598,7 @@ class Daemon:
         # replyOnPoll: this daemon takes a call's reply inside the next poll, so a call costs the plugin one request, not
         # two (Studio's HttpService budget, RB1001). A plugin that does not see it keeps posting /plugin/reply.
         return 200, {"ok": True, "sessionId": self.session["id"], "protocol": PROTOCOL, "hold": self.hold, "replyOnPoll": True,
+                     "probeStart": True,
                      "port": self.port, "catalog": catalog_stamp(), "server": SERVER_PY, "daemonScript": DAEMON_PY,
                      "coverage": _coverage_now(), "builtPlugin": built_plugin_version(),
                      "pluginMismatch": self.session.get("pluginMismatch")}
@@ -619,6 +625,25 @@ class Daemon:
     def _session_ok(self, body):
         return self.session is not None and body.get("sessionId") == self.session["id"]
 
+    def _probe_start(self, nonce, wait):
+        """The play server posts once. The edit plugin waits without taking another call or consuming a blob slot."""
+        session = self.session
+        r = self.records.get(session.get("probeId"))
+
+        def current():
+            return (self.session is session and r is not None and session.get("probeId") == r.id
+                    and r.session == session["id"] and r.state in ("handing", "dispatched", "late")
+                    and isinstance(nonce, str) and nonce and r.args.get("nonce") == nonce)
+
+        if wait:
+            self.cond.wait_for(lambda: not current() or session.get("probeStarted") == nonce, self.hold)
+        if not current():
+            return 200, {"ok": False, "error": "No matching play probe is running. Check the session and run nonce"}
+        if not wait:
+            session["probeStarted"] = nonce
+            self.cond.notify_all()
+        return 200, {"ok": True, "probeStarted": session["probeStarted"]}
+
     STAT_KEYS = ("requests60", "requestsTotal", "overruns", "paced", "pacedSeconds", "budget", "repliesOnPoll")
 
     def poll(self, body):
@@ -627,6 +652,8 @@ class Daemon:
         with self.cond:
             if not self._session_ok(body):
                 return 409, {"ok": False, "rehello": True, "error": "unknown session: say hello again"}
+            if "waitProbe" in body:
+                return self._probe_start(body["waitProbe"], wait=True)
             ack = None
             if isinstance(body.get("reply"), dict):
                 # the previous call's reply, riding on this poll (replyOnPoll)
@@ -649,6 +676,9 @@ class Daemon:
                     r = self.queue.popleft()
                     # "handing" until the handler has written this answer (handed): a write that fails requeues it
                     r.state, r.session, r.dispatched = "handing", self.session["id"], time.monotonic()
+                    if r.op == "play_probe":
+                        self.session["probeId"] = r.id
+                        self.session["probeStarted"] = None
                     self.last_seen = time.monotonic()
                     call = {"id": r.id, "op": r.op, "args": r.args}
                     if r.owner:
@@ -664,13 +694,42 @@ class Daemon:
                     return 200, {"ok": True, "call": None, "verdicts": self._take_verdicts(), "replyAck": ack}
                 self.cond.wait(min(left, 1.0))
 
+    def read_blob(self, bid):
+        """Read a complete result or a consistent snapshot of the batches received so far."""
+        with self.cond:
+            if bid in self.sample_streams:
+                return b"[" + b",".join(self.sample_streams[bid]) + b"]"
+            return self.blobs.get(bid)
+
     def blob(self, body):
-        """One base64 part of a binary result (a screenshot): a plugin's only way out is JSON. Kept whole once every
-        part is in, the newest BLOBS_KEPT only, for the MCP side to fetch with GET /blob."""
+        """One base64 part of a binary result, or one complete numbered sample batch for GET /blob."""
+        bid, idx, parts, data = body.get("blobId"), body.get("index"), body.get("parts"), body.get("data")
         with self.cond:
             if not self._session_ok(body):
                 return 409, {"ok": False, "rehello": True, "error": "unknown session: say hello again"}
-        bid, idx, parts, data = body.get("blobId"), body.get("index"), body.get("parts"), body.get("data")
+            if "probeStarted" in body:
+                return self._probe_start(body["probeStarted"], wait=False)
+            if "sampleBatch" in body or isinstance(bid, str) and bid.startswith("probe-samples-"):
+                raw = body.get("sampleBatch")
+                try:
+                    chunk = raw.encode("utf-8") if isinstance(raw, str) else b""
+                    batch = json.loads(chunk) if 0 < len(chunk) <= 512 * 1024 else None
+                except (ValueError, RecursionError):
+                    batch = None
+                if not (isinstance(batch, dict) and isinstance(batch.get("nonce"), str) and batch["nonce"]
+                        and bid == "probe-samples-" + batch["nonce"] and len(bid) <= 128
+                        and type(batch.get("batch")) is int and 1 <= batch["batch"] <= SAMPLE_BATCHES
+                        and isinstance(batch.get("samples"), list) and batch["samples"]
+                        and all(isinstance(row, dict) for row in batch["samples"])):
+                    return 200, {"ok": False, "error": "invalid sample batch. Check the nonce, number and 512 KiB limit"}
+                batches = self.sample_streams.get(bid, [])
+                if len(batches) >= SAMPLE_BATCHES or sum(map(len, batches)) + len(chunk) > SAMPLE_BYTES:
+                    return 200, {"ok": False, "error": "sample stream is full. Shorten the window or sample smaller values"}
+                batches.append(chunk)
+                self.sample_streams[bid] = batches
+                while len(self.sample_streams) > BLOBS_KEPT:
+                    self.sample_streams.pop(next(iter(self.sample_streams)))
+                return 200, {"ok": True, "batch": batch["batch"]}
         if not (isinstance(bid, str) and bid and isinstance(idx, int) and isinstance(parts, int) and 0 <= idx < parts <= 4096
                 and isinstance(data, str)):
             return 200, {"ok": False, "error": "blob needs blobId, index, parts and base64 data"}
@@ -775,6 +834,8 @@ class Daemon:
             r.reply, r.done = reply, time.monotonic()
             r.state = "done"
             r.event.set()
+            if r.op == "play_probe":
+                self.cond.notify_all()
         return 200, {"ok": True}
 
     # ---------------------------------------------------------------- MCP routes
@@ -930,7 +991,7 @@ class _Handler(BaseHTTPRequestHandler):
             lim = (parse_qs(url.query).get("limit") or ["100"])[0]
             return self._send(*d.flagged(int(lim) if lim.isdigit() and 0 < int(lim) <= 1000 else 100))
         if url.path == "/blob":
-            data = d.blobs.get((parse_qs(url.query).get("id") or [""])[0])
+            data = d.read_blob((parse_qs(url.query).get("id") or [""])[0])
             if data is None:
                 return self._send(404, {"ok": False, "error": "no such blob (it may have been dropped: the newest %d are kept)"
                                                               % BLOBS_KEPT})

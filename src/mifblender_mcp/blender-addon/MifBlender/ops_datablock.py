@@ -661,6 +661,20 @@ def _external_rows(kinds, written_only=False):
     return rows
 
 
+def missing_images():
+    """{missingImages, missingImagesWarning} when an image something uses is neither on disk nor packed, else {}. Such a
+    texture renders magenta, and open_file and render_still said nothing (found 2026-12-26 opening a file saved on Windows
+    on another machine)."""
+    gone = [r for r in _external_rows(["IMAGE"]) if not r["exists"] and not r["packed"]
+            and r["users"] > int(bool(getattr(bpy.data.images.get(r["name"]), "use_fake_user", False)))]
+    if not gone:
+        return {}
+    return {"missingImages": [{"name": r["name"], "filepath": r["filepath"]} for r in gone[:20]],
+            "missingImagesWarning": "%d image file(s) this file uses are neither on disk nor packed, and render as magenta: "
+                                    "%s. set_image_path points one at its file, manage_external_data FIND_MISSING searches a "
+                                    "folder" % (len(gone), ", ".join(r["name"] for r in gone[:10]))}
+
+
 def _summary(rows):
     return {"files": len(rows), "packed": sum(r["packed"] for r in rows),
             "missing": sum(1 for r in rows if not r["exists"] and not r["packed"]),

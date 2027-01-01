@@ -1165,7 +1165,32 @@ def _rt_action(owner):
     for fc in _object_slot_curves(owner, act):
         key = (fc.data_path, fc.array_index)
         channels.setdefault(key, []).append([float(fc.evaluate(t)) for t in frames])
+    # A QUATERNION KEYED FAR APART IS SHORTER THAN 1 BETWEEN ITS KEYS and Blender normalizes it when it turns the bone; an exporter
+    # writes the normalized one. Compared raw, a take that had arrived whole was called lost (2026-12-28).
+    for path in {k[0] for k in channels if k[0].endswith("rotation_quaternion")}:
+        four = [channels.get((path, i)) for i in range(4)]
+        if any(c is None or len(c) != 1 for c in four):
+            continue
+        for t in range(len(frames)):
+            q = [c[0][t] for c in four]
+            size = math.sqrt(sum(x * x for x in q))
+            if size > 0.0:
+                for c, x in zip(four, q):
+                    c[0][t] = x / size
     return {"action": act.name, "range": [start, end], "frames": frames, "channels": channels}
+
+
+def _rt_same_turn(a, b):
+    """The imported channels with each quaternion on the source's side: q and -q are one rotation."""
+    out = dict(b)
+    for path in {k[0] for k in a if k[0].endswith("rotation_quaternion")}:
+        ours, theirs = ([d.get((path, i)) for i in range(4)] for d in (a, b))
+        if any(c is None or len(c) != 1 for c in ours + theirs) or len(ours[0][0]) != len(theirs[0][0]):
+            continue
+        sign = [-1.0 if sum(x[0][t] * y[0][t] for x, y in zip(ours, theirs)) < 0 else 1.0 for t in range(len(ours[0][0]))]
+        for i in range(4):
+            out[(path, i)] = [[x * s for x, s in zip(theirs[i][0], sign)]]
+    return out
 
 
 def _rt_compare_action(out, prop, a, b, tol):
@@ -1176,6 +1201,8 @@ def _rt_compare_action(out, prop, a, b, tol):
                 "kept": same_range})
     # Exporters can bake additional channels. Compare each original channel, including repeated paths
     # in a layered action. Report the first difference without returning every curve of a large rig.
+    if b:
+        b = dict(b, channels=_rt_same_turn(a["channels"], b["channels"]))
     other = b["channels"] if b else {}
     failures = []
     for key, curves in a["channels"].items():
@@ -1226,7 +1253,11 @@ def _rt_measure(obj, deps):
     row["shapeKeys"] = [k.name for k in keys.key_blocks][1:] if keys else []
     row["shapeKeyAnimation"] = _rt_action(keys) if keys else None
     row["vertexGroups"] = sorted(g.name for g in obj.vertex_groups)
+    used = {g.group for v in obj.data.vertices for g in v.groups if g.weight > 0.0}
+    row["emptyGroups"] = sorted(g.name for g in obj.vertex_groups if g.index not in used)
     row["armature"] = next((m.object.name for m in obj.modifiers if m.type == "ARMATURE" and m.object), None)
+    bones = {b.name for m in obj.modifiers if m.type == "ARMATURE" and m.object for b in m.object.data.bones}
+    row["noBoneGroups"] = sorted(g.name for g in obj.vertex_groups if g.name not in bones) if bones else []
     return row
 
 
@@ -1542,7 +1573,7 @@ def op_io_roundtrip_check(params):
             "exportedWith": "bl_export_mesh" if ext == ".fbx" else "bl_export_scene",
             "importedWith": "bl_import_mesh" if ext in (".fbx", ".glb", ".gltf") else "bl_import_scene",
             "objects": rows, "lost": lost, "allKept": not lost, "tolerance": tol,
-            "exportNotes": {k: wrote.get(k) for k in ("notCarried", "shapeKeysDropped", "warnings") if wrote.get(k)}
+            "exportNotes": {k: wrote.get(k) for k in ("notCarried", "skinWeightsCut", "shapeKeysDropped", "warnings") if wrote.get(k)}
             or None, "cleanup": cleanup, **({"pose": posed_note} if pose else {}), **({"picture": drawn} if drawn else {}),
             "rule": "each property is read off the evaluated object in world space before the export and off the "
                     "imported copy after; a property the source has and the copy lacks is lost; a vertex count is not "
@@ -1609,8 +1640,12 @@ def _rt_compare(src, imp, tol):
         out.append({"property": key, "source": a, "imported": [_SUFFIX.sub("", x) if x else x for x in b],
                     "kept": None if not a else [_SUFFIX.sub("", x) if x else x for x in b] == a})
     a, b = src.get("vertexGroups") or [], imp.get("vertexGroups") or []
-    out.append({"property": "vertexGroups", "source": len(a), "imported": len(b),
-                "kept": None if not a else set(a) <= set(b)})
+    empty = sorted(set(src.get("emptyGroups") or []) - set(b))      # a group that holds no point moves nothing: said, not a loss
+    # a skinned mesh's file holds weights for bones: a group that names none (a body's parts, a pin, a mask) has no place in it
+    other = sorted(set(src.get("noBoneGroups") or []) - set(b) - set(empty))
+    out.append({"property": "vertexGroups", "source": len(a), "imported": len(b), **({"emptyNotCarried": empty} if empty else {}),
+                **({"noBoneNotCarried": other} if other else {}),
+                "kept": None if not a else set(a) - set(empty) - set(other) <= set(b)})
     return out
 
 

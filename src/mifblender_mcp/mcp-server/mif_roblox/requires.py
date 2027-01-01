@@ -63,20 +63,26 @@ def resolve_expr(expr, script_path, locals_=None, depth=0):
     return path
 
 
+def references(s):
+    """Yield (line, expression, resolved path or None), keeping dots inside instance names intact."""
+    src = COMMENT.sub("", s.get("source") or "")
+    counts = {}
+    for m in LOCAL.finditer(src):
+        counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+    locals_ = {m.group(1): (m.group(2) if counts[m.group(1)] == 1 else None) for m in LOCAL.finditer(src)}
+    for m in REQUIRE.finditer(src):
+        arg = _balanced(src, m.end())
+        line = src.count("\n", 0, m.start()) + 1
+        target = resolve_expr(arg or "", s["path"], locals_) if arg is not None else None
+        yield line, arg, target
+
+
 def graph(sources):
     """sources: [{path: [...], className, source}]. Returns edges, unresolved requires and cycles among modules."""
     by_path = {tuple(s["path"]): s for s in sources}
     edges, unresolved = [], []
     for s in sources:
-        src = COMMENT.sub("", s.get("source") or "")
-        counts = {}
-        for m in LOCAL.finditer(src):
-            counts[m.group(1)] = counts.get(m.group(1), 0) + 1
-        locals_ = {m.group(1): (m.group(2) if counts[m.group(1)] == 1 else None) for m in LOCAL.finditer(src)}
-        for m in REQUIRE.finditer(src):
-            arg = _balanced(src, m.end())
-            line = src.count("\n", 0, m.start()) + 1
-            target = resolve_expr(arg or "", s["path"], locals_) if arg is not None else None
+        for line, arg, target in references(s):
             if target is None:
                 unresolved.append({"from": ".".join(s["path"]), "line": line, "expr": (arg or "")[:120]})
                 continue

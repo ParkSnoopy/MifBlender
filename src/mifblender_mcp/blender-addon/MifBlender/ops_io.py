@@ -35,19 +35,21 @@ An exporter returns {'FINISHED'} whether or not anything appeared, and a leftove
 earlier run passes any existence check. So the mtime is taken BEFORE the call and the file must be
 newer than that as well as non-empty - the same rule render_animation applies per frame.
 """
+import math
 import os
 import time
 
 import bpy
 from mathutils import Vector
 
+from . import drawcheck, viewerlight
 from .ops_common import (MifOpError, check_output_path, check_writable_dir, file_before, finite_float, get_object,
                          reject_unknown, replaced_fields, take, take_bool, take_int)
 
 _EXPORT_KEYS = {"file", "filepath", "path", "objects", "object", "name", "selectedOnly",
                 "applyModifiers", "frameStart", "frameEnd", "overwrite", "replaceExisting",
                 "animation", "includeLights", "includeCameras", "exporterOptions", "bvh", "includeHidden", "stlAscii",
-                "profile"}
+                "profile", "textures"}
 
 # THIS OP'S OWN SWITCH for an exporter option, where it has one - what notCarried names as `option` (decided
 # 2026-09-28: the glTF exporter's defaults stay, lights and cameras off, because in a hand-off file they clutter an
@@ -309,6 +311,31 @@ _MATERIAL_FAMILIES = ("glTF", "USD", "mesh")
 
 def _hidden_state(obj):
     return {"hide": bool(obj.hide_get()), "hideViewport": bool(obj.hide_viewport), "hideSelect": bool(obj.hide_select)}
+
+
+def _weights_cut(written, kwargs):
+    """One row per skinned mesh whose points hang on more bones than this glTF is written with (the exporter's own 4 unless told).
+    FOUND 2026-12-28: a sweater lost up to 30 percent of a point's weight, its sleeve came back 11 mm off, and nothing said so."""
+    if kwargs.get("export_skins") is False or kwargs.get("export_all_influences"):
+        return []
+    most = int(kwargs.get("export_influence_nb", 4))
+    rows = []
+    for o in written:
+        rig = next((m.object for m in getattr(o, "modifiers", ()) if m.type == "ARMATURE" and m.object), None)
+        if o.type != "MESH" or rig is None:
+            continue
+        bones = {g.index for g in o.vertex_groups if g.name in rig.data.bones}
+        count, worst, widest = 0, 0.0, 0
+        for v in o.data.vertices:
+            w = sorted((g.weight for g in v.groups if g.weight > 0.0 and g.group in bones), reverse=True)
+            if len(w) > most:
+                count += 1
+                widest = max(widest, len(w))
+                worst = max(worst, sum(w[most:]) / sum(w))
+        if count:
+            rows.append({"object": o.name, "vertices": count, "ofVertices": len(o.data.vertices), "bonesWritten": most,
+                         "mostBones": widest, "largestShareCut": round(worst, 4)})
+    return rows
 
 
 def _material_rows(ext, written):
@@ -604,7 +631,7 @@ _GODOT_NODE_HINTS = (  # longest first, so convcolonly is not read as col
 _GODOT_MATERIAL_HINTS = (("alpha", "the material uses alpha transparency"),
                          ("vcol", "the material uses vertex colour as albedo"))
 _GODOT_MESHLIKE = ("MESH", "CURVE", "FONT", "SURFACE")   # what the glTF exporter writes as a mesh (_carriage)
-EXPORT_SCENE_PROFILES = ("godot",)
+EXPORT_SCENE_PROFILES = ("godot", "unreal")
 
 
 def _export_profile(params, ext):
@@ -615,8 +642,99 @@ def _export_profile(params, ext):
         raise MifOpError("profile is %s, got %r. NOTHING was written." % (" or ".join(EXPORT_SCENE_PROFILES), raw))
     if ext not in (".glb", ".gltf"):
         raise MifOpError("profile godot writes glTF (.glb or .gltf), the format Godot's documentation recommends, and "
-                         "this file is %s. NOTHING was written." % (ext or "unnamed"))
+                         "this file is %s. NOTHING was written." % (ext or "unnamed") if raw.lower() == "godot" else
+                         "profile unreal names the nodes of a glTF (.glb or .gltf), and this file is %s - an .fbx takes its LODs from "
+                         "export_mesh lodGroups. NOTHING was written." % (ext or "unnamed"))
     return raw.lower()
+
+
+# UNREAL (2026-12-28), READ IN THE ENGINE'S SOURCE, NOT IMPORTED: Interchange knows no MSFT_lod and no _LOD<n> ending. Nodes
+# named LOD<digit>_<name> under one node are one mesh's levels (FindNamedLodGroup, InterchangePipelineMeshesUtilities.cpp, 5.3
+# to 5.9). A mesh UCX_<name>_NN is the hull of the mesh <name> from 5.4 on; 5.3 reads the name out of an id a glTF has none in.
+# On a mesh WITH levels the two passes over the hull before 5.8 look for different names, so there it would be drawn.
+_UNREAL_READS = {"lods": "UE 5.3 and later", "hulls": "UE 5.4 and later",
+                 "hullsOnLods": "UE 5.8 and later - 5.4 to 5.7 would draw the hull as part of LOD0",
+                 "from": "the engine's source; no import has been watched yet"}
+
+
+def _unreal_parts(objs):
+    """(objects to add, chains, hull names) for profile unreal: each LOD group whole, and every render mesh's hulls.
+    chains is [(group name, base name, [LOD names, LOD0 first])]."""
+    from .ops_handoff import _hulls_of, _is_hull, _lod_group, _lod_index    # noqa: PLC0415 - build_lod_chain's own layout
+    more, chains, hulls = [], [], []
+    for o in list(objs):
+        if o.type != "MESH" or _is_hull(o):
+            continue
+        grp, base = _lod_group(o), o
+        if grp is not None:
+            levels = sorted((k for k in grp.children if k.type == "MESH" and not _is_hull(k)), key=_lod_index)
+            base = levels[0]
+            if [_lod_index(k) for k in levels] != list(range(len(levels))) or len(levels) > 8:
+                raise MifOpError("profile unreal: '%s' holds %s - its meshes must be LOD0 (no ending) and then _LOD1, _LOD2 ... "
+                                 "without a gap, at most 8. NOTHING was written." % (grp.name, ", ".join(k.name for k in levels)))
+            row = (grp.name, base.name, [k.name for k in levels])
+            if len(levels) > 1 and row not in chains:
+                chains.append(row)
+                more += [grp] + levels
+        for h in _hulls_of(base.name):
+            if h.name not in hulls:
+                hulls.append(h.name)
+                more.append(h)
+    return [o for o in dict.fromkeys(more) if o not in objs], chains, hulls
+
+
+def _unreal_names(path, chains, hulls):
+    """Names a written glTF's nodes and meshes the way Unreal groups them; the scene keeps its own names. Returns the reply's
+    unreal block, counted on what is in the file."""
+    import json                                             # noqa: PLC0415
+    import struct                                           # noqa: PLC0415
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    glb = raw[:4] == b"glTF"
+    size = struct.unpack("<I", raw[12:16])[0] if glb else len(raw)
+    doc = json.loads(raw[20:20 + size] if glb else raw)
+    nodes = doc.get("nodes", [])
+    at = {n.get("name"): i for i, n in enumerate(nodes)}
+    users = [n.get("mesh") for n in nodes]
+
+    def call(i, name):
+        nodes[i]["name"] = name
+        m = nodes[i].get("mesh")
+        if m is not None and users.count(m) == 1:       # an importer takes the mesh's name where the node has children
+            doc["meshes"][m]["name"] = name
+    out, new = [], {}
+    for group, base, levels in chains:
+        if group not in at or any(n not in at for n in levels):
+            continue                                        # hidden, and reported so in notCarried
+        new[at[group]] = base
+        for k, n in enumerate(levels):
+            new[at[n]] = "LOD%d_%s" % (k, base)
+        out.append({"mesh": base, "nodes": ["LOD%d_%s" % (k, base) for k in range(len(levels))]})
+    for n in hulls:
+        if n in at:
+            new[at[n]] = n
+    plain = {base for _g, base, _l in chains}
+    for i, n in enumerate(nodes):                           # a mesh whose hull goes by its name needs that name on the mesh too
+        if i not in new and "mesh" in n and any(h.split("_", 1)[1].startswith(n.get("name", "")) for h in hulls if n.get("name")):
+            new[i] = n["name"]
+    for i, name in new.items():
+        call(i, name)
+    text = json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if glb:
+        text += b" " * (-len(text) % 4)
+        rest = raw[20 + size:]
+        text = struct.pack("<4sII", b"glTF", 2, 20 + len(text) + len(rest)) + struct.pack("<I4s", len(text), b"JSON") + text + rest
+    with open(path + ".part", "wb") as fh:
+        fh.write(text)
+    os.replace(path + ".part", path)
+    inside = [n for n in hulls if n in at]
+    row = {"lods": out, "hulls": inside, "readBy": _UNREAL_READS}
+    risky = sorted(h for h in inside if any(h.split("_", 1)[1] == b or h.split("_", 1)[1].startswith(b + "_") for b in plain))
+    if risky:
+        row["warning"] = ("%s belong%s to a mesh with LODs: before UE 5.8 the import would draw %s. Export an .fbx with export_mesh "
+                          "lodGroups for an older engine." % (", ".join(risky), "s" if len(risky) == 1 else "", "it" if len(risky) == 1
+                                                              else "them"))
+    return row
 
 
 def _godot_suffix(name, table):
@@ -721,9 +839,152 @@ def _godot_hints(objs):
                     "the node's name; rename an object whose suffix is not meant as one"}
 
 
+def _colors_not_drawn(objs):
+    """Meshes painted per vertex whose material never reads the color, for a glTF: the exporter then writes white into
+    COLOR_0, which is what an engine draws, and the paint into COLOR_1 (read out of files from 4.2 and 5.2, 2026-12-28)."""
+    rows = []
+    for o in sorted(objs, key=lambda x: x.name):
+        colors = getattr(o.data, "color_attributes", None) if o.type == "MESH" else None
+        mats = [sl.material for sl in o.material_slots if sl.material is not None]
+        if not colors or not mats:
+            continue
+        reads = any(n.type in ("VERTEX_COLOR", "ATTRIBUTE") for m in mats if m.node_tree for n in m.node_tree.nodes)
+        if not reads:
+            rows.append({"object": o.name, "colors": [a.name for a in colors], "materials": sorted({m.name for m in mats})})
+    if not rows:
+        return {}
+    return {"colorsNotDrawn": rows, "colorsNote": "these meshes carry color per vertex that no material of theirs reads, so "
+            "the engine draws them without it. Wire a Color Attribute node into the material's Base Color and export again"}
+
+
 def _block_out_row(objs):
     from .ops_mesh import block_out_row                                   # noqa: PLC0415
     return block_out_row(objs)
+
+
+JPEG_QUALITY = 92
+CLOSE_ENOUGH = {"normal": 38.0, "other": 34.0}          # dB: a normal map shows it first, in the shine of smooth metal
+
+
+def _pixels_of(im):
+    """(height x width x channels) of an image as its file has them, no color conversion."""
+    import numpy as np                                      # noqa: PLC0415
+    im.colorspace_settings.name = "Non-Color"
+    px = np.empty(im.size[0] * im.size[1] * im.channels, np.float32)
+    im.pixels.foreach_get(px)
+    return px.reshape(im.size[1], im.size[0], im.channels)
+
+
+def _as_jpeg(png, normal, folder):
+    """(the JPEG or None, its row for the reply) of one PNG out of a GLB, compared with that very PNG."""
+    import numpy as np                                      # noqa: PLC0415
+    a, b, made = os.path.join(folder, "a.png"), os.path.join(folder, "b.jpg"), []
+    with open(a, "wb") as fh:
+        fh.write(png)
+    try:
+        made.append(bpy.data.images.load(a))
+        want = _pixels_of(made[0])
+        if want.shape[2] == 4 and float(want[..., 3].min()) < 0.998:
+            return None, {"kept": "it has transparency"}
+        made[0].file_format = "JPEG"
+        made[0].save(filepath=b, quality=JPEG_QUALITY)
+        made.append(bpy.data.images.load(b))
+        off = float(np.mean((_pixels_of(made[1])[..., :3] - want[..., :3]) ** 2))
+        close = round(min(99.0, -10.0 * math.log10(max(off, 1e-10))), 1)
+        with open(b, "rb") as fh:
+            jpeg = fh.read()
+    finally:
+        for im in made:
+            bpy.data.images.remove(im)
+        for name in (a, b):
+            if os.path.exists(name):
+                os.remove(name)
+    if close < CLOSE_ENOUGH["normal" if normal else "other"]:
+        return None, {"closeness": close, "kept": "a JPEG would lose detail"}
+    if len(jpeg) >= len(png):
+        return None, {"closeness": close, "kept": "a JPEG is no smaller"}
+    return jpeg, {"closeness": close}
+
+
+def _png_weight(path, size):
+    """A line for a GLB that is mostly PNG, or None. NOT MADE THE DEFAULT (2026-12-28): on ten finished props small took 92 MB
+    to 47, and three judges who saw each pair without names called 29 of 30 the same; nobody has compared them in Unreal yet."""
+    import json                                             # noqa: PLC0415
+    import struct                                           # noqa: PLC0415
+    if size < 4000000 or "quality" not in bpy.types.Image.bl_rna.functions["save"].parameters:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            doc = json.loads(fh.read(struct.unpack("<5I", fh.read(20))[3]))
+        png = sum(doc["bufferViews"][i["bufferView"]]["byteLength"] for i in doc.get("images", [])
+                  if i.get("mimeType") == "image/png" and "bufferView" in i)
+    except (OSError, ValueError, KeyError, IndexError, struct.error):
+        return None                                         # a hint, never a failed export
+    if png < 0.6 * size:
+        return None
+    return ("%.1f of %.1f MB are PNG pictures. textures='small' puts in a JPEG where it loses nothing one sees, about half "
+            "the file on measured props." % (png / 1e6, size / 1e6))
+
+
+def _small_textures(path):
+    """Puts JPEGs into a written GLB for the PNGs that lose nothing one sees, and returns a row for each picture.
+
+    DONE ON THE FILE, NOT BY THE EXPORTER'S OWN JPEG OPTION (measured 2026-12-27): Blender's JPEG has its colors at half the
+    resolution, which cost one of four normal maps 32 dB, and the option takes all pictures or none. What stands in the file is
+    also the only thing to compare with: the exporter packs roughness and metal into one picture under one of their names."""
+    import json                                             # noqa: PLC0415
+    import struct                                           # noqa: PLC0415
+    import tempfile                                         # noqa: PLC0415
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    head = struct.unpack("<I", raw[12:16])[0]
+    doc, start = json.loads(raw[20:20 + head]), 28 + head
+    views = doc.get("bufferViews", [])
+    if not doc.get("images"):
+        return []
+    if len(doc.get("buffers", [])) != 1 or any(v.get("extensions") for v in views):
+        return "left as they were: the file's data is packed in a way this does not rewrite"
+    normals = set()
+
+    def walk(x):
+        for k, v in (x.items() if isinstance(x, dict) else enumerate(x)):
+            if isinstance(k, str) and k.lower().endswith("normaltexture") and isinstance(v, dict):
+                normals.add(doc["textures"][v["index"]].get("source"))
+            if isinstance(v, (dict, list)):
+                walk(v)
+
+    walk(doc.get("materials", []))
+    part = [raw[start + v.get("byteOffset", 0):start + v.get("byteOffset", 0) + v["byteLength"]] for v in views]
+    rows = []
+    with tempfile.TemporaryDirectory() as folder:
+        for n, pic in enumerate(doc["images"]):
+            row = {"image": pic.get("name"), "type": pic.get("mimeType")}
+            rows.append(row)
+            at = pic.get("bufferView")
+            if at is None or pic.get("mimeType") != "image/png":
+                continue
+            jpeg, more = _as_jpeg(part[at], n in normals, folder)
+            row.update(more, bytes=len(part[at]))
+            if jpeg:
+                row.update(type="image/jpeg", bytes=len(jpeg), was=len(part[at]))
+                part[at], pic["mimeType"] = jpeg, "image/jpeg"
+    if not any("was" in r for r in rows):
+        return rows
+    blob = bytearray()
+    for v, data in zip(views, part):
+        blob += b"\0" * (-len(blob) % 8)
+        v["byteOffset"], v["byteLength"] = len(blob), len(data)
+        blob += data
+    blob += b"\0" * (-len(blob) % 4)
+    doc["buffers"][0]["byteLength"] = len(blob)
+    text = json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    text += b" " * (-len(text) % 4)
+    with open(path + ".part", "wb") as fh:
+        fh.write(struct.pack("<4sII", b"glTF", 2, 28 + len(text) + len(blob)))
+        fh.write(struct.pack("<I4s", len(text), b"JSON") + text + struct.pack("<I4s", len(blob), b"BIN\0"))
+        fh.write(blob)
+    os.replace(path + ".part", path)
+    return rows
 
 
 def op_export_scene(params):
@@ -762,8 +1023,15 @@ def op_export_scene(params):
       .x3d (2026-12-02)              X3D through the io_scene_x3d add-on's export_scene.x3d, turned on for the
                                      session when present and off (bundled to 4.1, an extension from 4.2);
                                      refused by name on a build without it. addonEnabledForSession says so
+      textures (str)                 .glb only. small: a picture goes in as JPEG (quality 92) instead of PNG where it has no
+                                     transparency and stays close to what the PNG had, about a quarter of the size; the
+                                     reply's textures says so per picture. asIs (default): the exporter's own choice
       profile (str)                  godot: a .glb/.gltf for Godot, the answer's godot block naming every name
                                      suffix Godot's importer reads (-col, -colonly, -noimp... after -, _ or $)
+                                     unreal: a .glb/.gltf that carries build_lod_chain's levels and the UCX_ hulls of what
+                                     is exported, its nodes named as Unreal groups them (LOD0_<name>, LOD1_<name> under
+                                     <name>), modifiers applied where there are levels; the scene keeps its names. The reply's unreal block says what went in and
+                                     which engine reads it - taken from the engine's source, not yet from an import
 
     AN EXISTING FILE IS REPLACED, NEVER SILENTLY (decided 2026-09-28). overwrite defaults true - 1.0.0 did it,
     Blender's exporters do it, and an agent re-exporting to one path would pay a refusal every time - and the
@@ -784,6 +1052,9 @@ def op_export_scene(params):
     name for it (exporterOption) where there is one - notCarriedCount counts them, and notCarriedNote says so, and
     says NONE when the file is a valid one with nothing asked for in it. notVerified names objects of a type this was
     not measured with for the format. Measured per type on all five builds (_carriage).
+
+    skinWeightsCut (glTF, 2026-12-28) names each skinned mesh with points on more bones than the file holds per point - 4
+    unless exporterOptions {export_influence_nb: 8} (not on 3.6) or {export_all_influences: true} - and the largest share cut off.
     """
     reject_unknown(params, _EXPORT_KEYS, "export_scene")
     raw = take(params, "file", "filepath", "path", required=True, kind=str)
@@ -898,6 +1169,14 @@ def op_export_scene(params):
     else:
         in_scope = list(bpy.context.view_layer.objects)
 
+    # PROFILE UNREAL brings each LOD group whole and every hull with its mesh, so the objects are named from here on
+    unreal = None
+    if profile == "unreal":
+        more, *unreal = _unreal_parts(in_scope)
+        in_scope = in_scope + more
+        if names or selected_only:
+            targets, names = list(in_scope), names or [o.name for o in in_scope]
+            selected_only = False
     kwargs["filepath"] = path
     if stl_ascii is not None:
         kwargs["ascii_format" if dotted == "wm.stl_export" else "ascii"] = stl_ascii
@@ -945,6 +1224,8 @@ def op_export_scene(params):
                 kwargs[exporter_key] = take_bool(params, key, default=False)
             if kwargs.get(exporter_key):
                 included.add(kind)
+    if unreal and unreal[0] and params.get("applyModifiers") is None:
+        kwargs["export_apply"] = True       # build_lod_chain reduced the levels from the mesh with its modifiers on
     if params.get("applyModifiers") is not None:
         # SPELLED PER FORMAT, and refused where the exporter has no such option rather than dropped.
         # An applyModifiers that is accepted and ignored is the worst outcome here: the file is
@@ -956,6 +1237,17 @@ def op_export_scene(params):
         else:
             raise MifOpError("applyModifiers is not something the %s exporter on this build takes. "
                              "NOTHING was written." % label)
+
+    # SMALL PICTURES (2026-12-27): of nine measured prop files, 6 to 13 MB, 90 to 97 % was PNG. _small_textures does it on the
+    # written file.
+    textures = take(params, "textures", default="asIs", kind=str)
+    if textures not in ("asIs", "small"):
+        raise MifOpError("textures is asIs or small, got %r. NOTHING was written." % (textures,))
+    if textures == "small" and ext != ".glb":
+        raise MifOpError("textures small is for a .glb, which holds its pictures itself, not for %s. NOTHING was written." % ext)
+    if textures == "small" and "quality" not in bpy.types.Image.bl_rna.functions["save"].parameters:
+        raise MifOpError("textures small needs a Blender that saves an image at a set quality, this is %s. NOTHING was written."
+                         % bpy.app.version_string)
 
     # THE EXPORTER'S OWN OPTIONS (2026-10-06): exporterOptions {name: value}, each checked against this exporter
     # operator's RNA on this build (and an enum value against its items) - OBJ apply_transform off for local space,
@@ -994,8 +1286,12 @@ def op_export_scene(params):
     scene = bpy.context.scene
     frames_before = (scene.frame_start, scene.frame_end)
     started = time.time()
-    hidden_rows, unhidden = [], []
+    hidden_rows, unhidden, sheen_undo, sheen = [], [], [], []
     try:
+        if ext in (".glb", ".gltf"):
+            # THE SHEEN'S WEIGHT (2026-12-27): Blender's exporter writes Sheen Tint and never Sheen Weight (read in 4.2 to
+            # 5.2), so cloth with a sheen of 0.15 stood in a viewer with a full white one. For the write the weight is in the tint.
+            sheen = viewerlight.sheen_carried({s.material for o in in_scope for s in o.material_slots if s.material}, sheen_undo)
         if names:
             # A NAMED OBJECT THE EXPORTER CANNOT SEE (FOUND 2026-11-18): names go through use_selection, and an object
             # hidden in the view layer (hide_set, hide_viewport, hide_select) cannot be selected - measured on 5.0.1,
@@ -1043,6 +1339,7 @@ def op_export_scene(params):
         except RuntimeError as exc:
             raise MifOpError("%s export failed: %s" % (label, exc))
     finally:
+        drawcheck.put_back(sheen_undo)
         scene.frame_start, scene.frame_end = frames_before
         selection_restore(snap)
         for obj, st in unhidden:
@@ -1065,6 +1362,10 @@ def op_export_scene(params):
     if size == 0:
         raise MifOpError("the %s exporter reported success and wrote a ZERO-BYTE file at %s."
                          % (label, path))
+    unreal_row = _unreal_names(path, *unreal) if unreal else None
+    small_rows = _small_textures(path) if textures == "small" else None
+    size = os.path.getsize(path)
+    png_line = _png_weight(path, size) if ext == ".glb" and textures == "asIs" else None
 
     # NOR IS ok:true EVERYTHING THAT WAS THERE. See _carriage: a glTF of a light and a camera is a valid 132-byte file
     # with neither in it, and this used to answer that with a bare ok.
@@ -1075,7 +1376,15 @@ def op_export_scene(params):
     written_objs = [o for o in in_scope if o.name not in hidden_names]
     mat_rows = _material_rows(ext, written_objs)
     not_carried = hidden_rows + not_carried + mat_rows
+    cut = _weights_cut(written_objs, kwargs) if ext in (".glb", ".gltf") else []
     extra = []
+    if cut:
+        # 3.6's exporter has no count, only all or four; the count named there was refused (seen on 3.6.23, 2026-12-28)
+        counts = "export_influence_nb" in bpy.ops.export_scene.gltf.get_rna_type().properties
+        extra.append("skin weights cut to %d bones a point on %s (skinWeightsCut), so it bends differently from here; exporterOptions "
+                     "%s, for a reader that takes a second set"
+                     % (cut[0]["bonesWritten"], ", ".join("'%s'" % r["object"] for r in cut),
+                        "{export_influence_nb: 8} writes eight" if counts else "{export_all_influences: true} writes all"))
     if hidden_rows:
         extra.append("%d named object(s) hidden, left out: %s (includeHidden true writes them)"
                      % (len(hidden_names), ", ".join(sorted(hidden_names))))
@@ -1104,15 +1413,19 @@ def op_export_scene(params):
                              "objects in scope show nothing at the scene's frame %d."
                              % (label, path, size, bpy.context.scene.frame_current))
     return dict({
-        **({"godot": _godot_hints(in_scope)} if profile == "godot" else {}),
+        **({"godot": dict(_godot_hints(in_scope), **(_colors_not_drawn(in_scope) if gltf else {}))}
+           if profile == "godot" else {}),
         **({"addonEnabledForSession": addon_enabled} if addon_enabled else {}),
         **_block_out_row(written_objs),
+        **({"unreal": unreal_row} if unreal_row else {}),
         "ok": True,
         "profile": profile,
         "file": path,
         "format": label,
         "operator": dotted,
         "bytes": size,
+        **({"textures": small_rows} if small_rows is not None else {}),
+        **({"smaller": png_line} if png_line else {}),
         # glTF only, like the two parameters: whether lights and cameras went in. None on every other format.
         "includeLights": bool(kwargs.get("export_lights")) if gltf else None,
         "includeCameras": bool(kwargs.get("export_cameras")) if gltf else None,
@@ -1124,6 +1437,8 @@ def op_export_scene(params):
         "notCarried": not_carried,
         "notCarriedCount": missing,
         "materialsNotCarried": len(mat_rows),
+        **({"skinWeightsCut": cut} if cut else {}),
+        **({"sheenWeightInTint": sorted(sheen)} if sheen else {}),
         "meshesInFile": meshes_in_file,
         "unhiddenForExport": sorted(o.name for o, _st in unhidden) or None,
         "notVerified": not_verified,

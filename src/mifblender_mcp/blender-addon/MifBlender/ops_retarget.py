@@ -79,6 +79,29 @@ def _norm_name(n):
     return side + ":" + s
 
 
+def _hips(arm):
+    """The bone both legs hang from, whatever it is called: the lowest common parent of the left and the right thigh, or None."""
+    legs = {}
+    for b in arm.data.bones:
+        legs.setdefault(_norm_name(b.name), b)
+    a, b = legs.get("L:thigh"), legs.get("R:thigh")
+    if a is None or b is None:
+        return None
+    up = set(p.name for p in b.parent_recursive)
+    return next((p.name for p in a.parent_recursive if p.name in up), None)
+
+
+def _pair_hips(src, tgt, names):
+    """THE HIPS ARE FOUND BY WHAT HANGS FROM THEM (found 2026-12-28): one rig calls them spine and the next Hips, so by name they
+    stayed unmatched, the clip's travel went to the next bone up, and a walk marched on the spot with 0 degrees of error."""
+    t, s = _hips(tgt), _hips(src)
+    if t and s and names.get(t) != s:
+        for k in [k for k, v in names.items() if v == s and k != t]:
+            del names[k]                                    # a spine bone that had matched the other rig's hips by name
+        names[t] = s
+    return names
+
+
 def _auto_map(src, tgt):
     by = {}
     for b in src.data.bones:
@@ -88,7 +111,7 @@ def _auto_map(src, tgt):
         k = _norm_name(b.name)
         if k in by:
             out[b.name] = by[k]
-    return out
+    return _pair_hips(src, tgt, out)
 
 
 # --------------------------------------------------------------------------------------------- retarget_action
@@ -145,9 +168,9 @@ def op_retarget_action(params):
                                upperarm = arm, shin = calf). Unmapped bones of both are listed.
       frameRange ([s, e])      default the action's frame range
       newAction (str)          default "<action>_<target>"
-      rootBone (str)           a target bone that also takes the source's TRANSLATION (default: the mapped bone nearest
-                               the top of the target's hierarchy, usually the hips); sourceRoot its source bone (default
-                               its mapping)
+      rootBone (str)           a target bone that also takes the source's TRANSLATION (default: the hips, which AUTO pairs
+                               by the legs that hang from them whatever they are called, and every mapped bone above
+                               them); sourceRoot its source bone (default its mapping)
       rootScale (float)        the translation scale (default: target root rest height / source root rest height)
       assign (bool)            leave the new action on the target (default true; false puts the old one back)
       sampleFrames (int)       frames the error is measured at (default 8)
@@ -158,7 +181,8 @@ def op_retarget_action(params):
     REST-POSE COMPENSATION: each mapped bone takes the source bone's WORLD rotation change from ITS rest, applied to the
     target bone's own rest - so an A-pose clip plays on a T-pose rig. Unmapped target bones keep their rest. Reply per
     mapped bone: the largest world-rotation difference between what the target shows and what the source asked, in
-    degrees, over the sampled frames.
+    degrees, over the sampled frames; travelBones and maxTravelError the same for the places, and travelLost when a bone
+    cannot take the travel. Legs of other lengths make planted feet slide: anim_foot_lock with this source mends that.
     """
     reject_unknown(params, _RT_KEYS, "retarget_action")
     tail = "NOTHING was changed."
@@ -216,7 +240,9 @@ def op_retarget_action(params):
         start, end = fr
     order = [b for b in _ordered(tgt)]
     mapped = [b.name for b in order if b.name in bone_map]
-    root_t = take(params, "rootBone", default=None, kind=str) or mapped[0]
+    given_root = take(params, "rootBone", default=None, kind=str)
+    hips = _hips(tgt)
+    root_t = given_root or (hips if hips in bone_map else mapped[0])
     if tgt.data.bones.get(root_t) is None:
         raise MifOpError("target has no bone '%s'. %s" % (root_t, tail))
     root_s = take(params, "sourceRoot", default=None, kind=str) or bone_map.get(root_t)
@@ -228,6 +254,14 @@ def op_retarget_action(params):
     t_rest_h = (tw @ tgt.data.bones[root_t].head_local)
     if scale is None:
         scale = (t_rest_h.z / s_rest_h.z) if abs(s_rest_h.z) > 1e-6 and t_rest_h.z > 1e-6 else 1.0
+    # the bones that take travel: the root, and by default also the mapped bones above the hips - a rig with a root bone of
+    # its own may carry the travel there, on the hips or on both
+    travels = {root_t: root_s}
+    if given_root is None:
+        for p in tgt.data.bones[root_t].parent_recursive:
+            if p.name in bone_map:
+                travels[p.name] = bone_map[p.name]
+    rest_at = {t: ((tw @ tgt.data.bones[t].head_local), (sw @ src.data.bones[s].head_local)) for t, s in travels.items()}
     new_name = take(params, "newAction", default="%s_%s" % (act.name, tgt.name), kind=str)
     samples = max(2, take_int(params, "sampleFrames", default=8))
     scene = bpy.context.scene
@@ -240,7 +274,7 @@ def op_retarget_action(params):
     assign = take_bool(params, "assign", default=True)      # read BEFORE the new action exists
     new = bpy.data.actions.new(new_name)
     new.use_fake_user = False
-    wanted = {}
+    wanted, want_at, off = {}, {}, {}
     try:
         _assign(src, act)
         _assign(tgt, new)
@@ -256,6 +290,15 @@ def op_retarget_action(params):
                 rest_rel = (trest_arm[b.parent.name].inverted_safe() @ trest_arm[b.name]) if b.parent else trest_arm[b.name]
                 parent_pose = pose[b.parent.name] if b.parent else Matrix.Identity(4)
                 base = parent_pose @ rest_rel
+                loc = pb.location.copy() * 0
+                if b.name in travels:                       # also a rootBone the map has no partner for
+                    t_at, s_at = rest_at[b.name]
+                    goal = t_at + (sw @ src.pose.bones[travels[b.name]].head - s_at) * scale
+                    want_at[(f, b.name)] = goal
+                    # from where the parents have already carried it, so a root that travels is not counted twice
+                    loc = base.inverted_safe() @ (tw.inverted_safe() @ goal)
+                    pb.location = loc
+                    pb.keyframe_insert("location", frame=f, group=b.name)
                 if b.name in bone_map:
                     sname = bone_map[b.name]
                     s_world = (sw @ src.pose.bones[sname].matrix).to_quaternion()
@@ -268,18 +311,10 @@ def op_retarget_action(params):
                     if b.name in prev_q:
                         basis_q.make_compatible(prev_q[b.name])
                     prev_q[b.name] = basis_q.copy()
-                    loc = pb.location.copy() * 0
-                    if b.name == root_t:
-                        s_head = sw @ src.pose.bones[root_s].head
-                        d_world = (s_head - s_rest_h) * scale
-                        d_arm = tw.to_3x3().inverted_safe() @ d_world
-                        loc = base.to_3x3().inverted_safe() @ d_arm
-                        pb.location = loc
-                        pb.keyframe_insert("location", frame=f, group=b.name)
                     _write_rotation(pb, basis_q, f, b.name)
                     basis = Matrix.Translation(loc) @ basis_q.to_matrix().to_4x4()
                 else:
-                    basis = Matrix.Identity(4)
+                    basis = Matrix.Translation(loc)
                 pose[b.name] = base @ basis
             wanted[f] = want_f
         # THE MEASUREMENT: the target evaluated from its new keys, against the world rotation asked of each bone
@@ -291,6 +326,8 @@ def op_retarget_action(params):
                 got = (tw @ tgt.pose.bones[n].matrix).to_quaternion()
                 d = got.rotation_difference(wanted[f][n]).angle
                 err[n] = max(err[n], math.degrees(min(d, 2 * math.pi - d)))
+            for t in travels:
+                off[t] = max(off.get(t, 0.0), (tw @ tgt.pose.bones[t].head - want_at[(f, t)]).length)
     except Exception:
         _assign(tgt, saved[1])
         bpy.data.actions.remove(new)
@@ -310,7 +347,14 @@ def op_retarget_action(params):
            "rootScale": round(scale, 6), "bones": rows, "maxErrorDeg": round(worst, 4),
            "unmappedTarget": sorted(b.name for b in tgt.data.bones if b.name not in bone_map)[:200],
            "unmappedSource": sorted(set(b.name for b in src.data.bones) - set(bone_map.values()))[:200],
-           "assigned": assign, "framesMeasured": steps}
+           "assigned": assign, "framesMeasured": steps, "travelBones": sorted(travels),
+           "maxTravelError": round(max(off.values(), default=0.0), 6)}
+    lost = max(off, key=off.get, default=None)
+    if lost is not None and off[lost] > 0.005 * max(abs(t_rest_h.z), 1e-3):
+        out["travelLost"] = ("'%s' ends up to %.3g units from where the clip takes it%s - so the figure slides or marches on the "
+                             "spot. Give rootBone (the hips, a bone that can move) and sourceRoot" % (
+                                 lost, off[lost], ": it is connected to its parent and cannot move" if tgt.data.bones[lost].use_connect
+                                 else ", held by a constraint, a driver or a locked channel" if tgt.pose.bones[lost].constraints else ""))
     if worst > 1.0:
         out["warning"] = ("a bone's result differs from the source's rotation by up to %.2f degrees - a constraint or "
                           "driver on the target, or a bone that does not inherit rotation" % worst)

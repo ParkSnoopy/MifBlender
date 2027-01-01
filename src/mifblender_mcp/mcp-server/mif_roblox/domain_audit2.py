@@ -141,14 +141,6 @@ def _plain(canon, prop):
     return v, None
 
 
-def _file_cframe(t, v):
-    """A binary file's CFrame whose rotation is a rotation id (not expanded by analysis.canon_file): its position with
-    no rotation, or None."""
-    if t in ("CFrame", "CoordinateFrame") and isinstance(v, dict) and isinstance(v.get("position"), list):
-        return [float(x) for x in v["position"]] + _IDENT[3:]
-    return None
-
-
 def _default(cat, cls, prop):
     for k in cat.chain(cls):
         if (k, prop) in DEFAULTS:
@@ -249,11 +241,6 @@ def _read_file(file, parts, want, cat, groups):
                     defaulted += 1
                 continue
             c = AN.canon_file(pv.get("t"), pv.get("v"))
-            if c is None and _file_cframe(pv.get("t"), pv.get("v")) is not None:
-                props[name] = _file_cframe(pv.get("t"), pv.get("v"))
-                unread["%s rotation (a binary rotation id, read as none)" % name] = unread.get(
-                    "%s rotation (a binary rotation id, read as none)" % name, 0) + 1
-                continue
             val, why = _plain(c, name)
             if why:
                 unread["%s (%s)" % (name, why)] = unread.get("%s (%s)" % (name, why), 0) + 1

@@ -200,6 +200,81 @@ def hou_hip_save(file: str = None) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Digital assets, stages, simulations, TOP networks and the viewport (the package's pipeline.py)
+# ---------------------------------------------------------------------------------------------------------------------
+def hou_hda_list(file: str = None, filter: str = None, sections: bool = None,  # noqa: A002 - the endpoint's name
+                 limit: int = None) -> dict:
+    "Houdini: the digital assets loaded in this session, or those one library file holds (file, not installed by reading it): category, type name, label, version, inputs, whether each is installed and current; with sections, each one's sections with their sizes and its parameter interface."
+    return _houdini("hda_list", file=file, filter=filter, sections=sections, limit=limit)
+
+
+def hou_hda_create(node: str, name: str, file: str = None, label: str = None, version: str = None, minInputs: int = None,
+                   maxInputs: int = None, interface: list = None) -> dict:
+    "Houdini: turn a subnet and its network into a digital asset in a new library file, with a parameter interface when given. Read back from the file, and each driven inner parameter from its expression. An existing library file is refused."
+    return _houdini("hda_create", node=node, name=name, file=file, label=label, version=version,
+                    minInputs=minInputs, maxInputs=maxInputs, interface=interface, _timeout=EXPORT_TIMEOUT)
+
+
+def hou_hda_interface_set(node: str, add: list = None, remove: list = None) -> dict:
+    "Houdini: add, replace or remove parameters on a digital asset's interface through one of its instances, point inner parameters at them, and save the library. It reaches every instance. Read back."
+    return _houdini("hda_interface_set", node=node, add=add, remove=remove)
+
+
+def hou_hda_install(file: str, prefer: bool = None) -> dict:
+    "Houdini: install a digital asset library in this session and its .hip, never in the person's startup list. Full mode only: a library can hold Python scripts. Read back as installed."
+    return _houdini("hda_install", file=file, prefer=prefer, _timeout=EXPORT_TIMEOUT)
+
+
+def hou_hda_uninstall(file: str, evenIfUsed: bool = None) -> dict:
+    "Houdini: take a digital asset library out of this session; the file stays. Refused while nodes use it unless evenIfUsed is true."
+    return _houdini("hda_uninstall", file=file, evenIfUsed=evenIfUsed)
+
+
+def hou_stage_info(node: str, root: str = None, depth: int = None, limit: int = None) -> dict:
+    "Houdini: the USD stage a Solaris LOP gives: its prims under root (path, type, active), up axis, metres per unit, time codes, default prim and layers. Cooks the node."
+    return _houdini("stage_info", node=node, root=root, depth=depth, limit=limit, _timeout=EXPORT_TIMEOUT)
+
+
+def hou_stage_prim(node: str, prim: str, attributes: list = None, time: float = None, limit: int = None) -> dict:
+    "Houdini: one prim of a Solaris LOP's stage: its authored attributes with type, value and time samples, its relationships and children. An array is shown as its first values and its length."
+    return _houdini("stage_prim", node=node, prim=prim, attributes=attributes, time=time, limit=limit)
+
+
+def hou_sim_info(node: str, limit: int = None) -> dict:
+    "Houdini: a DOP simulation as it stands: its objects, simulated time, time step and memory."
+    return _houdini("sim_info", node=node, limit=limit)
+
+
+def hou_sim_run(node: str, end: int, start: int = None, every: int = None, reset: bool = None, watch: str = None,
+                maxSeconds: float = None) -> dict:
+    "Houdini: step a DOP simulation frame by frame from start to end and sample it: objects, memory, and the points and bounds of a watched SOP. Resets the simulation first unless reset is false. Holds Houdini until it ends or maxSeconds passes, and leaves it on the last frame."
+    return _houdini("sim_run", node=node, end=end, start=start, every=every, reset=reset, watch=watch,
+                    maxSeconds=maxSeconds, _timeout=float(maxSeconds or 300) + 120.0)
+
+
+def hou_top_work_items(node: str, offset: int = None, limit: int = None) -> dict:
+    "Houdini: the PDG work items of a TOP node: states counted, whether any still runs, and each one's name, index, frame, seconds, output files, and the log of a failed one."
+    return _houdini("top_work_items", node=node, offset=offset, limit=limit)
+
+
+def hou_top_cook(node: str, generateOnly: bool = None, dirty: bool = None) -> dict:
+    "Houdini: start a TOP node's cook and return at once; top_work_items follows it. generateOnly makes the work items without running them. Full mode only: work items are programs."
+    return _houdini("top_cook", node=node, generateOnly=generateOnly, dirty=dirty)
+
+
+def hou_top_cancel(node: str) -> dict:
+    "Houdini: ask a TOP network to stop cooking. Full mode only."
+    return _houdini("top_cancel", node=node)
+
+
+def hou_viewport_flipbook(file: str, start: int = None, end: int = None, step: int = None, width: int = None,
+                          height: int = None, overwrite: bool = None) -> dict:
+    "Photograph Houdini's Scene Viewer at one frame or over a range, one picture file per frame, each read back as written new. Needs a Houdini with a window. The person's flipbook settings and frame are left as they were."
+    return _houdini("viewport_flipbook", file=file, start=start, end=end, step=step, width=width, height=height,
+                    overwrite=overwrite, _timeout=EXPORT_TIMEOUT)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Hand-offs. Houdini is Y up, Blender and Unreal Z up: a size (x, y, z) in Houdini is
 # (x, z, y) in the other two - Unreal in centimetres.
 # ---------------------------------------------------------------------------------------------------------------------
@@ -212,6 +287,13 @@ def _size_check(expected, measured):
         if abs(e - m) > max(SIZE_FLOOR_M, SIZE_TOL * abs(e)):
             ok = False
     return ok, ratios
+
+
+def _xyz(v):
+    """Unreal's {x, y, z} (or a list) as [x, y, z]; None for anything else."""
+    if isinstance(v, dict):
+        v = [v.get(k) for k in "xyz"]
+    return [float(x) for x in v] if isinstance(v, (list, tuple)) and len(v) == 3 and None not in v else None
 
 
 def _swap_up(size):
@@ -230,8 +312,88 @@ def _blender_world_size(objects):
     return ((info.get("object") or {}).get("boundsWorldSizeBU")), info
 
 
-def mif_send_to_houdini(objects: list, name: str = None) -> dict:
-    "Blender to Houdini in one call: the named Blender objects are written as glTF (.glb) into Houdini's scratch folder, read into a new Geometry object under /obj/_mif, and checked: Houdini's bounds against Blender's world bounds, Z up turned Y up. Blender and Houdini must share a disk."
+def _send_unreal_mesh(asset, name):
+    """An Unreal static mesh into Houdini as FBX, its box there held against Unreal's through (x, -y, z) / 100 and Y up:
+    sizes prove the axes and the unit, the centre proves the handedness when the mesh is off-centre."""
+    tail = "NOTHING was written."
+    if UNREAL is None:
+        return {"ok": False, "error": "no Unreal transport here: this runs from the MCP server. %s" % tail}
+    if not isinstance(asset, str) or not asset.startswith("/"):
+        return {"ok": False, "error": "asset is an Unreal static mesh's path such as /Game/Props/SM_Crate. %s" % tail}
+    name = name or asset.rsplit("/", 1)[-1].split(".")[0]
+    if not backend.SEND_NAME.match(name):
+        return {"ok": False, "error": "name goes in a folder and a file name: letters, digits, _ and -, got %r. %s"
+                                      % (name, tail)}
+    st = backend.state_of()
+    if not st.get("ok"):
+        return dict(st, step="hou_status")
+    if st.get("mode") == "read":
+        return {"ok": False, "refusedRule": "read-mode", "step": "hou_status",
+                "error": "Houdini's bridge is in read mode; a send writes. %s" % tail}
+    if not st.get("scratchFolder"):
+        return {"ok": False, "step": "hou_status", "error": "Houdini named no scratch folder. %s" % tail}
+    scene = hou_scene_info()
+    mpu = scene.get("metresPerUnit")
+    if not scene.get("ok") or not mpu:
+        return {"ok": False, "step": "hou_scene_info", "error": "Houdini did not say how long its unit is: %s. %s"
+                                                                % (scene.get("error"), tail)}
+    folder = os.path.join(st["scratchFolder"], name)
+    path = os.path.join(folder, name + ".fbx")
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "step": "folder", "error": "could not make %s: %s. %s" % (folder, exc, tail)}
+    sent = UNREAL("export_asset", _timeout=EXPORT_TIMEOUT, asset=asset, file=path.replace("\\", "/"), overwrite=True,
+                  levelOfDetail=False, collision=False)
+    if not isinstance(sent, dict) or sent.get("error") or not sent.get("ok", True):
+        return {"ok": False, "step": "export_asset", "error": (sent or {}).get("error") or "Unreal gave no answer"}
+    mesh = sent.get("mesh") or {}
+    out = {"ok": True, "file": path, "completed": ["hou_status", "hou_scene_info", "export_asset"]}
+    lo, hi = _xyz(mesh.get("boundsMinUU")), _xyz(mesh.get("boundsMaxUU"))
+    if not lo or not hi:
+        return dict(out, ok=False, step="export_asset", leftBehind=path,
+                    error="Unreal's export gave no mesh bounds, so nothing could be checked: is %s a static mesh?" % asset)
+    imp = hou_import_file(path, name=name)
+    out["completed"].append("hou_import_file")
+    out["houdiniNode"] = imp.get("node")
+    if not imp.get("ok"):
+        return dict(out, ok=False, step="hou_import_file", error=imp.get("error"), leftBehind=path, importReply=imp)
+    got = imp.get("worldBounds")
+    if not got:
+        return dict(out, ok=False, step="hou_import_file", error="imported, and Houdini gave no box in the scene's space "
+                                                                 "to check")
+    k = 100.0 * float(mpu)
+    # Unreal (x, y, z) cm, left handed -> (x, -y, z) right handed Z up -> (x, z, y) Y up
+    want_lo, want_hi = [lo[0] / k, lo[2] / k, lo[1] / k], [hi[0] / k, hi[2] / k, hi[1] / k]
+    size = [want_hi[i] - want_lo[i] for i in range(3)]
+    ok, ratios = _size_check(size, got["size"])
+    centre = [(want_lo[i] + want_hi[i]) / 2 for i in range(3)]
+    seen = [(got["min"][i] + got["max"][i]) / 2 for i in range(3)]
+    slack = max(SIZE_FLOOR_M / float(mpu), SIZE_TOL * max(size))
+    out.update(expected={"min": want_lo, "max": want_hi}, measured=got, sizeMatches=ok, ratios=ratios,
+               metresPerUnit=mpu, centreMatches=all(abs(centre[i] - seen[i]) <= slack for i in range(3)))
+    # a mesh centred across an axis looks the same mirrored: say which axes this box could not tell
+    out["mirrorNotSeenOn"] = ["xyz"[i] for i in range(3) if abs(centre[i]) <= slack]
+    if not ok:
+        out["error"] = ("imported, and Houdini's size %s is not Unreal's turned Y up %s (ratios %s): the axis or unit "
+                        "reading is wrong for this route" % (got["size"], size, ratios))
+    elif not out["centreMatches"]:
+        flipped = ["xyz"[i] for i in range(3) if abs(centre[i] - seen[i]) > slack and abs(centre[i] + seen[i]) <= slack]
+        out["error"] = ("imported at the right size, and its centre is %s, not %s%s"
+                        % (seen, centre, ": mirrored across %s" % ", ".join(flipped) if flipped else ""))
+    out["ok"] = ok and out["centreMatches"]
+    return out
+
+
+def mif_send_to_houdini(objects: list = None, name: str = None, asset: str = None) -> dict:
+    ("Blender or Unreal to Houdini in one call. objects: the named Blender objects are written as glTF (.glb) into Houdini's scratch folder, "
+     "read into a new Geometry object under /obj/_mif, and checked: Houdini's bounds against Blender's world bounds, Z up turned Y up. "
+     "asset: an Unreal static mesh goes as FBX the same way, its box checked against Unreal's in centimetres, left handed, Z up; "
+     "mirrorNotSeenOn names the axes a centred mesh cannot prove. The programs must share a disk.")
+    if asset is not None:
+        if objects:
+            return {"ok": False, "error": "give objects (Blender) or asset (Unreal), not both. NOTHING was written."}
+        return _send_unreal_mesh(asset, name)
     tail = "NOTHING was written."
     if BLENDER is None:
         return {"ok": False, "error": "no Blender transport here: this runs from the MCP server. %s" % tail}
@@ -333,10 +495,43 @@ def _send_simulation(node, name, path, frames):
     return out
 
 
+def _drive_check(drive):
+    """Why a drive cannot be used, or None."""
+    if not isinstance(drive, dict) or set(drive) - {"actor", "node", "map", "last"}:
+        return "drive is {actor, node, map, last}"
+    if not all(isinstance(drive.get(k), str) and drive[k].startswith("/") for k in ("actor", "node")):
+        return "drive.actor is an Unreal object's path and drive.node the Houdini node whose parameters it sets"
+    m = drive.get("map")
+    if not isinstance(m, dict) or not m or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in m.items()):
+        return "drive.map is {Houdini parameter: Unreal property path}"
+    if drive.get("last") is not None and not isinstance(drive["last"], dict):
+        return "drive.last is the driven values an earlier reply gave"
+    return None
+
+
+def _drive_values(drive):
+    """({parm: value}, error) read from Unreal. Numbers, words, switches, vectors and colors carry; the rest is refused."""
+    out = {}
+    for parm, prop in drive["map"].items():
+        r = UNREAL("get_property", objectPath=drive["actor"], propertyPath=prop)
+        if not isinstance(r, dict) or r.get("error") or "typed" not in r:
+            return None, "Unreal did not read %s of %s: %s" % (prop, drive["actor"], (r or {}).get("error") or "no typed value")
+        v = r["typed"]
+        if isinstance(v, dict):
+            low = {str(k).lower(): x for k, x in v.items()}
+            keys = next((ks for ks in ("xyzw", "xyz", "xy", "rgba") if set(low) == set(ks)), None)
+            v = [low[k] for k in keys] if keys else v
+        parts = v if isinstance(v, list) else [v]
+        if not parts or not all(isinstance(x, (bool, int, float, str)) for x in parts):
+            return None, "%s holds %s, which is no parameter value" % (prop, type(r["typed"]).__name__)
+        out[parm] = v
+    return out, None
+
+
 def mif_send_from_houdini(node: str, target: str, name: str = None, destination: str = None,
                           save: bool = None, frames: list[float] = None,
-                          format: Literal["abc", "usd"] = None) -> dict:
-    "Houdini to Blender or Unreal in one call: a SOP's cooked geometry written by Houdini (glTF for blender, FBX for unreal) into its scratch folder, imported (Blender beside the scene, not cleared; Unreal as a static mesh under destination, /Game/...), and checked: the imported size against Houdini's bounds, Y up turned Z up, Unreal in centimetres. frames [start, end] or [start, end, step] sends a simulation to Blender as Alembic (format usd for USD), checked at its first, middle and last frame. Refused in read mode before anything cooks. The programs must share a disk."
+                          format: Literal["abc", "usd"] = None, drive: dict = None) -> dict:
+    "Houdini to Blender or Unreal in one call: a SOP's cooked geometry written by Houdini (glTF for blender, FBX for unreal) into its scratch folder, imported (Blender beside the scene, not cleared; Unreal as a static mesh under destination, /Game/...), and checked: the imported size against Houdini's bounds, Y up turned Z up, Unreal in centimetres. frames [start, end] or [start, end, step] sends a simulation to Blender as Alembic (format usd for USD), checked at its first, middle and last frame. Refused in read mode before anything cooks. The programs must share a disk. drive {actor, node, map: {Houdini parameter: Unreal property}} first sets a digital asset's or any node's parameters from an Unreal actor's properties, read as they are with no unit or axis change; the reply's driven values sent back as drive.last make a call with nothing changed do nothing."
     tail = "NOTHING was written."
     if target not in ("blender", "unreal"):
         return {"ok": False, "error": "target is blender or unreal, got %r. %s" % (target, tail)}
@@ -349,6 +544,10 @@ def mif_send_from_houdini(node: str, target: str, name: str = None, destination:
                                       % (name, tail)}
     if target == "unreal" and not (isinstance(destination, str) and destination.startswith("/")):
         return {"ok": False, "error": "destination is an Unreal content folder such as /Game/Houdini. %s" % tail}
+    if drive is not None:
+        why = _drive_check(drive)
+        if why or UNREAL is None:
+            return {"ok": False, "error": "%s. %s" % (why or "no Unreal transport here to read the actor", tail)}
     if format is not None and frames is None:
         return {"ok": False, "error": "format goes with frames; one frame is sent as glTF or FBX. %s" % tail}
     if frames is not None:
@@ -371,6 +570,19 @@ def mif_send_from_houdini(node: str, target: str, name: str = None, destination:
     folder = st.get("scratchFolder")
     if not folder:
         return {"ok": False, "step": "hou_status", "error": "Houdini named no scratch folder. %s" % tail}
+    if drive is not None:
+        vals, why = _drive_values(drive)
+        if why:
+            return {"ok": False, "step": "get_property", "error": "%s. %s" % (why, tail)}
+        if drive.get("last") == vals:
+            return {"ok": True, "sent": False, "driven": vals, "note": "the actor's values are the ones last sent: nothing was "
+                                                                       "cooked or written"}
+        put = hou_parm_set(drive["node"], vals)
+        if not put.get("ok"):
+            return {"ok": False, "step": "hou_parm_set", "error": put.get("error"), "driven": vals, "parmReply": put}
+        rest = mif_send_from_houdini(node, target, name=name, destination=destination, save=save, frames=frames,
+                                     format=format)
+        return dict(rest, sent=bool(rest.get("ok")), driven=vals, drivenNode=drive["node"])
     if frames is not None:
         return _send_simulation(node, name, os.path.join(folder, name, name + "." + (format or "abc")), frames)
     ext = ".glb" if target == "blender" else ".fbx"
@@ -422,7 +634,7 @@ def mif_send_from_houdini(node: str, target: str, name: str = None, destination:
             os.remove(back_file)
         except OSError:
             pass
-        measured = ((back or {}).get("mesh") or {}).get("boundsSizeUU")
+        measured = _xyz(((back or {}).get("mesh") or {}).get("boundsSizeUU"))
         expected = [v * 100.0 for v in _swap_up(size_m)]
         unit = "uu"
     out["expected"] = expected
@@ -452,7 +664,8 @@ PACK = {
     "title": "Houdini (preview)",
     "description": "PREVIEW, loaded only with MIF_PREVIEW_BACKENDS=houdini. Drive a live Houdini 19.5+ session through typed, read-back calls: networks and nodes, parameters "
                    "with expressions, node type templates, cooked geometry and attributes, VEX wrangles with their "
-                   "compile errors, geometry export and import, and the Blender and Unreal hand-offs. Needs the "
+                   "compile errors, digital assets, Solaris stages, simulations, TOP networks, a viewport flipbook, "
+                   "geometry export and import, and the Blender and Unreal hand-offs. Needs the "
                    "MifHoudini package (tools/houdini-addon).",
     "backend": "houdini",
     "tools": sorted(TOOLS),
@@ -481,6 +694,15 @@ PACK = {
                  "mode tool; below full mode nothing over the bridge can. Full mode runs code as the person's UI does.",
          "tools": ["hou_node_create", "hou_parm_set", "hou_export_geometry", "hou_import_file", "hou_hip_save",
                    "hou_status"]},
+        {"rule": "A digital asset: build the network in a subnet, then hou_hda_create with interface rows whose drives name the "
+                 "inner parameters. Installing a library, and cooking a TOP network, can run code: full mode only.",
+         "tools": ["hou_hda_create", "hou_hda_interface_set", "hou_hda_install", "hou_hda_list", "hou_top_cook"]},
+        {"rule": "hou_sim_run steps every frame and holds Houdini; give watch a SOP to see the motion as points and bounds. "
+                 "hou_top_cook returns at once: read hou_top_work_items until running is false.",
+         "tools": ["hou_sim_run", "hou_sim_info", "hou_top_cook", "hou_top_work_items"]},
+        {"rule": "Solaris is authored with hou_node_create and hou_parm_set on LOP nodes; hou_stage_info and hou_stage_prim read "
+                 "the USD stage that results.",
+         "tools": ["hou_stage_info", "hou_stage_prim", "hou_node_create"]},
         {"rule": "A tuple parameter takes a list (t: [x, y, z]); a menu its token; an expression "
                  "{\"expression\": \"$F\", \"language\": \"hscript\"}. hou_wrangle_set is ok only when the VEX compiles.",
          "tools": ["hou_parm_set", "hou_node_create", "hou_wrangle_set"]},

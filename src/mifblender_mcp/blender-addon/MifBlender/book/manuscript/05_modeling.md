@@ -372,6 +372,8 @@ A full tree is also a budget lesson. Cut to two levels of branching and 4,000 le
 
 **Rivets, bolts and beads.** `bl_fasteners` (1.5.8) sets them evenly along a ring, a line or an edge loop, each seated on the surface and turned to it, as one object, joined into the mesh, or on a detail copy for a normal bake.
 
+**Boards and iron straps.** `bl_build_staves` (1.5.9) lays boards along a curve with their joints cut to fit, and `bl_build_strap` runs a strap over them, with rivets at a spacing: the lid of a chest, a tub, a crate. For copies that follow a path and turn with it, give `bl_object_array` the pattern `PATH`.
+
 ## Geometry along a path
 
 Rails, fences, cable runs and rows of posts follow a path. MifBlender's mesh-editing tools work on existing topology, not on a path. When a path-following build goes through the script tool, `run_python`, the math is on whoever writes the script. Two mistakes are worth avoiding by default:

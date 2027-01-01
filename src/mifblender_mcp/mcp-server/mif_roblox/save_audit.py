@@ -1451,12 +1451,13 @@ def sources_from_rbxlx(text, text_classes=()):
     return out
 
 
-def sources_from_file(path, text_classes=()):
+def sources_from_file(path, text_classes=(), blob=None):
     """(sources, origin) for every script in a saved place file: a binary .rbxl through mif_roblox.rbxl, an XML .rbxlx
     here; origin is "rbxl" or "rbxlx". Nothing is cut short: the whole file is read. Raises on a file that is not a
-    readable place (the caller names the reason)."""
-    with open(path, "rb") as fh:
-        blob = fh.read()
+    readable place (the caller names the reason). Supply blob to check the exact bytes held for an upload."""
+    if blob is None:
+        with open(path, "rb") as fh:
+            blob = fh.read()
     if path.lower().endswith(".rbxl") or blob.startswith(b"<roblox!"):
         from mif_roblox import rbxl
         return rbxl.script_sources(blob, text_classes=text_classes), "rbxl"

@@ -126,28 +126,36 @@ def write_targets_file():
 
 
 def write_targets():
-    """{"universes": set, "places": set} from the file ({"universes": [ids], "places": [ids]}); empty when missing or
-    unreadable (closed, never open)."""
-    out = {"universes": set(), "places": set()}
+    """Sets of ids from universes, places and the optional testPlaces list. Missing or unreadable lists grant nothing.
+    A test place designation is an additional check for a gate. It does not authorize other writes."""
+    out = {"universes": set(), "places": set(), "testPlaces": set()}
     try:
         with open(write_targets_file(), "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return out
     for k in out:
-        for v in (data.get(k) if isinstance(data, dict) else None) or []:
-            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-                out[k].add(v)
+        ids = data.get(k) if isinstance(data, dict) else None
+        if isinstance(ids, list):
+            out[k].update(v for v in ids if type(v) is int and v > 0)
     return out
 
 
-def write_target_check(universe_id=None, place_id=None, allow_ids=None):
-    """None when every id the write reaches (a universe, a place) is on the write-target list or in allow_ids, else the
-    refusal (refusedRule write-target) naming each id that is not. An id that could not be read is refused too."""
+def allow_ids_error(allow_ids):
     if allow_ids is not None and not (isinstance(allow_ids, list) and all(
             isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in allow_ids)):
         return {"ok": False, "ran": False, "refusedRule": "type", "error": "allow_ids is a list of universe and place ids"}
-    listed, named = write_targets(), set(allow_ids or [])
+
+
+def write_target_check(universe_id=None, place_id=None, allow_ids=None, listed=None):
+    """None when every id the write reaches (a universe, a place) is on the write-target list or in allow_ids, else the
+    refusal (refusedRule write-target) naming each id that is not. An id that could not be read is refused too."""
+    bad_ids = allow_ids_error(allow_ids)
+    if bad_ids:
+        return bad_ids
+    if listed is None:
+        listed = write_targets()
+    named = set(allow_ids or [])
     bad = []
     for kind, v in (("universe", universe_id), ("place", place_id)):
         if v is False:
@@ -212,7 +220,8 @@ def outcome_unknown(status):
 RETRY_AFTER_MAX = 60.0     # seconds one Retry-After may make a call wait
 
 
-def _call(method, path, key, body=None, content_type=None, timeout=60, tries=5, base=BASE, idempotent=None):
+def _call(method, path, key, body=None, content_type=None, timeout=60, tries=5, base=BASE, idempotent=None,
+          retry_until=None, min_retry_delay=0):
     """One API call with the key header, backing off on 429 and 5xx. (status, json, seconds waited for limits).
 
     A call that is not idempotent (by default every POST: an asset create, a data store increment, a Luau task create) is
@@ -227,6 +236,11 @@ def _call(method, path, key, body=None, content_type=None, timeout=60, tries=5, 
     waited = 0.0
     status, out = 0, None
     for attempt in range(tries):
+        if retry_until is not None:
+            remaining = retry_until - time.monotonic()
+            if remaining <= 0:
+                break
+            timeout = min(timeout, remaining)
         try:
             status, h, raw = REQUEST(method, base + path, headers, body, timeout)
         except (OSError, http.client.HTTPException) as exc:
@@ -241,8 +255,10 @@ def _call(method, path, key, body=None, content_type=None, timeout=60, tries=5, 
             retry = h.get("Retry-After") or h.get("retry-after")
             delay = float(retry) if retry and str(retry).replace(".", "", 1).isdigit() else min(30.0, 2.0 ** attempt)
             # a server's Retry-After is honored up to RETRY_AFTER_MAX: an hour's answer must not hang the tool an hour
-            delay = min(delay, RETRY_AFTER_MAX)
+            delay = max(min_retry_delay, min(delay, RETRY_AFTER_MAX))
             if attempt + 1 < tries:
+                if retry_until is not None and time.monotonic() + delay >= retry_until:
+                    break
                 time.sleep(delay)
                 waited += delay
                 continue
@@ -661,12 +677,15 @@ def repair_log():
     return {"ok": True, "repaired": True, "lines": fixed, "records": len(rows), "backup": bak, "uploadsLog": path}
 
 
+ART_ROUTE = "store-art"
+
+
 def prior_unknown(digest, display_name):
     """The last logged upload of this file and name, when its outcome is unknown (made "unknown") and no later upload of
     the same pair settled it; else None."""
     last = None
     for r in _rows():
-        if r.get("sha256") == digest and r.get("displayName") == display_name:
+        if r.get("route") != ART_ROUTE and r.get("sha256") == digest and r.get("displayName") == display_name:
             last = r
     return last if last and last.get("made") == "unknown" else None
 
@@ -711,6 +730,13 @@ def log_upload(digest, display_name, out, mesh_hash=None, asset_type=None, route
         row["route"] = route
     path = uploads_log()
     key = (route, creator, asset_type, digest, display_name)
+    if route == ART_ROUTE:
+        # A successful icon POST has no asset id. A thumbnail's media id is not an Assets API create either.
+        if out.get("status") == 200:
+            row["made"] = made = "yes"
+        for field in ("universeId", "languageCode", "kind", "size", "status", "mediaAssetId"):
+            row[field] = out.get(field)
+        key += (row["universeId"], row["languageCode"], row["kind"], made)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:

@@ -21,7 +21,7 @@ Each chapter ends with a checklist and a prompt that works. Chapter 3, *The rule
 - Call `bl_status` first, then `bl_scene_info` and `bl_list_objects`: read what is there before you write.
 - `bl_describe_op` gives an op's real parameters. Never guess a parameter name or shape; `mif_help` gives a tool's traps before a destructive step new to you, or after a refusal you do not understand.
 - Read back after every write. Each tool answers with what it read from the scene; compare that with what was asked (`bl_object_info` for an object), and report what Blender returned, not what you asked for.
-- Render to check before you say it looks right: `bl_render_still` (or `bl_render_viewport`, `bl_capture_views` for several angles), and look at close-ups as well as the whole frame.
+- Look before you say it looks right: `bl_look` shows the scene from up to four sides, framed and lit for you, an object's name gives a close-up, `{at, across, from}` any spot, `frames` the animation; `run_python` takes the same words as `look`. `bl_render_still` is the picture through the camera.
 - Prefer these typed tools to `run_python`. A mistake is one undo step: `bl_undo`.
 - Batch the steps you already know. Several calls that do not wait on each other's answers (a run of modifiers, materials or transforms) go in one `bl_batch`: one round trip instead of one per step, and one undo step for all of them. It stops at the first failure and names what applied, failed and was skipped; read its `results` as you would each call's reply. A step whose input is an earlier step's answer stays a call of its own.
 
@@ -58,7 +58,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_add_rigid_body_constraint`: Join Blender RIGID BODIES with joints
 - `bl_add_soft_body`: Add a SOFT BODY simulation to a Blender mesh
 - `bl_attach_hood`: Loft a Blender hood up from a garment's neckline through rings [{bone, at ...
-- `bl_attach_sleeve`: Cut a round armhole in a Blender garment where an arm bone's line meets it and ...
+- `bl_attach_sleeve`: Cut an armhole in a Blender garment where an arm bone's line meets it and loft ...
 - `bl_bake_physics`: Bake Blender's physics point caches so a given frame shows the simulated state ...
 - `bl_build_applique`: Lay a patch on a Blender surface where a ray meets it
 - `bl_build_armor_plate`: Build a thin curved Blender plate over a limb

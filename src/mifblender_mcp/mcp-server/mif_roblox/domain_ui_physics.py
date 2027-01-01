@@ -1537,9 +1537,23 @@ def _scan(scan, entries, tparts):
 
 
 @_tool
-def rbx_localization(table: Any, entries: list = None, source_locale: str = None, set_value: dict = None,
-                     create: bool = True, scan: dict = None, csv: dict = None) -> dict:
-    "Roblox Studio: read and write a LocalizationTable, find the strings a game shows that lack a translation, preview their fit, and exchange the table as CSV."
+def rbx_localization(table: Any = None, entries: list = None, source_locale: str = None, set_value: dict = None,
+                     create: bool = True, scan: dict = None, csv: dict = None, action: str = None,
+                     universe_id: int = None, change: dict = None, confirm: bool = False, dry_run: bool = True,
+                     allow_remove: bool = False) -> dict:
+    ("Roblox Studio: read and write a LocalizationTable, find the strings a game shows that lack a translation, "
+     "preview their fit, and exchange the table as CSV, or read and set supported languages and automatic translation "
+     "through Open Cloud.")
+    if action == "languages":
+        if create is not True or any(x is not None for x in (table, entries, source_locale, set_value, scan, csv)):
+            return _no("give action languages with universe_id and optional change, without Studio table arguments")
+        from mif_roblox import domain_languages as L
+        return L.languages(universe_id, change, confirm, dry_run, allow_remove)
+    if (action is not None or universe_id is not None or change is not None or confirm is not False
+            or dry_run is not True or allow_remove is not False):
+        return _no("use action languages for Open Cloud settings, or omit the cloud arguments for a Studio table")
+    if table is None:
+        return _no("give a Studio table path, or use action languages with universe_id")
     cat, err = _cat()
     if err:
         return err

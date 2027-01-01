@@ -440,12 +440,12 @@ def rbx_script_diff(target: Any, file: str = None, context: int = 3, sha256: str
 
 
 # ---------------------------------------------------------------- rbx_tree_diff
-def _studio_props(cat, cls, only=None):
+def _studio_props(cat, cls, only=None, skip=SKIP_PROPS):
     """The properties a tree diff reads on cls: readable by a plugin, scriptable, not read-only, deprecated or hidden,
     of a type it compares."""
     out = []
     for name, (_owner, row) in sorted(cat.members_of(cls).items()):
-        if row[0] != "P" or name in SKIP_PROPS or (only and name not in only):
+        if row[0] != "P" or name in skip or (only and name not in only):
             continue
         if cat.read_refusal(cls, name) is not None or set(row[4]) & {"ReadOnly", "Deprecated", "Hidden", "NotScriptable"}:
             continue

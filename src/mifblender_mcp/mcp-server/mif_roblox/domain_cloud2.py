@@ -9,6 +9,8 @@ and a generic GET by a cataloged route.
                             against the 4 MB value limit, outliers - from a live sample or offline from a backup folder
     rbx_ordered_datastore   ordered data stores (v2): list and get are free reads; set, increment and remove are built
                             behind rbx_game_pass's gates and read back
+    rbx_user_restrictions   universe and place bans, individual restrictions and change logs; gated updates read back.
+                            The routes and log filters have not been measured on a live universe.
     rbx_developer_product   an experience's developer products: list and get are free reads; create (never on sale) and
                             update behind the same gates, read back
     rbx_cloud_call          one GET of a cataloged Open Cloud route (ROUTES), redacted; any other method is refused
@@ -59,6 +61,7 @@ import re
 import shutil
 import time
 import urllib.parse
+import uuid
 
 __all__ = []
 
@@ -73,6 +76,8 @@ PRODUCT_PAGES = 10               # pages of 400 read before a list (or a create'
 CALL_BODY_MAX = 262144           # characters of a rbx_cloud_call answer before it is cut
 SCOPE_ORDERED_READ = ("universe.ordered-data-store.scope.entry", "read")
 SCOPE_ORDERED_WRITE = ("universe.ordered-data-store.scope.entry", "write")
+SCOPE_RESTRICTION_READ = ("universe.user-restriction", "read")
+SCOPE_RESTRICTION_WRITE = ("universe.user-restriction", "write")
 SCOPE_PRODUCT_READ = ("developer-product", "read")
 SCOPE_PRODUCT_WRITE = ("developer-product", "write")
 SCOPE_DS_LIST = ("universe-datastores.objects", "list")
@@ -92,6 +97,11 @@ def _OC():
 
 
 def _tool(fn):
+    __all__.append(fn.__name__)
+    return _cloud_tool(fn)
+
+
+def _cloud_tool(fn):
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         try:
@@ -100,7 +110,6 @@ def _tool(fn):
             out = {"ok": False, "error": "%s failed inside the bridge: %s" % (fn.__name__, _OC().exc_text(exc))}
         _T()._post_verdict(fn.__name__, out)
         return out
-    __all__.append(fn.__name__)
     return wrapper
 
 
@@ -147,14 +156,15 @@ def _get(key, path, query=None, tries=3):
     return st, OC.redact(out, key)
 
 
-def scope_refusal(status, body, universe_id, scope, what):
+def scope_refusal(status, body, universe_id, scope, what, *, introspect=True):
     """The answer to a 401/403: refusedRule key-scope, the scope needed, whether the key holds it and covers this
-    universe (from introspection), and the Creator Hub step. Nothing of the key is in it."""
+    universe (from introspection), and the Creator Hub step. Nothing of the key is in it. GET-only checks leave the
+    key's coverage unknown because introspection sends a POST."""
     from mif_roblox import domain_cloud as C
     OC = _OC()
     name, op = scope
     holds, covers = None, None
-    info = OC.introspect()
+    info = OC.introspect() if introspect else {}
     if info.get("ok"):
         holds, covers = False, False
         for s in info.get("scopes") or []:
@@ -165,10 +175,11 @@ def scope_refusal(status, body, universe_id, scope, what):
     why = ("the key has no %s:%s" % (name, op) if holds is False else
            "the key's %s:%s does not cover universe %s" % (name, op, universe_id) if covers is False else
            "Roblox refused the key")
+    detail = _message(body) if introspect else "requires %s:%s" % (name, op)
     return {"ok": False, "ran": True, "status": status, "refusedRule": "key-scope", "scope": "%s:%s" % (name, op),
             "keyHolds": holds, "coversUniverse": covers, "universeId": universe_id,
             "steps": [C.STEP % (name, op) + " (universe %s)" % universe_id],
-            "error": "%s: %s answered %s (%s). Nothing was read" % (why, what, status, _message(body))}
+            "error": "%s: %s answered %s (%s). Nothing was read" % (why, what, status, detail)}
 
 
 def _failed(status, body, universe_id, scope, what):
@@ -177,13 +188,23 @@ def _failed(status, body, universe_id, scope, what):
     return {"ok": False, "ran": True, "status": status, "error": "%s answered %s: %s" % (what, status, _message(body))}
 
 
-def _gate(scope, universe_id, allow_ids, confirm, dry_run, out, what, live_data=None):
+def _gate(scope, universe_id, allow_ids, confirm, dry_run, out, what, live_data=None, place_id=False,
+          read_only=False):
     """rbx_game_pass's gates in its order. -> (None, out with scope and writeTarget) to send, or (answer, None)."""
     from mif_roblox import domain_store as S
     OC = _OC()
+    if read_only:
+        # Private analytics needs the target list even for a GET. Roblox checks the read scope on the GET itself.
+        refusal = OC.write_target_check(universe_id, False, allow_ids)
+        if refusal is not None:
+            if "notAllowed" in refusal:
+                refusal["error"] = ("To read logs for universe %d, add it to the write-target list or pass it in "
+                                    "allow_ids. Nothing was sent." % universe_id)
+            return dict(out, **refusal), None
+        return None, dict(out, scope="%s:%s" % scope, writeTarget="listed")
     sc = S.scope_check(scope, universe_id)
     out["scope"] = sc
-    tgate = OC.write_target_check(universe_id, False, allow_ids)
+    tgate = OC.write_target_check(universe_id, place_id, allow_ids)
     if tgate is not None and "notAllowed" not in tgate:        # a malformed allow_ids: its own refusal
         return dict(out, **tgate), None
     out["writeTarget"] = "listed" if tgate is None else {k: tgate[k] for k in ("notAllowed", "targetsFile", "error")}
@@ -643,6 +664,214 @@ def rbx_ordered_datastore(action: str, universe_id: int, store: str, scope: str 
     return out
 
 
+# ---------------------------------------------------------------- universe and place bans
+def _restriction_view(row, logs, include_private_reason):
+    """Keep the restriction and numeric ids only. A log carries the restriction fields directly."""
+    if not isinstance(row, dict):
+        return None
+    user = row.get("user")
+    match = re.fullmatch(r"users/([1-9][0-9]*)", user) if isinstance(user, str) else None
+    join = row if logs else row.get("gameJoinRestriction")
+    if not match or not isinstance(join, dict) or not isinstance(join.get("active"), bool):
+        return None
+    out = {"userId": int(match.group(1)), "active": join["active"]}
+    if logs and row.get("place"):
+        place = row["place"]
+        m = re.fullmatch(r"(?:universes/[0-9]+/)?places/([1-9][0-9]*)", place) if isinstance(place, str) else None
+        if not m:
+            return None
+        out["placeId"] = int(m.group(1))
+    for name in ("createTime", "updateTime", "restrictionType"):
+        if isinstance(row.get(name), str):
+            out[name] = row[name]
+    for name in ("startTime", "duration", "displayReason"):
+        if isinstance(join.get(name), str):
+            out[name] = join[name]
+    for name in ("excludeAltAccounts", "inherited"):
+        if isinstance(join.get(name), bool):
+            out[name] = join[name]
+    out["hasPrivateReason"] = bool(join.get("privateReason"))
+    if include_private_reason and isinstance(join.get("privateReason"), str):
+        out["privateReason"] = join["privateReason"]
+    return out
+
+
+def _restriction_failure(status, universe_id, scope, what):
+    # A service error can quote the submitted private reason. Keep the status and the scope advice.
+    if status in (401, 403):
+        return scope_refusal(status, {"message": "access denied"}, universe_id, scope, what)
+    if status == 404:
+        return {"ok": False, "ran": True, "status": status, "notFound": True,
+                "error": "%s answered 404. Check the universe, place and user ids" % what}
+    return {"ok": False, "ran": True, "status": status,
+            "error": "%s answered %s. Check the ids and the key's access before trying again" % (
+                what, status or "nothing")}
+
+
+def _restriction_pages(key, path, universe_id, logs, flt, limit, include_private_reason):
+    field = "logs" if logs else "userRestrictions"
+    rows, token, empty = [], None, 0
+    query = {"maxPageSize": min(limit, 100), "filter": flt or None}
+    while True:
+        st, body = _get(key, path, dict(query, pageToken=token))
+        if st != 200:
+            return _restriction_failure(st, universe_id, SCOPE_RESTRICTION_READ, "GET " + path)
+        if not isinstance(body, dict) or not isinstance(body.get(field, []), list) or (
+                field not in body and set(body) - {"nextPageToken"}):
+            return {"ok": False, "ran": True, "status": st,
+                    "error": "GET %s did not return a %s list. Check the Open Cloud response" % (path, field)}
+        page = body.get(field, [])
+        token = body.get("nextPageToken")
+        if token is not None and not isinstance(token, str):
+            return {"ok": False, "ran": True, "status": st,
+                    "error": "GET %s returned an invalid nextPageToken. Read the list again" % path}
+        room = limit - len(rows)
+        for row in page[:room]:
+            view = _restriction_view(row, logs, include_private_reason)
+            if view is None:
+                return {"ok": False, "ran": True, "status": st,
+                        "error": "GET %s returned a restriction without a usable user id or state. Check the response"
+                                 % path}
+            rows.append(view)
+        truncated = len(page) > room or bool(token and len(rows) == limit)
+        if not token or truncated:
+            break
+        empty = 0 if page else empty + 1
+        if empty >= EMPTY_PAGES:
+            return {"ok": False, "ran": True, "status": st,
+                    "error": "GET %s returned %d empty pages with tokens. Read the list again" % (path, empty)}
+    out = {"ok": True, "ran": True, "status": st, "count": len(rows), "truncated": truncated,
+           "logs" if logs else "restrictions": rows}
+    if flt:
+        out["filter"] = flt
+    if truncated:
+        out["note"] = "the list was cut at limit %d. Raise limit to read more" % limit
+    elif not rows:
+        out["note"] = "no restriction logs matched" if logs else "no user restrictions were returned"
+    return out
+
+
+def _restriction_get(key, path, universe_id, user_id, include_private_reason):
+    st, body = _get(key, path)
+    if st != 200:
+        return _restriction_failure(st, universe_id, SCOPE_RESTRICTION_READ, "GET " + path)
+    view = _restriction_view(body, False, include_private_reason)
+    if view is None or view["userId"] != user_id:
+        return {"ok": False, "ran": True, "status": st,
+                "error": "GET %s did not return that user's restriction and active state. Check the ids" % path}
+    return {"ok": True, "ran": True, "status": st, "verified": True, "restriction": view}
+
+
+@_tool
+def rbx_user_restrictions(action: str, universe_id: int, user_id: int = None, place_id: int = None,
+                          active: bool = None, display_reason: str = "", private_reason: str = "",
+                          duration_seconds: int = None, exclude_alt_accounts: bool = False,
+                          include_private_reason: bool = False, limit: int = 100, confirm: bool = False,
+                          dry_run: bool = True, allow_ids: list = None) -> dict:
+    "Roblox Open Cloud: list and get experience or place bans, read user restriction logs, ban or unban a user and verify the update. Uses the person's own key, never shown. The routes and log filter have not been measured on a live universe. universe_id is the experience, place_id optionally selects one place. action list reads restrictions including past bans, get reads one user_id, logs reads the change history with optional user_id and place_id filters such as user == 'users/123' && place == 'places/456'. List and logs follow pages up to limit rows (default 100), with count, truncated and a note when empty. Numeric ids only, no profile lookup. include_private_reason true reveals privateReason, otherwise hasPrivateReason says whether one exists. Reads need universe.user-restriction:read. action update needs user_id and active true to ban with display_reason, optional private_reason, optional duration_seconds (positive whole seconds, omitted means permanent) and exclude_alt_accounts (default false), or active false to lift. A place can still inherit a universe ban. A dry run shows the PATCH request with private text hidden unless requested. Sending needs confirm true, dry_run false, full mode, universe.user-restriction:write and the universe and any place on the write-target list or in allow_ids. Sent once and read back. On outcomeUnknown use get before considering another update. Example: rbx_user_restrictions('list', 10, limit=50)."
+    OC = _OC()
+    if action not in ("list", "get", "logs", "update"):
+        return _no("action is list, get, logs or update")
+    if not _pos_int(universe_id) or (place_id is not None and not _pos_int(place_id)):
+        return _no("universe_id and any place_id must be positive whole numbers")
+    if (action in ("get", "update") or user_id is not None) and not _pos_int(user_id):
+        return _no("give user_id as a positive whole number")
+    if action == "list" and user_id is not None:
+        return _no("use get for one user_id or logs for that user's history")
+    if not _pos_int(limit):
+        return _no("limit is a positive whole number of rows")
+    if not all(isinstance(v, bool) for v in (exclude_alt_accounts, include_private_reason, confirm, dry_run)):
+        return _no("exclude_alt_accounts, include_private_reason, confirm and dry_run are true or false")
+    if not isinstance(display_reason, str) or not isinstance(private_reason, str):
+        return _no("display_reason and private_reason are text")
+    if action == "update":
+        if not isinstance(active, bool):
+            return _no("update needs active true to ban or false to lift a ban")
+        if active and not display_reason.strip():
+            return _no("give display_reason, the reason the banned user will see")
+        if duration_seconds is not None and not _pos_int(duration_seconds):
+            return _no("duration_seconds is a positive whole number of seconds, or omit it for a permanent ban")
+        if not active and (display_reason or private_reason or duration_seconds is not None or exclude_alt_accounts):
+            return _no("to lift a ban give active false and omit the ban reasons, duration and alt account setting")
+    key, err = OC.read_key()
+    if err:
+        return err
+    if key in display_reason or key in private_reason:
+        return _no("remove the Open Cloud key from the reasons. Nothing was sent", refusedRule="key-in-request")
+    base = {"action": action, "universeId": universe_id}
+    path = "/cloud/v2/universes/%d" % universe_id
+    if user_id is not None:
+        base["userId"] = user_id
+    if place_id is not None:
+        base["placeId"] = place_id
+        if action != "logs":
+            path += "/places/%d" % place_id
+            base["inheritance"] = "a universe ban can still apply at this place (inherited)"
+    path += "/user-restrictions"
+    if action in ("list", "logs"):
+        flt = ""
+        if action == "logs":
+            path += ":listLogs"
+            flt = " && ".join(x for x in ("user == 'users/%d'" % user_id if user_id else None,
+                                          "place == 'places/%d'" % place_id if place_id else None) if x)
+        return dict(base, **_restriction_pages(key, path, universe_id, action == "logs", flt, limit,
+                                               include_private_reason))
+    path += "/%d" % user_id
+    if action == "get":
+        return dict(base, **_restriction_get(key, path, universe_id, user_id, include_private_reason))
+
+    join = {"active": active}
+    if active:
+        join.update(displayReason=display_reason, privateReason=private_reason, excludeAltAccounts=exclude_alt_accounts)
+        if duration_seconds is not None:
+            join["duration"] = "%ds" % duration_seconds
+        base["duration"] = join.get("duration", "permanent")
+    query = urllib.parse.urlencode({"updateMask": "game_join_restriction", "idempotencyKey.key": str(uuid.uuid4())})
+    body = {"gameJoinRestriction": join}
+    shown = dict(join)
+    hidden = bool(private_reason and not include_private_reason)
+    if hidden:
+        shown["privateReason"] = "<hidden>"
+    req = {"method": "PATCH", "path": path + "?" + query, "body": {"gameJoinRestriction": shown}}
+    out = dict(base, request=req, hasPrivateReason=bool(private_reason))
+    stop, out = _gate(SCOPE_RESTRICTION_WRITE, universe_id, allow_ids, confirm, dry_run, out,
+                      "this user restriction update", place_id=place_id if place_id is not None else False)
+    if stop is not None:
+        if hidden and stop.get("dryRun"):
+            stop["note"] = ("nothing was sent. The request hides privateReason. Set include_private_reason true to "
+                            "see it. Sending requires confirm true, dry_run false and full mode")
+        return OC.redact(stop, key)
+
+    st, _ans, _w = OC._call("PATCH", req["path"], key, json.dumps(body).encode("utf-8"), "application/json", tries=1)
+    out.update(ran=True, sent=True, status=st, verified=False)
+    if OC.outcome_unknown(st) or st == 408:
+        return dict(out, ok=False, outcomeUnknown=True,
+                    error="the PATCH was sent once and answered %s. The ban state is unknown. Use action get with "
+                          "the same ids before considering another update" % (st or "nothing"))
+    if not 200 <= st < 300:
+        out.update(_restriction_failure(st, universe_id, SCOPE_RESTRICTION_WRITE, "PATCH " + path))
+        return OC.redact(out, key)
+
+    # Compare private text before removing it from the answer. A PATCH reply alone cannot prove the change.
+    back = _restriction_get(key, path, universe_id, user_id, True)
+    now = back.get("restriction", {})
+    different = [name for name, value in join.items() if now.get(name) != value]
+    if active and "duration" not in join and now.get("duration"):
+        different.append("duration")
+    if not include_private_reason:
+        now.pop("privateReason", None)
+    out["readBack"] = back
+    if not back.get("ok"):
+        return dict(out, ok=False, outcomeUnknown=True,
+                    error="the PATCH was sent once but the read-back failed. Use get with the same ids before another "
+                          "update. %s" % back["error"])
+    if different:
+        return dict(out, ok=False, different=different,
+                    error="the restriction read back differently for %s. Check it with get before another update"
+                          % ", ".join(different))
+    return OC.redact(dict(out, ok=True, verified=True), key)
+
+
 # ---------------------------------------------------------------- developer products
 def _product_view(p):
     if not isinstance(p, dict):
@@ -877,12 +1106,19 @@ ROUTES = {
                     ("pageSize", "pageToken"), ("game-pass", "read"), "the experience's game passes"),
     "game_pass": ("/game-passes/v1/universes/{universe_id}/game-passes/{game_pass_id}/creator",
                   {"universe_id": int, "game_pass_id": int}, (), ("game-pass", "read"), "one game pass"),
+    "server_restarts": ("/server-management/v1/universes/{universe_id}/restarts", {"universe_id": int}, (), None,
+                        "the experience's server restarts and their status"),
+    "server_restart_forecast": ("/server-management/v1/universes/{universe_id}/restarts:forecast", {"universe_id": int},
+                                (), None, "what restarting the experience's servers would touch; it restarts nothing"),
 }
+# Named by Roblox's Matchmaking reference as the successors of its legacy update routes (read 2026-12-28), with no page of
+# their own: neither the query they take nor the shape of their answer is known. rbx_cloud_call says so in each answer.
+UNMEASURED = {"server_restarts", "server_restart_forecast"}
 
 
 @_tool
 def rbx_cloud_call(route: str, params: dict = None, query: dict = None, method: str = "GET") -> dict:
-    "Roblox Open Cloud: one GET of a cataloged Open Cloud route with the person's own key (never shown, never in a URL) - the reads no typed tool answers, without hand-written requests. route is one of universe, place, data_stores, data_store_entries, data_store_entry, ordered_entries, ordered_entry, developer_products, developer_product, game_passes, game_pass (route list answers the catalog: each route's path template, its parameters, the query names it takes and the scope it needs); params the route's path parameters by name ({universe_id: 123, data_store: 'Coins'}; ids are positive whole numbers, names text, each URL-encoded); query the route's own query names only (such as maxPageSize, pageToken, filter, orderBy, pageSize, isForSale), each a string, number or true/false. method is GET; any other method is refused before anything is sent (refusedRule read-only): writes go through the typed, gated tools. Secrets are not in the catalog. A parameter or query value holding the key's text is refused without echoing it. Answers status, the path sent and body (redacted; over 262,144 characters it is cut and truncated is true). 404 answers notFound; 401 or 403 answers refusedRule key-scope with the route's scope, whether the key holds it and covers the universe, and the Creator Hub step. A read: nothing is changed."
+    "Roblox Open Cloud: one GET of a cataloged Open Cloud route with the person's own key (never shown, never in a URL) - the reads no typed tool answers, without hand-written requests. route is one of universe, place, data_stores, data_store_entries, data_store_entry, ordered_entries, ordered_entry, developer_products, developer_product, game_passes, game_pass, server_restarts, server_restart_forecast (route list answers the catalog: each route's path template, its parameters, the query names it takes and the scope it needs); params the route's path parameters by name ({universe_id: 123, data_store: 'Coins'}; ids are positive whole numbers, names text, each URL-encoded); query the route's own query names only (such as maxPageSize, pageToken, filter, orderBy, pageSize, isForSale), each a string, number or true/false. method is GET; any other method is refused before anything is sent (refusedRule read-only): writes go through the typed, gated tools. Secrets are not in the catalog. A parameter or query value holding the key's text is refused without echoing it. Answers status, the path sent and body (redacted; over 262,144 characters it is cut and truncated is true). 404 answers notFound; 401 or 403 answers refusedRule key-scope with the route's scope, whether the key holds it and covers the universe, and the Creator Hub step. A read: nothing is changed."
     OC = _OC()
     if not isinstance(method, str) or method.upper() != "GET":
         return _no("rbx_cloud_call sends GET only; %r is refused: writes go through the typed tools, which are gated "
@@ -890,7 +1126,8 @@ def rbx_cloud_call(route: str, params: dict = None, query: dict = None, method: 
     if route == "list":
         return {"ok": True, "ran": False, "routes": {n: {"path": r[0], "params": {p: t.__name__ for p, t in r[1].items()},
                                                          "query": list(r[2]),
-                                                         "scope": "%s:%s" % r[3] if r[3] else None, "reads": r[4]}
+                                                         "scope": "%s:%s" % r[3] if r[3] else None, "reads": r[4],
+                                                         **({"measured": False} if n in UNMEASURED else {})}
                                                      for n, r in ROUTES.items()}}
     if route not in ROUTES:
         return _no("route is one of %s (or list for the catalog)" % ", ".join(sorted(ROUTES)))
@@ -928,16 +1165,18 @@ def rbx_cloud_call(route: str, params: dict = None, query: dict = None, method: 
     st, body = _get(key, path, q)
     sent = path + ("?" + urllib.parse.urlencode(q) if q else "")
     uid = params.get("universe_id")
+    unsure = {"measured": False, "note": "Roblox names this route but documents neither its query nor its answer"} \
+        if route in UNMEASURED else {}
     if st == 404:
-        return {"ok": False, "ran": True, "notFound": True, "status": 404, "route": route, "path": sent,
+        return {"ok": False, "ran": True, "notFound": True, "status": 404, "route": route, "path": sent, **unsure,
                 "body": body, "error": "%s answered 404: %s" % (route, _message(body))}
     if st in (401, 403):
         if scope is None:
             return {"ok": False, "ran": True, "status": st, "route": route, "path": sent, "refusedRule": "key-scope",
-                    "error": "%s answered %s: %s" % (route, st, _message(body))}
+                    **unsure, "error": "%s answered %s: %s" % (route, st, _message(body))}
         return dict(scope_refusal(st, body, uid, scope, "GET " + sent), route=route, path=sent)
     text = json.dumps(body, ensure_ascii=False, default=str)
-    ans = {"ok": st == 200, "ran": True, "status": st, "route": route, "path": sent, "reads": what}
+    ans = {"ok": st == 200, "ran": True, "status": st, "route": route, "path": sent, "reads": what, **unsure}
     if len(text) > CALL_BODY_MAX:
         ans.update(truncated=True, bodyText=text[:CALL_BODY_MAX])
     else:

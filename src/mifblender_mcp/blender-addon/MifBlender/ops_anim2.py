@@ -753,8 +753,8 @@ def op_anim_foot_slide_report(params):
     if sliding:
         sliding.sort(key=lambda s: -s["slide"])
         issues.append({"issue": "footSliding", "count": len(sliding), "first": sliding[:limit],
-                       "fix": "bl_set_bone_pose ik target 'rest' per frame plants it, or key the root's travel "
-                              "(bl_extract_root_motion)"})
+                       "fix": "bl_anim_foot_lock puts the feet back and solves the legs; for a clip that walks on the spot key the "
+                              "root's travel instead (bl_extract_root_motion)"})
     out = {"object": obj.name, "frames": [lo, hi], "point": point, "contactHeight": contact, "tolerance": tol,
            "feet": rows, "clean": not issues, "issues": issues, "frameRestored": sc.frame_current == was}
     out.update(sim)

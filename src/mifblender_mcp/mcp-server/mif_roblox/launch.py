@@ -1327,12 +1327,12 @@ def place_stem(place):
     return os.path.splitext(os.path.basename(place or ""))[0]
 
 
-def recovery_files(stem, folder=None):
-    """Names of stem's live recovery files (<stem>_AutoRecovery_<n>.rbxl, case-insensitive), not the Archived ones."""
+def recovery_files(stem, folder=None, *, any_stem=False):
+    """Names of live recovery files, excluding Archived. any_stem is for a cloud place proved by its nonce."""
     folder = folder or recovery_dir()
-    if not stem:
+    if not stem and not any_stem:
         return []
-    pat = re.compile(r"^%s_AutoRecovery_\d+\.rbxl$" % re.escape(stem), re.I)
+    pat = re.compile(r"^%s_AutoRecovery_\d+\.rbxl$" % (r".+" if any_stem else re.escape(stem)), re.I)
     try:
         names = os.listdir(folder)
     except OSError:
@@ -1929,20 +1929,30 @@ def probe_result_from_log(server, nonce=None):
     return res
 
 
-def samples_from_log(server, nonce):
-    """The samples a long sample probe printed as it went (MIFPROBE_SAMPLE <nonce> <json>, plugin 0.17.7), this run's
-    only, in order; [] when none."""
+def samples_from_log(server, nonce, warnings=None):
+    """The unbroken prefix of this run's MIFPROBE_SAMPLE lines. Older plugins did not number the lines."""
     out = []
     pre = "MIFPROBE_SAMPLE %s " % nonce
+    numbered = False
     for o in (server or {}).get("output") or []:
         m = o.get("message") or ""
         if nonce and m.startswith(pre):
             try:
                 row = json.loads(m[len(pre):])
             except ValueError:
-                continue
-            if isinstance(row, dict):
+                row = None
+            if isinstance(row, dict) and "streamIndex" in row:
+                numbered = True
+                index = row.pop("streamIndex")
+                if type(index) is int and index == len(out) + 1:
+                    out.append(row)
+                    continue
+            elif not numbered and isinstance(row, dict):
                 out.append(row)
+                continue
+            if warnings is not None:
+                warnings.append("Server log sample %d is missing or unreadable. Check the server log" % (len(out) + 1))
+            break
     return out
 
 
@@ -2474,6 +2484,28 @@ RUNS_KEEP = 400
 
 def runs_path():
     return os.path.join(D.home(), "play_runs.json")
+
+
+HOLD_PARTS = ("load", "clientWait", "settle", "window", "reportWait", "shutdown")
+
+
+def hold_split(times, client_wait, taken, released):
+    """What the play lock was held for, in seconds: load (lock taken to the probe's first line in the play server),
+    clientWait, settle, window, reportWait (window over to the result sent) and shutdown (to the lock let go). times are
+    the play server's own wall-clock marks, on this machine's clock, so the parts are the gaps between them and add up to
+    the total. Marks that are missing or out of order give the total alone and why, never an estimate."""
+    total = round(released - taken, 1)
+    marks = [(times or {}).get(k) for k in ("probe", "window", "windowEnd", "sent")] if isinstance(times, dict) else []
+    if len(marks) != 4 or not all(type(m) in (int, float) for m in marks):
+        return {"total": total, "unsplit": "the play server sent no stage times (it gave no result, stopped before its "
+                                           "window opened, or this Studio's plugin is older than that)"}
+    line = [taken] + marks + [released]
+    wait = client_wait if type(client_wait) in (int, float) else 0.0
+    if any(b < a - 0.05 for a, b in zip(line, line[1:])) or wait > marks[1] - marks[0] + 0.05:
+        return {"total": total, "unsplit": "the play server's stage times are out of order with the lock's"}
+    gap = [b - a for a, b in zip(line, line[1:])]
+    parts = (gap[0], wait, gap[1] - wait, gap[2], gap[3], gap[4])
+    return dict({k: round(max(0.0, v), 1) for k, v in zip(HOLD_PARTS, parts)}, total=total)
 
 
 def note_run(row):

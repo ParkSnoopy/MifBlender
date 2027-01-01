@@ -25,6 +25,7 @@ GENERATED_KEYS = ("surface", "height", "folder", "bake", "textureSize", "samples
 _SURFACES = ("hard", "organic")
 _WELD_REL = 1e-6              # of the longest side: a generator's seam copies sit on the same coordinates
 _SHEET_SHARE = 0.35           # design choice: a part whose holes cover more than this share of its surface is a sheet
+_SPECK = 4                       # design choice: black texels in one place up to this many are missed rays, not color
 _OUTLINE_KEPT = 0.95             # overlap of both outlines, from any axis, below which the answer warns
 _SHEET_THICK_REL = (0.002, 0.001, 0.0005, 0.00025)      # design choice: and gets a back this far behind it, a share of the
 #                               longest side: the first at which the part does not pass through itself
@@ -458,11 +459,8 @@ def _black_warning(maps, source):
                          for k, n in sorted(left.items())), source))
 
 
-def _fill_tiny(paths, obj, layer):
-    """Give the texel under a triangle too small to hold a texel's centre the value of the nearest face across the mesh that
-    was baked, and a lone missed texel the mean of its neighbours. A bake writes a texel only where its centre lies in a face:
-    336 of the 337 black texels of a recorded hard-surface mesh were such triangles, each packed as an island of its own.
-    Returns the texels filled in each file."""
+def _layout(obj, layer):
+    """(each triangle's three texture places, the triangles across each one's edges)."""
     import numpy as np                                          # noqa: PLC0415
     me = obj.data
     me.calc_loop_triangles()
@@ -478,6 +476,23 @@ def _fill_tiny(paths, obj, layer):
     for ks in edges.values():
         for k in ks:
             near[k].extend(q for q in ks if q != k)
+    return uv, near
+
+
+def _reload(paths):
+    """The baked material shows the file, not what it was."""
+    for img in bpy.data.images:
+        if img.filepath and bpy.path.abspath(img.filepath) in paths and img.source == "FILE":
+            img.reload()
+
+
+def _fill_tiny(paths, obj, layer):
+    """Give the texel under a triangle too small to hold a texel's centre the value of the nearest face across the mesh that
+    was baked, and a black speck of at most _SPECK texels the mean of its neighbours. A bake writes a texel only where its centre lies in a face:
+    336 of the 337 black texels of a recorded hard-surface mesh were such triangles, each packed as an island of its own.
+    Returns the texels filled in each file."""
+    import numpy as np                                          # noqa: PLC0415
+    uv, near = _layout(obj, layer)
     plans, out = {}, {}
     for path in paths:
         img = bpy.data.images.load(path, check_existing=False)
@@ -485,37 +500,199 @@ def _fill_tiny(paths, obj, layer):
             w, h = img.size
             if (w, h) not in plans:
                 plans[(w, h)] = _tiny_plan(uv, near, w, h)
-            inside, copies = plans[(w, h)]
+            inside, copies, owner, first = plans[(w, h)]
             px = np.empty(w * h * 4, dtype=np.float32)
             img.pixels.foreach_get(px)
             px = px.reshape(h, w, 4)
-            for (x, y), (fx, fy) in copies:
-                px[y, x] = px[fy, fx]
             lone = 0
             black = inside & (px[..., :3].max(axis=-1) <= 0.0)
+            done = np.zeros_like(black)
             for y, x in zip(*np.nonzero(black)):
-                y0, x0 = max(y - 1, 0), max(x - 1, 0)
-                lit = inside[y0:y + 2, x0:x + 2] & ~black[y0:y + 2, x0:x + 2]
-                if lit.sum() >= 3 and black[y0:y + 2, x0:x + 2].sum() == 1:   # a black area of the source's stays
-                    px[y, x] = px[y0:y + 2, x0:x + 2][lit].mean(axis=0)
-                    lone += 1
+                if done[y, x]:
+                    continue
+                speck, ring, lit = [(y, x)], [(y, x)], set()    # the whole black area it belongs to
+                done[y, x] = True
+                while ring:
+                    v, u = ring.pop()
+                    for q in ((j, i) for j in range(max(v - 1, 0), min(v + 2, h))
+                              for i in range(max(u - 1, 0), min(u + 2, w))):
+                        if black[q] and not done[q]:
+                            done[q] = True
+                            speck.append(q)
+                            ring.append(q)
+                        elif len(speck) <= _SPECK and inside[q] and not black[q]:
+                            lit.add(q)
+                if len(speck) > _SPECK:                         # a larger black area is the source's own
+                    continue
+                if lit:
+                    color = np.mean([px[q] for q in lit], axis=0)
+                else:                                           # the whole island was missed: ask the faces round it
+                    at = _across(near, int(owner[y, x]), lambda k: first[k] is not None and not black[first[k][::-1]], 4)
+                    if at is None:
+                        continue
+                    color = px[first[at][1], first[at][0]].copy()
+                for q in speck:
+                    px[q] = color
+                lone += len(speck)
+            for (x, y), (fx, fy) in copies:                     # last, so that none copies a missed texel
+                px[y, x] = px[fy, fx]
             if copies or lone:
                 img.pixels.foreach_set(px.ravel())
                 img.save()
             out[path] = len(copies) + lone
         finally:
             bpy.data.images.remove(img)
-    for img in bpy.data.images:                                 # the baked material shows the file, not what it was
-        if img.filepath and bpy.path.abspath(img.filepath) in out and img.source == "FILE":
-            img.reload()
+    _reload(out)
     return out
 
 
+def _fill_lost(paths, normal, obj, layer, lost):
+    """Give each area of `lost` texels (no ray of the bake reached them) the mean of the baked texels round it, or of the
+    nearest baked face across the mesh where a whole island was lost, in every map; the normal map gets a flat normal."""
+    import numpy as np                                          # noqa: PLC0415
+    uv, near = _layout(obj, layer)
+    h, w = lost.shape
+    inside, _copies, owner, first = _tiny_plan(uv, near, w, h)
+    areas, done = [], np.zeros_like(lost)
+    for y, x in zip(*np.nonzero(lost)):
+        if done[y, x]:
+            continue
+        area, ring, lit = [(y, x)], [(y, x)], set()
+        done[y, x] = True
+        while ring:
+            v, u = ring.pop()
+            for q in ((j, i) for j in range(max(v - 1, 0), min(v + 2, h)) for i in range(max(u - 1, 0), min(u + 2, w))):
+                if lost[q] and not done[q]:
+                    done[q] = True
+                    area.append(q)
+                    ring.append(q)
+                elif inside[q] and not lost[q]:
+                    lit.add(q)
+        if not lit:
+            at = _across(near, int(owner[y, x]), lambda k: first[k] is not None and not lost[first[k][::-1]])
+            lit = {first[at][::-1]} if at is not None else lit
+        if lit:
+            areas.append((area, list(lit)))
+    for path in paths + [normal] * bool(normal):
+        img = bpy.data.images.load(path, check_existing=False)
+        try:
+            px = np.empty(w * h * 4, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            px = px.reshape(h, w, 4)
+            for area, lit in areas:
+                value = (0.5, 0.5, 1.0, 1.0) if path == normal else np.mean([px[q] for q in lit], axis=0)
+                for q in area:
+                    px[q] = value
+            img.pixels.foreach_set(px.ravel())
+            img.save()
+        finally:
+            bpy.data.images.remove(img)
+    _reload(set(paths) | {normal})
+
+
+def _rays_missed(path, obj, layer, source, extrusion, reach, margin=0):
+    """The black texels of a map (h x w, true or false) that lie where the bake's own ray meets nothing, and those within
+    `margin` texels of a black one: the bake's margin runs into a missed area too and paints its rim in the color beside it. Blender 3.6 leaves
+    such a texel black in a color map and writes a value into the normal map, so the count of unwritten normals says 0."""
+    import numpy as np                                          # noqa: PLC0415
+    from mathutils import Vector                                # noqa: PLC0415
+    from mathutils.bvhtree import BVHTree                       # noqa: PLC0415
+    from mathutils.geometry import barycentric_transform        # noqa: PLC0415
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        w, h = img.size
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        bpy.data.images.remove(img)
+    black = px.reshape(h, w, 4)[..., :3].max(axis=-1) <= 0.0
+    me = obj.data
+    uv, near = _layout(obj, layer)
+    tris = list(me.loop_triangles)
+    inside, _copies, owner, _first = _tiny_plan(uv, near, w, h)
+    black &= inside
+    wide = black.copy()
+    for _ in range(margin):                                     # one texel wider in all eight directions
+        for axis in (0, 1):
+            pad = np.zeros_like(wide[:1] if axis == 0 else wide[:, :1])
+            up = np.concatenate([wide[1:] if axis == 0 else wide[:, 1:], pad], axis=axis)
+            down = np.concatenate([pad, wide[:-1] if axis == 0 else wide[:, :-1]], axis=axis)
+            wide = wide | up | down
+    spots = np.argwhere(wide & inside)
+    lost = np.zeros_like(black)
+    if not len(spots):
+        return lost
+    source.data.calc_loop_triangles()
+    tree = BVHTree.FromPolygons([source.matrix_world @ v.co for v in source.data.vertices],
+                                [t.vertices[:] for t in source.data.loop_triangles])
+    turn = obj.matrix_world.to_3x3().inverted_safe().transposed()
+    if hasattr(me, "calc_normals_split"):                       # before 4.1 a corner's normal is there only after this
+        me.calc_normals_split()
+    for y, x in spots:
+        k = int(owner[y, x])
+        a, b, c = (obj.matrix_world @ me.vertices[v].co for v in tris[k].vertices)
+        spot, on = Vector(((x + 0.5) / w, (y + 0.5) / h, 0.0)), [Vector((q[0], q[1], 0.0)) for q in uv[k]]
+        p = barycentric_transform(spot, *on, a, b, c)
+        ways = [(b - a).cross(c - a)]
+        if tris[k].use_smooth:      # the bake casts along the blended normals there: the corners' own beside a sharp edge
+            ways = [barycentric_transform(spot, *on, *(turn @ q for q in three)) for three in (
+                [me.vertices[v].normal for v in tris[k].vertices], [Vector(me.loops[i].normal) for i in tris[k].loops])]
+        misses = [tree.ray_cast(p + n * extrusion, -n, reach)[0] is None for n in
+                  (n.normalized() for n in ways if n.length >= 1e-20)]
+        lost[y, x] = any(misses) if black[y, x] else bool(misses) and all(misses)
+    return lost
+
+
+def _pixels(path):
+    import numpy as np                                          # noqa: PLC0415
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        return px.reshape(img.size[1], img.size[0], 4)
+    finally:
+        bpy.data.images.remove(img)
+
+
+def _take_missed(paths, held, take, obj, layer):
+    """Put the held maps back, with the `take` texels from the files as they lie on disk now. Beside the islands the margin
+    follows: a texel the held map left black takes the new one."""
+    uv, near = _layout(obj, layer)
+    h, w = take.shape
+    beside = ~_tiny_plan(uv, near, w, h)[0]
+    for path in paths:
+        now, was = _pixels(path), held[path]
+        put = take | (beside & (was[..., :3].max(axis=-1) <= 0.0))
+        out = was.copy()
+        out[put] = now[put]
+        img = bpy.data.images.load(path, check_existing=False)
+        try:
+            img.pixels.foreach_set(out.ravel())
+            img.save()
+        finally:
+            bpy.data.images.remove(img)
+    _reload(set(paths))
+
+
+def _across(near, start, good, rings=None):
+    """The nearest face across the mesh, by shared edges, that `good` accepts, within so many rings; None if there is none."""
+    seen, ring = {start}, [start]
+    while ring and (rings is None or rings > 0):
+        ring = [q for j in ring for q in near[j] if not (q in seen or seen.add(q))]
+        hit = next((q for q in ring if good(q)), None)
+        if hit is not None:
+            return hit
+        rings = None if rings is None else rings - 1
+    return None
+
+
 def _tiny_plan(uv, near, w, h):
-    """(texels whose centre lies in a face, [(texel, the texel to copy)] for the faces that hold no centre)."""
+    """(texels whose centre lies in a face, [(texel, the texel to copy)] for the texels under a face's middle whose own centre is in no face, the face that
+    owns each texel, each face's innermost texel or None)."""
     import numpy as np                                          # noqa: PLC0415
     px = uv * np.array([w, h], dtype=np.float64) - 0.5          # texel centres at whole numbers
     inside = np.zeros((h, w), dtype=bool)
+    owner = np.full((h, w), -1, dtype=np.int64)
     first = [None] * len(px)
     for k, ((ax, ay), (bx, by), (cx, cy)) in enumerate(px):
         d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
@@ -529,26 +706,18 @@ def _tiny_plan(uv, near, w, h):
         hit = (l1 >= -1e-9) & (l2 >= -1e-9) & (l1 + l2 <= 1 + 1e-9)
         if hit.any():
             inside[y0:y1 + 1, x0:x1 + 1] |= hit
+            owner[y0:y1 + 1, x0:x1 + 1][hit] = k
             q = int(np.argmax(np.where(hit, np.minimum(np.minimum(l1, l2), 1 - l1 - l2), -1.0)))
             first[k] = (int(xs.flat[q]), int(ys.flat[q]))       # its innermost texel
     copies = {}
-    for k in [k for k, f in enumerate(first) if f is None]:
+    for k in range(len(px)):                                    # a thin face can hold one centre and lie mostly on another
         cx, cy = np.rint(px[k].mean(axis=0)).astype(int)
         if not (0 <= cx < w and 0 <= cy < h) or inside[cy, cx] or (int(cx), int(cy)) in copies:
             continue
-        seen, ring, found = {k}, [k], None
-        while ring and found is None:
-            step = []
-            for j in ring:
-                for q in near[j]:
-                    if q not in seen:
-                        seen.add(q)
-                        step.append(q)
-            found = next((first[q] for q in step if first[q] is not None), None)
-            ring = step
+        found = k if first[k] is not None else _across(near, k, lambda q: first[q] is not None)
         if found is not None:
-            copies[(int(cx), int(cy))] = found
-    return inside, sorted(copies.items())
+            copies[(int(cx), int(cy))] = first[found]
+    return inside, sorted(copies.items()), owner, first
 
 
 def _shown(obj):
@@ -912,9 +1081,11 @@ def _bake(obj, source, cfg, row, far, longest):
     from .ops_gamebake import op_bake_texture_set               # noqa: PLC0415
     size = cfg["textureSize"] or row["textureMax"]
     # the rays start just outside most of the surface: a start past the farthest drift would lie beyond the next limb and
-    # bring that one's color home, so it grows only while texels are missed
+    # bring that one's color home. So it grows only while texels are missed, and only those texels are taken from the later
+    # bakes: taken whole, the third bake of a recorded mesh had 380 more texels of a wrong color, to fill 185
     reach = max((far["meshToSource"].get("p95") or 0.0) * 1.5, 0.004) * longest
     layer = obj.data.uv_layers.active.name
+    held = lost = None
     back = _shown(source)
     try:
         for grow in (1.0, 2.0, 4.0):
@@ -927,23 +1098,33 @@ def _bake(obj, source, cfg, row, far, longest):
                 "bakedMaterial": obj.name + "_Baked", "bakedMaterialMode": "replace", "assignBaked": True})
             # tangent-space normals do not carry over to a face turned another way; the bake left flat blue there
             rows = [r for r in got.get("maps") or [] if r.get("file")]
-            tiny = _fill_tiny([r["file"] for r in rows if r.get("type") != "NORMAL"]
-                              + ([got["orm"]["file"]] if (got.get("orm") or {}).get("file") else []), obj, layer)
-            black, files, missed = {}, {}, 0
-            for r in got.get("maps") or []:
-                path = r.get("file")
-                files[r.get("type")] = path
-                missed += (r.get("normalCheck") or {}).get("texelsMissed") or 0
-                # roughness, metallic and occlusion can be 0 in truth; a color or a normal of pure black is a missed ray
-                if path and r.get("type") in ("BASE_COLOR", "NORMAL"):
-                    black[r["type"]], inside = black_inside(path, obj, layer)
-            if not missed and not black.get("NORMAL"):
+            shades = ([r["file"] for r in rows if r.get("type") != "NORMAL"]
+                      + ([got["orm"]["file"]] if (got.get("orm") or {}).get("file") else []))
+            files = {r["type"]: r["file"] for r in rows}
+            gone = _rays_missed(files["BASE_COLOR"], obj, layer, source, reach * grow, reach * grow * 2.5, max(4, size // 128))
+            every = shades + ([files["NORMAL"]] if files.get("NORMAL") else [])
+            if held is None:
+                lost = gone
+            else:
+                _take_missed(every, held, lost & ~gone, obj, layer)
+                lost = lost & gone
+            if not lost.any():
                 break
+            held = {f: _pixels(f) for f in every}
+        # roughness, metallic and occlusion can be 0 in truth; a color or a normal of pure black is a missed ray
+        filled = max(_fill_tiny(shades, obj, layer).values(), default=0)
+        missed, black, inside = int(lost.sum()), {}, 0
+        if missed:                                              # at the farthest reach: an inner face with nothing near it
+            _fill_lost(shades, files.get("NORMAL"), obj, layer, lost)
+            filled += missed + max(_fill_tiny(shades, obj, layer).values(), default=0)
+        for kind in ("BASE_COLOR", "NORMAL"):
+            if files.get(kind):
+                black[kind], inside = black_inside(files[kind], obj, layer)
     finally:
         back()
     return {"size": size, "files": files, "orm": (got.get("orm") or {}).get("file"), "material": (got.get("bakedMaterial") or {}).get("name"),
             "extrusion": round(reach * grow, 6), "blackInside": black, "texelsMissed": missed,
-            "texelsFilled": max(tiny.values(), default=0), "texelsInside": inside}
+            "texelsFilled": filled, "texelsInside": inside}
 
 
 def _check(obj, target, ready, budget, guard):

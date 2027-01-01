@@ -44,7 +44,7 @@ from mathutils.bvhtree import BVHTree
 
 from . import drawcheck, normal_carry, stackorder
 from .game_ready_build import over_budget_note
-from .ops_common import own_layers
+from .ops_common import mesh_local_size, own_layers
 from .ops_common import (remove_objects, MifOpError, check_output_path, refuse_outside_write_roots, file_before, finite_float, finite_floats, get_object, reject_unknown,
                          triangulate_ngons, open_collapsed_uvs_of,
                          replaced_fields, rnd, select_only, selection_restore, selection_snapshot, take, take_bool,
@@ -4161,6 +4161,102 @@ def _tris(mesh):
     return sum(len(p.vertices) - 2 for p in mesh.polygons)
 
 
+def _lod_reference(mesh):
+    """LOD0's local size and extra faces on the same vertices, before any reduction."""
+    from .ops_mesh import _duplicate_face_groups                           # noqa: PLC0415
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        doubled = sum(len(group) - 1 for group in _duplicate_face_groups(bm))
+    finally:
+        bm.free()
+    return mesh_local_size(mesh), doubled
+
+
+def _lod_grew(base_size, size):
+    # Design choices: over 1% of that axis AND over 0.2% of LOD0's longest side. A nearly flat axis can
+    # change by a large fraction of its span just from rounding the vertex coordinates.
+    floor = 0.002 * max(base_size)
+    return any(b > 1.01 * a and b - a > floor for a, b in zip(base_size, size))
+
+
+def _clean_lod(mesh, base_size, base_doubled):
+    """Remove collapsed doubled shells before counting triangles or transferring weights, then measure the result."""
+    from .ops_mesh import _cm_per_unit, _duplicate_face_groups             # noqa: PLC0415
+    bm = bmesh.new()
+    gone, left = set(), 0
+    try:
+        bm.from_mesh(mesh)
+        for group in _duplicate_face_groups(bm):
+            faces = [bm.faces[i] for i in group]
+            first = faces[0]
+            rim = set(first.edges)
+            # Different circuits through the same corners need a decision about the faces they join.
+            if any(set(f.edges) != rim for f in faces[1:]):
+                left += len(faces) - 1
+                continue
+            a, b = first.verts[0], first.verts[1]
+            opposite = any(lp.vert == b and lp.link_loop_next.vert == a for f in faces[1:] for lp in f.loops)
+            if opposite and base_doubled:
+                # A two-sided card already on LOD0 looks just like a part flattened by the collapse.
+                left += len(faces) - 1
+                continue
+            others = [sum(f not in gone and f not in faces for f in e.link_faces) for e in rim]
+            if opposite and 1 not in others:
+                # A part flattened to two back-to-back faces encloses nothing. Delete its unused edges too.
+                gone.update(faces)
+            elif min(others) > 0 or (not opposite and not any(others)):
+                # Keep a skin over a hole, or one copy of a sheet drawn twice in the same direction.
+                gone.update(faces[1:])
+            else:
+                # Some sides need one face and others need two. Removing either copy would open a closed edge.
+                gone.update(faces[2:])
+                left += 1
+        removed = len(gone)
+        if removed:
+            bmesh.ops.delete(bm, geom=list(gone), context="FACES")
+            bm.to_mesh(mesh)
+            mesh.update()
+    finally:
+        bm.free()
+    size = mesh_local_size(mesh)
+    row = {"sizeCm": rnd(v * _cm_per_unit() for v in size),
+           "grown": _lod_grew(base_size, size), "doubledLeft": left}
+    if removed:
+        row["doubledRemoved"] = removed
+    return row
+
+
+def _lod_verdict(out, base_doubled):
+    """Keep the build verdict from passing an oversized LOD or a doubled skin that could not be removed safely."""
+    rows = out["lods"][1:]
+    bad = []
+    if base_doubled:
+        base = out["lods"][0]
+        base["doubledFaces"] = base_doubled
+        bad.append({"object": base["object"], "reasons": [
+            "LOD0 itself has %d doubled face(s). Opposite pairs were left intact because they may be two-sided cards. "
+            "Inspect LOD0 with bl_mesh_quality before exporting." % base_doubled]})
+    for row in rows:
+        why = []
+        if row["grown"]:
+            why.append("local size %s cm exceeds LOD0's %s cm by over 1%% on an axis and over 0.2%% of its longest "
+                       "side. Try a higher ratio." % (row["sizeCm"], out["lods"][0]["sizeCm"]))
+        if row["doubledLeft"]:
+            why.append("%d doubled face(s) remain. Inspect the shared edges with bl_mesh_quality before exporting."
+                       % row["doubledLeft"])
+        if not row["triangles"]:
+            why.append("No triangles remain. Try a higher ratio.")
+        if why:
+            bad.append({"object": row["object"], "reasons": why})
+    if bad:
+        out["gameReady"] = {"ok": False, "pass": False, "checked": len(rows) + int(bool(base_doubled)),
+                            "ranRecipe": False,
+                            "line": "NOT game-ready: %s (%s)" % (bad[0]["object"], ", ".join(bad[0]["reasons"]))
+                                    + (" and %d more" % (len(bad) - 1) if len(bad) > 1 else ""),
+                            "flagged": bad[:5], "flaggedTotal": len(bad), "flaggedTruncated": len(bad) > 5}
+
+
 def _make_lod_group(obj, lods, coll, group_name=None):
     """The Empty <object>_LODGroup (fbx_type LodGroup) with obj as LOD0 and `lods` after it, in order. Shared by
     build_lod_chain (decimated LODs) and build_road (LODs built by the road builder itself, whose seam rows match).
@@ -4245,15 +4341,17 @@ def _skinned_lod_chain(obj, arm, ratios, names, path, started):
         for g in v.groups:
             weights[v.index][g.group] = g.weight
     arm_mod = next((m for m in obj.modifiers if m.type == "ARMATURE"), None)
+    from .ops_mesh import _cm_per_unit                                      # noqa: PLC0415
     base_tris = _tris(src)
-    lods, made_meshes = [], []
+    base_size, base_doubled = _lod_reference(src)
+    lods, made_meshes, details = [], [], []
     surface = normal_carry.Surface(src) if normal_carry.had_custom(src) else None     # 2026-12-25: LODs keep the shading
     dg = bpy.context.evaluated_depsgraph_get()
     try:
         for n, r in zip(names, ratios):
             tmp = bpy.data.objects.new("MifLODTmp", src)
-            coll.objects.link(tmp)
             try:
+                coll.objects.link(tmp)
                 mod = tmp.modifiers.new("MifLOD", "DECIMATE")
                 mod.decimate_type = "COLLAPSE"
                 mod.ratio = r
@@ -4263,13 +4361,14 @@ def _skinned_lod_chain(obj, arm, ratios, names, path, started):
                 remove_objects([tmp])
             made_meshes.append(mesh)
             mesh.name = n
+            details.append(_clean_lod(mesh, base_size, base_doubled))
             _resharpen(mesh)
             if surface is not None:
                 normal_carry.carry(surface, mesh)
             rows = _bary_rows(src, mesh)
             lod = bpy.data.objects.new(n, mesh)
-            coll.objects.link(lod)
             lods.append(lod)
+            coll.objects.link(lod)
             # Mesh-level group names (3.0+) can come through the decimate already: one group per name, emptied, then
             # written from the interpolation below.
             for vg in obj.vertex_groups:
@@ -4318,6 +4417,9 @@ def _skinned_lod_chain(obj, arm, ratios, names, path, started):
                 remove_objects([o])
             except ReferenceError:
                 pass
+        for mesh in made_meshes:
+            if not mesh.users:
+                bpy.data.meshes.remove(mesh)
         bpy.data.meshes.remove(src)
         raise
     # HOW WELL EACH LOD FOLLOWS THE SKIN, measured in the current pose: every evaluated (posed) LOD vertex's distance
@@ -4332,7 +4434,7 @@ def _skinned_lod_chain(obj, arm, ratios, names, path, started):
     ev0.to_mesh_clear()
     rows_out = [{"lod": 0, "object": obj.name, "ratioAsked": 1.0, "triangles": base_tris, "ratioAchieved": 1.0,
                  "vertexGroups": len(obj.vertex_groups), "shapeKeys": [k[0] for k in key_rows],
-                 "armature": arm.name}]
+                 "sizeCm": rnd(v * _cm_per_unit() for v in base_size), "armature": arm.name}]
     for i, (lod, r) in enumerate(zip(lods, ratios)):
         ev = lod.evaluated_get(dg)
         me = ev.to_mesh()
@@ -4344,13 +4446,14 @@ def _skinned_lod_chain(obj, arm, ratios, names, path, started):
                          "vertexGroups": len(lod.vertex_groups), "unweightedVertices": unweighted,
                          "shapeKeys": [k.name for k in lod.data.shape_keys.key_blocks] if lod.data.shape_keys else [],
                          "armature": arm.name, "poseDeviation": round(dev, 6),
-                         "uvLayers": [u.name for u in lod.data.uv_layers]})
+                         "uvLayers": [u.name for u in lod.data.uv_layers], **details[i]})
     bpy.data.meshes.remove(src)
     out = {"ok": True, "object": obj.name, "skinned": True, "armature": arm.name, "group": None, "lods": rows_out,
            "order": "LOD0 then %s" % ", ".join(n for n in names),
            "poseNote": "poseDeviation is each LOD's largest distance, in world units, from LOD0's surface in the pose "
                        "the armature holds now; weights and shape keys came by barycentric interpolation from the "
                        "nearest point on LOD0's rest surface."}
+    _lod_verdict(out, base_doubled)
     if path is not None:
         files = []
         stem = path[:-4]
@@ -4386,6 +4489,13 @@ def op_build_lod_chain(params, *, mesh_builder=None):
     fbx_type is LodGroup. With 'file', the group, its LODs and the object's UCX_/UBX_ hulls are written to that FBX,
     ready for import with Import Mesh LODs on. Each LOD's edges sharper than 30 degrees are marked sharp, so its flat
     faces still shade flat after the collapse.
+
+    Each row gives local sizeCm, measured in the rest shape for a skinned chain. A reduced level with grown true
+    exceeds LOD0 by over 1% on an axis and fails gameReady. tubes.grownParts names the LOD0 parts returned to the
+    plain collapse after growing. doubledRemoved counts faces deleted and doubledLeft counts extra copies still present.
+    Growth must also exceed 0.2% of LOD0's longest side. tubes.plainFallback says the whole level was reduced without
+    holding round parts because the combined mesh grew. When LOD0 has doubledFaces, opposite pairs are preserved
+    throughout the chain because they may be two-sided cards.
 
     params:
       object (str)          required, a mesh in OBJECT mode with no parent
@@ -4432,6 +4542,8 @@ def op_build_lod_chain(params, *, mesh_builder=None):
     # A SKINNED MESH (2026-10-06): an Armature modifier or an armature parent makes a skinned chain - the armature,
     # every vertex group's weights and every shape key kept on each LOD (_skinned_lod_chain).
     arm = _skin_armature(obj)
+    if arm is not None and "minSides" in params and min_sides:
+        raise MifOpError("A skinned chain uses plain collapse. Omit minSides or set it to 0. NOTHING was created.")
     if arm is not None and obj.parent is not None and obj.parent is not arm:
         raise MifOpError("'%s' is skinned to '%s' but parented to '%s'; a skinned chain keeps LOD0's parent, which must "
                          "be its armature or nothing. NOTHING was created." % (obj.name, arm.name, obj.parent.name))
@@ -4493,16 +4605,21 @@ def op_build_lod_chain(params, *, mesh_builder=None):
                          % obj.name)
     # THE TRIANGLES THAT REACH UNREAL are the evaluated ones - LOD0 exports through its modifiers, and every LOD is
     # reduced from the same evaluated mesh - so ratios are measured against those
+    from .ops_mesh import _cm_per_unit                                      # noqa: PLC0415
     dg = bpy.context.evaluated_depsgraph_get()
-    if obj.modifiers:
+    if obj.modifiers or obj.data.shape_keys is not None:
         evaluated = own_layers(bpy.data.meshes.new_from_object(obj.evaluated_get(dg)))
         try:
             base_tris = _tris(evaluated)
+            if arm is None:
+                base_size, base_doubled = _lod_reference(evaluated)
             surface = normal_carry.Surface(evaluated) if normal_carry.had_custom(evaluated) else None
         finally:
             bpy.data.meshes.remove(evaluated)
     else:
         base_tris = _tris(obj.data)
+        if arm is None:
+            base_size, base_doubled = _lod_reference(obj.data)
         surface = normal_carry.Surface(obj.data) if normal_carry.had_custom(obj.data) else None
     if base_tris < 8:
         raise MifOpError("'%s' has %d triangles; there is nothing to reduce. NOTHING was created." % (base, base_tris))
@@ -4520,52 +4637,65 @@ def op_build_lod_chain(params, *, mesh_builder=None):
     coll = colls[0]
     lods = []
     made = []
-    keeper, tube_rows = None, []
+    keeper, whole, details = None, None, []
+    made_meshes = []
     try:
         if min_sides and mesh_builder is None:
             from . import lod_tubes                          # noqa: PLC0415
             whole = own_layers(bpy.data.meshes.new_from_object(obj.evaluated_get(dg)))
-            try:
-                keeper = lod_tubes.Keeper(whole, min_sides)
-            finally:
-                bpy.data.meshes.remove(whole)
+            keeper = lod_tubes.Keeper(whole, min_sides)
         for n, r in zip(names, ratios):
+            tubes = None
             if keeper is not None and keeper.tubes:
-                mesh, row = keeper.build(r, n, lambda m, deg: _resharpen(m, deg or _LOD_SHARP_DEG))
-                if surface is not None:
-                    normal_carry.carry(surface, mesh)
-                tube_rows.append(row)
-                lod = bpy.data.objects.new(n, mesh)
-                made.append(lod)
-                coll.objects.link(lod)
-                lods.append(lod)
-                continue
-            if mesh_builder is not None:
+                mesh, tubes = keeper.build(r, n, lambda m, deg: _resharpen(m, deg or _LOD_SHARP_DEG))
+            elif mesh_builder is not None:
                 mesh = mesh_builder(n, r)
-                lod = bpy.data.objects.new(n, mesh)
-                made.append(lod)
-                coll.objects.link(lod)
-                lods.append(lod)
-                continue
-            tmp = obj.copy()
-            # the working copy goes in the scene's own collection, which the view layer always evaluates - the object's
-            # first collection may be one of several, excluded while another holds it
-            bpy.context.scene.collection.objects.link(tmp)
-            made.append(tmp)
-            mod = tmp.modifiers.new("MifLOD", "DECIMATE")
-            mod.decimate_type = "COLLAPSE"
-            mod.ratio = r
-            dg.update()
-            mesh = own_layers(bpy.data.meshes.new_from_object(tmp.evaluated_get(dg)))
-            remove_objects([tmp])
-            made.remove(tmp)
-            mesh.name = n
-            _resharpen(mesh)
-            if surface is not None:
+            else:
+                tmp = obj.copy()
+                # the working copy goes in the scene's own collection, which the view layer always evaluates - the object's
+                # first collection may be one of several, excluded while another holds it
+                made.append(tmp)
+                bpy.context.scene.collection.objects.link(tmp)
+                mod = tmp.modifiers.new("MifLOD", "DECIMATE")
+                mod.decimate_type = "COLLAPSE"
+                mod.ratio = r
+                dg.update()
+                mesh = own_layers(bpy.data.meshes.new_from_object(tmp.evaluated_get(dg)))
+                remove_objects([tmp])
+                made.remove(tmp)
+                mesh.name = n
+            made_meshes.append(mesh)
+            detail = _clean_lod(mesh, base_size, base_doubled)
+            if tubes is not None:
+                if detail["grown"]:
+                    # Even tubes that kept their own size can spend the rest of the mesh's triangle budget.
+                    # Compare the two finished meshes at the same ratio before giving up the round parts.
+                    plain = lod_tubes._collapsed(whole, r)
+                    try:
+                        alternative = _clean_lod(plain, base_size, base_doubled)
+                        if plain.polygons and not alternative["grown"]:
+                            _resharpen(plain)
+                            mesh, plain = plain, mesh
+                            made_meshes[-1] = mesh
+                            detail = alternative
+                            tubes.update(plainFallback=True, keptRound=0, triangles=0,
+                                         fallbackNote="Round parts were not held at this level. Their triangles left "
+                                                      "too few for the rest, which grew. The whole mesh was reduced "
+                                                      "by plain collapse at the requested ratio.")
+                            for key in ("underMinSides", "underMinSidesTotal", "underMinSidesTruncated"):
+                                tubes.pop(key, None)
+                    finally:
+                        bpy.data.meshes.remove(plain)
+                    mesh.name = n
+                detail["tubes"] = tubes
+            elif mesh_builder is None:
+                _resharpen(mesh)
+            if surface is not None and mesh_builder is None:
                 normal_carry.carry(surface, mesh)
+            details.append(detail)
             lod = bpy.data.objects.new(n, mesh)
-            coll.objects.link(lod)
             made.append(lod)
+            coll.objects.link(lod)
             lods.append(lod)
         # EACH LOD BELOW THE ONE BEFORE IT (spec, 2026-12-04): a chain whose levels did not shrink is not a chain - a
         # decimate that did not run, or a mesh the collapse cannot reduce further. Refused, and what was made taken back.
@@ -4588,12 +4718,18 @@ def op_build_lod_chain(params, *, mesh_builder=None):
                 remove_objects([o])
             except ReferenceError:
                 pass
+        for mesh in made_meshes:
+            if not mesh.users:
+                bpy.data.meshes.remove(mesh)
         raise
     finally:
         if keeper is not None:
             keeper.close()
+        if whole is not None:
+            bpy.data.meshes.remove(whole)
     # the object keeps its own modifiers; the LODs were made from its evaluated result
     rows = [{"lod": 0, "object": obj.name, "ratioAsked": 1.0, "triangles": base_tris, "ratioAchieved": 1.0,
+             "sizeCm": rnd(v * _cm_per_unit() for v in base_size),
              "uvLayers": [u.name for u in obj.data.uv_layers],
              "colorAttributes": [c.name for c in obj.data.color_attributes]}]
     for i, (lod, r) in enumerate(zip(lods, ratios)):
@@ -4603,12 +4739,13 @@ def op_build_lod_chain(params, *, mesh_builder=None):
                      "uvLayers": [u.name for u in lod.data.uv_layers],
                      "colorAttributes": [c.name for c in lod.data.color_attributes],
                      "sharpEdges": sum(1 for e in lod.data.edges if e.use_edge_sharp),
-                     **({"tubes": tube_rows[i]} if tube_rows else {})})
+                     **details[i]})
     notes = []
     if keeper is not None and keeper.left_out:
         notes.append("%d long round part(s) past the %d longest were left to the collapse; minSides was not held on them."
                      % (keeper.left_out, len(keeper.tubes)))
-    over = [row for row in rows[1:] if row.get("tubes") and row["ratioAchieved"] > 1.25 * row["ratioAsked"]]
+    over = [row for row in rows[1:] if row.get("tubes") and not row["tubes"].get("plainFallback")
+            and row["ratioAchieved"] > 1.25 * row["ratioAsked"]]
     if over:
         notes.append("%s kept more triangles than asked: its round parts need %d sides. A lower minSides, or fewer segments "
                      "on LOD0, brings it down." % (", ".join(row["object"] for row in over), min_sides))
@@ -4622,6 +4759,7 @@ def op_build_lod_chain(params, *, mesh_builder=None):
            "lods": rows, "collisionHulls": hulls,
            "order": "Unreal takes the LodGroup's children in order: %s" % ", ".join(r["object"] for r in rows),
            "elapsedSeconds": None}
+    _lod_verdict(out, base_doubled)
     if path is not None:
         sel = selection_snapshot()
         try:
@@ -4657,7 +4795,7 @@ _FLUTE_KEYS = ("count", "depth", "from", "to", "width", "ends", "asDetail")
 _TUBE_KEYS = ("name", "points", "start", "end", "sag", "samples", "radius", "sides", "closed", "caps", "smooth",
               "uvScale", "location", "rotation", "scale", "collection", "takeOverName", "material", "surface", "lift",
               "step", "hangEnds", "endCaps", "stoppers", "smoothPath", "pathSamples", "ends", "strands", "twist", "lightmap",
-              "scroll", "endRadius", "triangles")
+              "scroll", "endRadius", "triangles", "width")
 _SCROLL_KEYS = ("shape", "turns", "eye", "normal", "mirror")
 _TUBE_ENDS = ("FLAT", "ROUND", "OPEN")
 _AXES = {"Z": ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "Y": ((0, 0, 1), (1, 0, 0), (0, 1, 0)),
@@ -5477,6 +5615,59 @@ def _tube_sweep(pts, closed, radius, sides, uv_scale, ends, phase=0.0):
     return verts, faces, uvs, along
 
 
+def _strap_sweep(pts, closed, width, half, uv_scale, ends, normals=None):
+    """(verts, faces, uvs, along) of a flat strap, width wide and 2 x half thick, along pts. It lies flat on the bend: its width
+    runs along the axis the path turns about, or, with normals (the surface it is laid on), across the path in the surface."""
+    from .partsbuild import _frames                                    # noqa: PLC0415
+    n = len(pts)
+    turns = [(pts[i] - pts[i - 1]).cross(pts[(i + 1) % n] - pts[i]) for i in (range(n) if closed else range(1, n - 1))]
+    across = max(turns, key=lambda v: v.length, default=Vector())
+    size = max((p - pts[0]).length for p in pts)
+    if across.length > 1e-9 * size * size:
+        across = sum((v if v.dot(across) >= 0 else -v for v in turns), Vector())       # an S bends both ways about one axis
+    else:
+        across = Vector((0, 0, 1)).cross(pts[1] - pts[0])                               # straight: level, facing up
+        if across.length < 1e-4 * (pts[1] - pts[0]).length:
+            across = Vector((1, 0, 0))
+    w, c = width / 2.0, min(0.35 * half, 0.17 * width)
+    ring2 = [(-w + c, -half), (w - c, -half), (w, -half + c), (w, half - c), (w - c, half), (-w + c, half), (-w, half - c),
+             (-w, -half + c)]
+    verts, rings, along = [], [], [0.0]
+    for i, (p, x, y, t, bend, wide) in enumerate(_frames(pts, closed, across.normalized())):
+        if normals is not None:
+            side = normals[i].cross(t)
+            if side.length > 1e-4:
+                x = side.normalized()
+                y = t.cross(x)
+        ring = []
+        for a, b in ring2:
+            off = x * a + y * b
+            if bend is not None:
+                off = off + bend * off.dot(bend) * (wide - 1.0)
+            ring.append(len(verts))
+            verts.append(list(p + off))
+        rings.append(ring)
+    for i in range(1, n + (1 if closed else 0)):
+        along.append(along[-1] + (pts[i % n] - pts[i - 1]).length)
+    reach = [0.0]
+    for k in range(8):
+        a, b = ring2[k], ring2[(k + 1) % 8]
+        reach.append(reach[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    faces, uvs = [], []
+    for i in range(n - 1 + (1 if closed else 0)):
+        a, b = rings[i], rings[(i + 1) % n]
+        v0, v1 = along[i] / uv_scale, along[i + 1] / uv_scale
+        for k in range(8):
+            k1 = (k + 1) % 8
+            u0, u1 = reach[k] / uv_scale, reach[k + 1] / uv_scale
+            faces.append([a[k], a[k1], b[k1], b[k]])
+            uvs.append([[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
+    if not closed and ends == "FLAT":
+        for ring, rev in ((rings[0], True), (rings[-1], False)):
+            _cap_fan(verts, faces, uvs, ring, rev)
+    return verts, faces, uvs, along
+
+
 def _cap_dome(verts, faces, uvs, ring, centre, out_dir, frame, radius, sides, start):
     """Close a round ring with a hemisphere bulging along out_dir: sides // 4 (at least 2) rings, then a pole."""
     nx, bx = frame
@@ -5713,6 +5904,10 @@ def op_build_tube(params):
     and the reply's curve says the triangles spent, how far a corner stands off the true curve and the sharpest turn
     between two pieces. It needs a curve: scroll (default budget 1200), smoothPath, or start and end with sag. A scroll
     whose turns would touch is refused, with the overlap.
+
+    A STRAP (2026-12-28: the leather and iron straps of a chest were typed vertex by vertex). width makes it a flat strap that
+    wide and 2 x radius thick, its edges eased, lying flat on the bend of its path, or on surface, where its back touches
+    unless lift says otherwise. Not with strands, scroll, triangles, endRadius, endCaps, stoppers, sides or ends ROUND.
     """
     tail = "NOTHING was created."
     reject_unknown(params, _TUBE_KEYS, "build_tube")
@@ -5779,6 +5974,14 @@ def op_build_tube(params):
                                    or params.get("stoppers")):
         raise MifOpError("endRadius tapers one open tube to a radius above 0 at its end; not with closed, strands, endCaps "
                          "or stoppers. %s" % tail)
+    width = take_float(params, "width", default=None)
+    if width is not None:
+        clash = [k for k in ("strands", "scroll", "triangles", "endRadius", "endCaps", "stoppers", "sides") if params.get(k) is not None]
+        if clash or ends == "ROUND":
+            raise MifOpError("width makes a flat strap: not with %s. %s" % (", ".join(clash) or "ends ROUND", tail))
+        if not width > 2.0 * radius:
+            raise MifOpError("a strap is wider than it is thick: width %g m, thickness 2 x radius = %g m. %s"
+                             % (width, 2.0 * radius, tail))
     if has_pts:
         if params.get("sag") is not None or params.get("samples") is not None:
             raise MifOpError("sag and samples hang a cable between start and end; points give the path itself. %s" % tail)
@@ -5849,7 +6052,7 @@ def op_build_tube(params):
     if surf_name is not None:
         from mathutils.bvhtree import BVHTree   # noqa: PLC0415
         surf = get_object(surf_name, want_mesh=True)
-        lift = lift or 0.0
+        lift = (radius if width is not None else 0.0) if lift is None else lift
         if step:
             dense = []
             for i in range(len(pts) - (0 if closed else 1)):
@@ -5870,11 +6073,12 @@ def op_build_tube(params):
         if not tris:
             raise MifOpError("surface '%s' has no faces. %s" % (surf.name, tail))
         bvh = BVHTree.FromPolygons(wv, tris, all_triangles=True)
-        laid, gaps = [], []
+        laid, gaps, laid_normals = [], [], []
         for p in pts:
             loc, nrm, _i, _d = bvh.find_nearest(p)
             q = loc + nrm.normalized() * lift
             laid.append(q)
+            laid_normals.append(nrm.normalized())
         for q in laid:
             gaps.append(bvh.find_nearest(q)[3])
         pts = laid
@@ -5887,6 +6091,8 @@ def op_build_tube(params):
         head = [pts[0] + down * hang[0]] if hang[0] > 0 else []
         tail_pts = [pts[-1] + down * hang[1]] if hang[1] > 0 else []
         pts = head + pts + tail_pts
+        if surf_name is not None:                    # an end that hangs keeps the way the strap faced where it left the surface
+            laid_normals = laid_normals[:1] * len(head) + laid_normals + laid_normals[-1:] * len(tail_pts)
     for i in range(len(pts) - (0 if closed else 1)):
         if (pts[(i + 1) % len(pts)] - pts[i]).length < 1e-9:
             raise MifOpError("points %d and %d are on one spot. %s" % (i, (i + 1) % len(pts), tail))
@@ -5909,7 +6115,14 @@ def op_build_tube(params):
         pts, radii, sides, curve = _tube_budget(pts, closed, radii, budget,
                                                 sides if params.get("sides") is not None else None, ends, tail)
     m = len(pts)
-    if strand_rows is None:
+    if width is not None:
+        normals = None
+        if surf_name is not None:                    # a flat-faced surface turns in jumps; the strap turns with its neighbors
+            k = len(laid_normals)
+            normals = [laid_normals[i] + 0.5 * (laid_normals[(i - 1) % k if closed else max(0, i - 1)]
+                                                + laid_normals[(i + 1) % k if closed else min(k - 1, i + 1)]) for i in range(k)]
+        verts, faces, uvs, along = _strap_sweep(pts, closed, width, radius, uv_scale, ends, normals)
+    elif strand_rows is None:
         verts, faces, uvs, along = _tube_sweep(pts, closed, radii, sides, uv_scale, ends)
     else:
         # MANY STRANDS IN ONE OBJECT (FOUND 2026-11-09: 34 cables made 34 objects): each strand is the path moved by its
@@ -5967,7 +6180,9 @@ def op_build_tube(params):
             else:
                 placed.append((k, st, pos, tan))
             stop_rows.append(row)
-    out = _build_through_create_mesh(params, verts, faces, uvs, smooth, "Tube", "build_tube")
+    out = _build_through_create_mesh(params, verts, faces, uvs, smooth, "Tube" if width is None else "Strap", "build_tube")
+    if width is not None and smooth:
+        _resharpen(bpy.data.objects[out["name"]].data)
     lmr = _lightmap_reply(bpy.data.objects[out["name"]], want_lightmap)
     if lmr is not None:
         out["lightmap"] = lmr
@@ -5989,7 +6204,8 @@ def op_build_tube(params):
     out.update({"pathPoints": m, "pathLength": round(along[-1], 6), "closedLoop": closed,
                 "capped": bool(caps and not closed), "ends": ends if not closed else None, "radius": radius,
                 "endRadius": end_radius, "scroll": scroll, "curve": curve,
-                "sides": sides, "smoothPath": smooth_path or None,
+                "sides": sides if width is None else None, "smoothPath": smooth_path or None,
+                "strap": None if width is None else {"width": width, "thickness": round(2.0 * radius, 9)},
                 "strands": len(strand_rows) if strand_rows is not None else None,
                 "strandRadii": sorted({round(r, 6) for r, _o, _a in strand_rows}) if strand_rows else None,
                 "twist": twist if strand_rows is not None else None,

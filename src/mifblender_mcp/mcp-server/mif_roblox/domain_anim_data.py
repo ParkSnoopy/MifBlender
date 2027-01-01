@@ -3071,7 +3071,7 @@ def rbx_file_sync_status(file_path: str = None, limit: int = 200) -> dict:
 
 
 def rbx_collab_guard(target: Any) -> dict:
-    "Roblox Studio: would a script write to target be refused, and why - its open editor tab's ScriptDocument:IsReadOnly and GetReadOnlyReasons (a collaborator's lock, a package, a running test), and whether it sits inside a package (a PackageLink on an ancestor). rbx_script_write already refuses a read-only tab with Studio's reasons, and a script inside a package whether its tab is open or not; this answers before trying. Team Create drafts (DraftsService) are RobloxScriptSecurity and not read. Read only."
+    "Roblox Studio: check script write locks, packages, Team Create and active session members for target. Roblox Studio: would a script write to target be refused, and why - its open editor tab's ScriptDocument:IsReadOnly and GetReadOnlyReasons (a collaborator's lock, a package, a running test), and whether it sits inside a package (a PackageLink on an ancestor). rbx_script_write already refuses a read-only tab with Studio's reasons, and a script inside a package whether its tab is open or not; this answers before trying. Team Create drafts (DraftsService) are RobloxScriptSecurity and not read. Read only. With a published place and universe, teamCreateOff carries the publish preflight's Open Cloud check without changing writable or reasons. The routes come from Roblox's reference and have not been measured on a live universe. The reference gives no member response fields, so counts remain unread pending verification."
     cls, err = _class_of(target)
     if err:
         return err
@@ -3092,20 +3092,31 @@ def rbx_collab_guard(target: Any) -> dict:
     package = _path(root) if root else None
     if package:
         reasons.append("package: inside %s; edits belong to the package and are published by the person" % package)
-    return {"ok": True, "target": _path(target), "writable": not reasons, "reasons": reasons, "openTab": open_tab,
-            "package": package, "refusedRule": "read-only-document" if reasons else None,
-            "teamCreate": "drafts are not readable by a plugin (DraftsService is RobloxScriptSecurity)"}
+    out = {"ok": True, "target": _path(target), "writable": not reasons, "reasons": reasons, "openTab": open_tab,
+           "package": package, "refusedRule": "read-only-document" if reasons else None,
+           "teamCreate": "drafts are not readable by a plugin (DraftsService is RobloxScriptSecurity)"}
+    try:
+        from mif_roblox import team_create as TC
+        pid, uid, error = T._place_ids()
+        if not error and uid and uid > 0:
+            out["teamCreateOff"] = TC.check(uid, pid)
+    except Exception:  # noqa: BLE001 - the editor and package checks stand even if the place ids cannot be read
+        pass
+    return out
 
 
 @T._reports
 def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = False, preflight: bool = False,
                       selftest_flag: str = None, config_module: str = None, id_keys: list = None,
                       odds_products: list = None, accept: list = None, allow_ids: list = None,
-                      dry_run: bool = False, test_switches: list = None) -> dict:
-    "Roblox Open Cloud: publish a place file the person saved (.rbxl or .rbxlx) as a new version of place_id with their own key (dry_run true runs every gate below and answers what it would send, sending nothing) - Roblox's Place Publishing API, POST /universes/v1/{universeId}/places/{placeId}/versions?versionType=Published with the file as the body (scope universe-places:write), sent once and never retried. A place a Studio has open from Roblox is held by its edit session (PlaceOngoingTeamCreateSession), answered place-session-open with the step; closing that Studio commits its unsaved edits as a version of their own about a minute later (live 2026-11-21). A publish goes live to players, so confirm must be true and the MifBridge panel in full mode, and the place and its experience must be on the person's write-target list (roblox_write_targets.json) or named in allow_ids (refusedRule write-target); MifBridge's own scratch place is refused; a copy rbx_launch made of the person's place (places/<port>/copies) is published like their own file. Read back: the versionNumber answered, above the asset's revision before (ok; verified only when exactly one higher, revisionNote says when another save landed in between), and the asset's revision after; an upload that gets no answer (a dropped connection, a 5xx) is outcomeUnknown with revisionMoved - false when the revision is unchanged right after it, so nothing has landed so far and it is read again before a second send. PREFLIGHT, run alone with preflight true (read only, no confirm) and always before a publish: from the place open in the connected Studio and from Roblox, each check answered pass, fail, warn, unread or ask with what it read, never set - placeOpen (Studio holds the file being published), selfTestOff (selftest_flag: a ValueBase path, 'Path@Attribute', or 'Module:key' read through rbx_module_values, off), idsSet (each of id_keys in config_module set to an id, never nil; a key is a dotted path and a * segment takes every entry of a list there, so 'Store.Passes.*.Id' checks the id inside each entry of a store list, each named by its path; a * over an empty list is unset), noSecretsInScripts (every script - read from the saved file itself, whole, with no cut, and from Studio only when the file cannot be read - scanned for the person's own Open Cloud key, an x-api-key header, a JWT, a Roblox cookie or a long secret-shaped token, reported by script and line, never the text), secretsPresent (every HttpService:GetSecret with a literal name, by script and line, against the names of the experience's secrets listed with the person's key - Roblox's Secrets Store API, GET /cloud/v2/universes/{universeId}/secrets, scope universe.secret:read, names only and never a secret's content: a name the experience does not hold fails with its script and line, a key without the scope is unread with the step, a computed name is listed unresolved and warned, never guessed; a place that reads no secret lists nothing), saveLayer (rbx_save_audit's check: no stand-in or table-backed store where RunService:IsStudio() can be false, and no failed DataStore call that carries on in memory, by script and line), passGrant (rbx_save_audit's pass check: no game pass granted on PromptGamePassPurchaseFinished or restored from the save on join without a UserOwnsGamePassAsync read, by script and line), paidRandomItems (odds_products, the Robux items that change odds, or [] for none: the questionnaire answer, and a script must read PolicyService's ArePaidRandomItemsRestricted), and with place_id the experience's visibility (private first), vrOff, consoleReady (rbx_controller_audit when Console is on), the 16+ age gate and gamePageThumbnails (its own page's media, a public read); noBridgeObjects (with file, read from the saved file itself, else the open Studio: the place still holds Workspace.MifScratch, MifBridge's working folder, which must never ship: fail with the step to delete it, save and run the preflight again; ServerStorage's MifBridgePort and MifBridgeLaunched markers, inert there, are warned in bridgeMarkers); fileCurrent (with file, when the connected Studio holds it: every script in the saved file against the same script in the open place, line endings set aside; a script that differs or is in one only fails, because the checks above that read Studio read the open place while the file is what goes live - save first; Studio's scan stops at 4 MB of source a call, so it is paged by subtree, and only a part still not read whole (one script over 4 MB, two children of one name) is unread, named in cutAt; properties outside scripts are not compared); testSwitchesOff (with file: every attribute a test script in the saved file sets - a script whose path names a self-test or a Test - by <receiver>:SetAttribute with a literal name, plus test_switches the caller names as 'Path@Attribute' or an attribute name, read on the file's instances: one still holding a value other than false, 0, '' or nil fails, named with the script line that sets it, because a self-test run in the edit place leaves its switches there and a save keeps them; a receiver that is a local variable is matched by name on every instance; an instance whose attributes do not decode is unread); noStackedCopies (with file: top-level names under Workspace, ReplicatedStorage and ServerStorage held more than once in the saved file, by name and count - a server's start-up folders stack one copy per Run-mode run, since Stop keeps what a run made: a name a script in the place names as a string fails, naming that script; any other repeated name is warned); teamCreateOff is the person's check (not readable by a plugin). A publish whose preflight has a fail, unread or ask is refused refusedRule preflight, unless every such check is named in accept by the person. TIME: a publish, and preflight true, run a play test for consoleReady (when Console is on) after waiting their turn for the machine's play-test lock, so one can take minutes - about 6 on a game on 2026-11-26. Never put a short timeout around this call: a caller ended mid play test leaves the audit's probe LocalScript in StarterPlayerScripts (the next rbx_controller_audit removes one that is MifBridge's own); dry_run true starts no play test. With no Studio connected and a file given, the preflight reads the file alone (fromFile): the scripts, Workspace.MifScratch and a self-test flag that is a ValueBase path (its Value from the file, .rbxlx or binary .rbxl); a check only an open Studio answers - an attribute or module flag, idsSet, consoleReady - is unread and named in notFromFile, never passed; placeOpen and fileCurrent are not run. The publish itself still needs the panel in full mode, so a connected Studio."
+                      dry_run: bool = False, test_switches: list = None, message: str = "",
+                      rollback_version: int = None) -> dict:
+    "Roblox Open Cloud: publish a saved place file or run a preflight checking Team Create and active session members. Roblox Open Cloud: publish a place file the person saved (.rbxl or .rbxlx) as a new version of place_id with their own key (dry_run true runs every gate below and answers what it would send, sending nothing) - Roblox's Place Publishing API, POST /universes/v1/{universeId}/places/{placeId}/versions?versionType=Published with the file as the body (scope universe-places:write), sent once and never retried, with a version note and a local copy for rollback. A place a Studio has open from Roblox is held by its edit session (PlaceOngoingTeamCreateSession), answered place-session-open with the step; closing that Studio commits its unsaved edits as a version of their own about a minute later (live 2026-11-21). A publish goes live to players, so confirm must be true and the MifBridge panel in full mode, and the place and its experience must be on the person's write-target list (roblox_write_targets.json) or named in allow_ids (refusedRule write-target); MifBridge's own scratch place is refused; a copy rbx_launch made of the person's place (places/<port>/copies) is published like their own file. Read back: the versionNumber answered, above the asset's revision before (ok; verified only when exactly one higher, revisionNote says when another save landed in between), and the asset's revision after; an upload that gets no answer (a dropped connection, a 5xx) is outcomeUnknown with revisionMoved - false when the revision is unchanged right after it, so nothing has landed so far and it is read again before a second send. PREFLIGHT, run alone with preflight true (read only, no confirm) and always before a publish: from the place open in the connected Studio and from Roblox, each check answered pass, fail, warn, unread or ask with what it read, never set - placeOpen (Studio holds the file being published), selfTestOff (selftest_flag: a ValueBase path, 'Path@Attribute', or 'Module:key' read through rbx_module_values, off), idsSet (each of id_keys in config_module set to an id, never nil; a key is a dotted path and a * segment takes every entry of a list there, so 'Store.Passes.*.Id' checks the id inside each entry of a store list, each named by its path; a * over an empty list is unset), noSecretsInScripts (every script - read from the saved file itself, whole, with no cut, and from Studio only when the file cannot be read - scanned for the person's own Open Cloud key, an x-api-key header, a JWT, a Roblox cookie or a long secret-shaped token, reported by script and line, never the text), secretsPresent (every HttpService:GetSecret with a literal name, by script and line, against the names of the experience's secrets listed with the person's key - Roblox's Secrets Store API, GET /cloud/v2/universes/{universeId}/secrets, scope universe.secret:read, names only and never a secret's content: a name the experience does not hold fails with its script and line, a key without the scope is unread with the step, a computed name is listed unresolved and warned, never guessed; a place that reads no secret lists nothing), saveLayer (rbx_save_audit's check: no stand-in or table-backed store where RunService:IsStudio() can be false, and no failed DataStore call that carries on in memory, by script and line), passGrant (rbx_save_audit's pass check: no game pass granted on PromptGamePassPurchaseFinished or restored from the save on join without a UserOwnsGamePassAsync read, by script and line), paidRandomItems (odds_products, the Robux items that change odds, or [] for none: the questionnaire answer, and a script must read PolicyService's ArePaidRandomItemsRestricted), and with place_id the experience's visibility (private first), vrOff, consoleReady (rbx_controller_audit when Console is on), the 16+ age gate and gamePageThumbnails (its own page's media, a public read); noBridgeObjects (with file, read from the saved file itself, else the open Studio: the place still holds Workspace.MifScratch, MifBridge's working folder, which must never ship: fail with the step to delete it, save and run the preflight again; ServerStorage's MifBridgePort and MifBridgeLaunched markers, inert there, are warned in bridgeMarkers); fileCurrent (with file, when the connected Studio holds it: every script in the saved file against the same script in the open place, line endings set aside; a script that differs or is in one only fails, because the checks above that read Studio read the open place while the file is what goes live - save first; Studio's scan stops at 4 MB of source a call, so it is paged by subtree, and only a part still not read whole (one script over 4 MB, two children of one name) is unread, named in cutAt; properties outside scripts are not compared); testSwitchesOff (with file: every attribute a test script in the saved file sets - a script whose path names a self-test or a Test - by <receiver>:SetAttribute with a literal name, plus test_switches the caller names as 'Path@Attribute' or an attribute name, read on the file's instances: one still holding a value other than false, 0, '' or nil fails, named with the script line that sets it, because a self-test run in the edit place leaves its switches there and a save keeps them; a receiver that is a local variable is matched by name on every instance; an instance whose attributes do not decode is unread); noStackedCopies (with file: top-level names under Workspace, ReplicatedStorage and ServerStorage held more than once in the saved file, by name and count - a server's start-up folders stack one copy per Run-mode run, since Stop keeps what a run made: a name a script in the place names as a string fails, naming that script; any other repeated name is warned); teamCreateOff reads the universe setting through Open Cloud, including in a dry run. Off passes. On requests active session members for this place separately from other places. An unread setting or member count asks the person to check File > Collaborate. The setting needs legacy-team-collaboration:manage, which also allows switching Team Create on and off, so granting it is the person's choice. The members route needs universe.team-create:read. The bridge only sends GETs for these checks. The routes come from Roblox's reference and have not been measured on a live universe. The reference gives no member response fields, so counts remain unread pending verification. A publish whose preflight has a fail, unread or ask is refused refusedRule preflight, unless every such check is named in accept by the person. TIME: a publish, and preflight true, run a play test for consoleReady (when Console is on) after waiting their turn for the machine's play-test lock, so one can take minutes - about 6 on a game on 2026-11-26. Never put a short timeout around this call: a caller ended mid play test leaves the audit's probe LocalScript in StarterPlayerScripts (the next rbx_controller_audit removes one that is MifBridge's own); dry_run true starts no play test. With no Studio connected and a file given, the preflight reads the saved .rbxlx or binary .rbxl (fromFile), including scripts, Workspace.MifScratch and a self-test flag given as a ValueBase path, 'Path@Attribute' or 'Module.Path:key.path'. An attribute must be a boolean, number or string. A ModuleScript must return a literal table directly or through an unchanged local, with a boolean, nil, number or quoted string at the key. No code runs. A missing flag or a value that cannot be read is unread and blocks publishing. Checks the file cannot answer, including idsSet and consoleReady when needed, are named in notFromFile. placeOpen and fileCurrent are not run. The publish itself still needs the panel in full mode, so a connected Studio. After a successful publish the bridge keeps the last 20 numbered copies per place, checks the saved bytes by sha256 and posts message and sha256 as the version note (universe.place:write). The experimental notes route comes from Roblox's reference and has not been measured on a live universe. Check copy, versionNote, deleted and warnings. A failed follow-up leaves the publish successful. Never publish again to repair a copy or note. For rollback supply rollback_version instead of file, choosing a version from rbx_place_versions action kept. The bridge verifies its sha256 and runs the same gates and preflight before publishing it as a new version."
+    import hashlib
     from mif_roblox import opencloud as OC
     from mif_roblox import launch as L
     from mif_roblox import domain_store as DS
+    from mif_roblox import domain_versions as PV
     for name, v in (("id_keys", id_keys), ("odds_products", odds_products), ("accept", accept),
                     ("test_switches", test_switches)):
         if v is not None and not (isinstance(v, list) and all(isinstance(x, (str, int)) and not isinstance(x, bool)
@@ -3116,6 +3127,20 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
             return _no("%s is a path" % name)
     if place_id is not None and (not isinstance(place_id, int) or isinstance(place_id, bool) or place_id <= 0):
         return _no("place_id is a positive whole number")
+    if not isinstance(message, str):
+        return _no("message is text for the version note. Omit it for a sha256 alone")
+    rollback = None
+    if rollback_version is not None:
+        if file is not None:
+            return _no("supply file or rollback_version, never both", refusedRule="rollback-file")
+        if not isinstance(rollback_version, int) or isinstance(rollback_version, bool) or rollback_version <= 0:
+            return _no("rollback_version is a positive whole number from rbx_place_versions action kept")
+        if place_id is None:
+            return _no("supply place_id to find the kept version")
+        rollback = PV.rollback_source(place_id, rollback_version)
+        if not rollback["ok"]:
+            return rollback
+        file = rollback["path"]
     pre_args = dict(file=file, place_id=place_id, selftest_flag=selftest_flag, config_module=config_module,
                     id_keys=id_keys, odds_products=odds_products, test_switches=test_switches)
     if preflight is True:
@@ -3132,7 +3157,8 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
         # (places/<port>/copies) holds their game and is what rbx_place_save saves into, so it is publishable (found
         # 2026-11-22: refusing it broke the no-click route at its last step). The preflight fails a place that still
         # carries Workspace.MifScratch (noBridgeObjects).
-        if L.in_places_folder(file) and not L.is_copy_place(file):
+        # Only a verified rollback may use a path in published. A caller-supplied path still gets the scratch gate.
+        if rollback is None and L.in_places_folder(file) and not L.is_copy_place(file):
             return _no("that is MifBridge's own scratch place: nothing of the person's is in it, so it is not published",
                        refusedRule="scratch-place")
     except Exception:  # noqa: BLE001 - an unreadable check is not a pass: the file is still the person's choice
@@ -3145,7 +3171,11 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
     gate = OC.write_target_check(uid, place_id, allow_ids)
     if gate:
         return dict(gate, universeError=uerr) if uerr else gate
-    pre = DS.preflight(play=dry_run is not True, **pre_args)   # a dry run starts no play test: such checks read unknown
+    if rollback is not None and rollback["universeId"] != uid:
+        return PV.rollback_refusal(rollback_version, rollback["keptVersions"],
+                                   "the recorded universe differs from the place's current universe")
+    # Check the same universe the write-target gate just read. A dry run starts no play test.
+    pre = DS.preflight(universe_id=uid, play=dry_run is not True, **pre_args)
     blocking = sorted(set(pre.get("failed") or []) | set(pre.get("toAsk") or []))
     if not pre.get("ran") or [b for b in blocking if b not in (accept or [])]:
         return _no("the preflight did not pass: %s. Fix them, or the person names each in accept" % (
@@ -3154,6 +3184,8 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
     key, err = OC.read_key()
     if err:
         return err
+    if key in message:
+        return _no("message contains the Open Cloud key. Remove it before publishing", refusedRule="key-in-request")
     if dry_run is True:
         # every gate above ran (confirm, the file, full mode, the write-target list, the preflight, the key): say what
         # would be sent and send nothing - no revision read, no POST
@@ -3164,8 +3196,17 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
     try:
         st0, before, _w = OC._call("GET", "/assets/v1/assets/%d" % place_id, key)
         rev0 = (before or {}).get("revisionId") if st0 == 200 and isinstance(before, dict) else None
-        with open(file, "rb") as f:
-            data = f.read()
+        try:
+            with open(file, "rb") as f:
+                data = f.read()
+        except OSError as exc:
+            if rollback is not None:
+                return PV.rollback_refusal(rollback_version, rollback["keptVersions"], OC.exc_text(exc, key))
+            return _no("the file could not be read. Check its path and permissions: %s" % OC.exc_text(exc, key))
+        # The preflight may have taken minutes. Check the actual request bytes against the original record again.
+        if rollback is not None and hashlib.sha256(data).hexdigest() != rollback["sha256"]:
+            return PV.rollback_refusal(rollback_version, rollback["keptVersions"],
+                                       "the kept file changed during preflight")
         ctype = "application/xml" if file.lower().endswith(".rbxlx") else "application/octet-stream"
         # Roblox's Place Publishing API (scope universe-places:write, Creator Hub "Place Publishing"): the file is the
         # body. Sent once (tries=1): a retried POST after a lost answer could publish twice. Live 2026-11-21: the
@@ -3177,6 +3218,12 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
         rev1 = (after or {}).get("revisionId") if st1 == 200 and isinstance(after, dict) else None
         out = {"placeId": place_id, "universeId": uid, "file": file, "bytes": len(data), "status": st,
                "versionNumber": ver, "revisionBefore": rev0, "revisionAfter": rev1}
+        if rollback is not None:
+            out["rollbackVersion"] = rollback_version
+        if st == 200 and (not isinstance(ver, int) or isinstance(ver, bool) or ver <= 0):
+            return OC.redact(dict(out, ok=False, ran=None, outcomeUnknown=True,
+                                  error="Roblox answered without a usable version number. Check the place's history "
+                                        "before sending anything again. No copy or note was made"), key)
         if OC.outcome_unknown(st):
             # a connection that drops mid-upload (found 2026-11-26: a 131 MB place, an SSL write error) is no answer: the
             # revisions read on either side say whether it landed, so the caller is told which, not left to compare them
@@ -3206,7 +3253,9 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
         if good and rev0 is not None and not one:
             out["revisionNote"] = ("published as version %s, more than one above revision %s: another save (Team Create) "
                                    "landed between the read and the publish; do not publish again" % (ver, rev0))
-        if not good:
+        if good:
+            PV.after_publish(out, key, data, message)
+        else:
             out.update(answer=ans, error="POST %s answered %s, version %s (revision before: %s): %s" % (
                 path.split("?")[0], st, ver, rev0, json.dumps(ans)[:300]))
             if OC.session_held(ans):
@@ -3220,39 +3269,70 @@ def rbx_place_publish(file: str = None, place_id: int = None, confirm: bool = Fa
         return OC.redact({"ok": False, "ran": None, "outcomeUnknown": True, "error": "publish failed: %s" % OC.exc_text(exc, key)}, key)
 
 
-def _file_state(path):
-    """{bytes, mtime, sha256} of a file, or None when it cannot be read."""
+def _file_state(path, nonce=None):
+    """{bytes, mtime, sha256} of a file, or None when it cannot be read. Check a nonce on the exact bytes hashed."""
     import hashlib
     try:
         with open(path, "rb") as f:
             data = f.read()
-        return {"bytes": len(data), "mtime": os.path.getmtime(path), "sha256": hashlib.sha256(data).hexdigest()}
+        state = {"bytes": len(data), "mtime": os.path.getmtime(path), "sha256": hashlib.sha256(data).hexdigest()}
+        if nonce is not None:
+            state["shape"] = place_file_shape(path, nonce, blob=data)
+        return state
     except OSError:
         return None
 
 
-def place_file_shape(path):
+def place_file_shape(path, nonce=None, blob=None):
     """What a place file holds, read from disk: {format, services, externals, instances, marker} or {error}. services
     and externals are an .rbxlx's top-level Items and <External> tags (a hand-written file without them was refused by
-    Roblox, RB1969); a binary .rbxl gives its instance count. marker is ServerStorage.MifBridgePort or None."""
+    Roblox, RB1969); a binary .rbxl gives its instance count. marker is ServerStorage.MifBridgePort or None.
+    With nonce, count services in either format and look for that Folder directly under ServerStorage."""
     from mif_roblox import launch as L
     from mif_roblox import rbxl as RX
-    try:
-        with open(path, "rb") as f:
-            blob = f.read()
-    except OSError as exc:
-        return {"error": "the file cannot be read: %s" % exc}
+    if blob is None:
+        try:
+            with open(path, "rb") as f:
+                blob = f.read()
+        except OSError as exc:
+            return {"error": "the file cannot be read: %s" % exc}
     try:
         if blob.startswith(RX.MAGIC):
-            _ncls, ninst, _chunks, _t = RX.parse(blob)
-            return {"format": "rbxl", "instances": ninst, "marker": RX.read_marker(blob)}
+            _ncls, ninst, chunks, _t = RX.parse(blob)
+            shape = {"format": "rbxl", "instances": ninst, "marker": RX.read_marker(blob)}
+            if nonce is not None:
+                insts, names, parent = RX.instance_tree(chunks)
+                storage = {r for v in insts.values() if v["name"] == "ServerStorage"
+                           for r in v["refs"] if parent.get(r) == -1}
+                shape["services"] = sum(p == -1 for p in parent.values())
+                shape["hasNonce"] = any(parent.get(r) in storage and names.get(r) == nonce
+                                        for v in insts.values() if v["name"] == "Folder" for r in v["refs"])
+            return shape
         text = blob.decode("utf-8")
         root = ET.fromstring(text)
         _ref, marker = L._port_marker(text)
-        return {"format": "rbxlx", "services": len(root.findall("Item")), "externals": len(root.findall("External")),
-                "marker": marker}
-    except (ValueError, ET.ParseError, UnicodeDecodeError) as exc:
+        shape = {"format": "rbxlx", "services": len(root.findall("Item")), "externals": len(root.findall("External")),
+                 "marker": marker}
+        if nonce is not None:
+            folders = root.findall("Item[@class='ServerStorage']/Item[@class='Folder']")
+            shape["hasNonce"] = any(it.findtext("Properties/string[@name='Name']") == nonce for it in folders)
+        return shape
+    except (ValueError, ET.ParseError, struct.error, IndexError, OverflowError) as exc:
         return {"error": "not a readable place file: %s" % exc}
+
+
+def _save_nonce_name():
+    import uuid
+    return "MifBridgeSaveCheck_" + uuid.uuid4().hex[:12]
+
+
+def _create_save_nonce(name):
+    return T._rbx("create", parent=["ServerStorage"], className="Folder", name=name, props={}, tags=[])
+
+
+def _drop_save_nonce(name):
+    r = T._rbx("destroy", target=["ServerStorage", name])
+    return None if r.get("ok") else (r.get("error") or "destroy failed")
 
 
 @T._reports
@@ -3316,16 +3396,11 @@ def rbx_place_save(confirm: bool = False, use_builtin_mcp: bool = False, wait_se
     shape0 = place_file_shape(place)
 
     def make_nonce():
-        import uuid
-        name = "MifBridgeSaveCheck_" + uuid.uuid4().hex[:12]
-        r = T._rbx("create", parent=["ServerStorage"], className="Folder", name=name, props={}, tags=[])
+        name = _save_nonce_name()
+        r = _create_save_nonce(name)
         return (name, None) if r.get("ok") else (None, r.get("error") or "create failed")
 
-    def drop_nonce(name):
-        r = T._rbx("destroy", target=["ServerStorage", name])
-        return None if r.get("ok") else (r.get("error") or "destroy failed")
-
-    r = BS.save(place, make_nonce, drop_nonce, wait_seconds=wait_seconds)
+    r = BS.save(place, make_nonce, _drop_save_nonce, wait_seconds=wait_seconds)
     after = _file_state(place)
     shape1 = place_file_shape(place)
     r.update(studioPid=pid, before=before, after=after, shapeBefore=shape0, shapeAfter=shape1, builtInEnabled=enabled)
@@ -3355,6 +3430,188 @@ def rbx_place_save(confirm: bool = False, use_builtin_mcp: bool = False, wait_se
             r.update(ok=False, error="the saved file's ServerStorage.MifBridgePort reads %s, not %s" % (
                 shape1.get("marker"), shape0.get("marker")))
     return r
+
+
+def _place_stamp(path):
+    """Size and modification time without reading a whole place on every poll."""
+    try:
+        st = os.stat(path)
+        return {"bytes": st.st_size, "mtime": st.st_mtime, "mtimeNs": st.st_mtime_ns}
+    except OSError:
+        return None
+
+
+def _recoveries(stem, folder):
+    """Live recovery files newest first. A shared stem tells us where to look, never which Studio wrote one."""
+    from mif_roblox import launch as L
+    rows = []
+    for name in L.recovery_files(stem, folder, any_stem=stem is None):
+        path = os.path.join(folder, name)
+        stamp = _place_stamp(path)
+        if stamp:
+            rows.append((path, stamp))
+    return sorted(rows, key=lambda row: row[1]["mtimeNs"], reverse=True)
+
+
+def _copy_recovery(src, stamp, source, path, nonce, out):
+    """Publish a checked copy under a new name. False means Studio changed the source during the copy."""
+    import shutil
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), suffix=".tmp", delete=False) as tmp:
+        temp = tmp.name
+    try:
+        shutil.copyfile(src, temp)
+        if _place_stamp(src) != stamp:
+            return False
+        staged = _file_state(temp)
+        if not staged or staged["bytes"] != source["bytes"] or staged["sha256"] != source["sha256"]:
+            raise OSError("the temporary copy differs from the proved recovery file")
+        # A person can create the target during the wait. On Unix rename would replace it, so link exclusively.
+        if os.name == "nt":
+            os.rename(temp, path)
+        else:
+            os.link(temp, path)
+        out.update(file=path, source=src, sourceBytes=source["bytes"], sourceSha256=source["sha256"])
+        back = _file_state(path, nonce)
+        if not back:
+            raise OSError("the new file could not be read back")
+        shape = back["shape"]
+        out.update(bytes=back["bytes"], sha256=back["sha256"], shape=shape, services=shape.get("services"))
+        if (back["bytes"] != source["bytes"] or back["sha256"] != source["sha256"]
+                or not shape.get("hasNonce") or not shape.get("services")):
+            raise OSError(shape.get("error") or "the new file did not match the proved recovery file on read-back")
+        return True
+    finally:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+
+
+def _wait_for_recovery(out, path, nonce, since, wait_seconds):
+    deadline = time.monotonic() + wait_seconds
+    previous, rejected = {}, {}
+    while True:
+        current = {}
+        for src, stamp in _recoveries(out["stem"], out["folder"]):
+            if stamp["mtime"] < since:
+                break
+            current[src] = stamp
+            if not stamp["bytes"] or previous.get(src) != stamp or rejected.get(src) == stamp:
+                continue
+            source = _file_state(src, nonce)
+            if not source or _place_stamp(src) != stamp:
+                continue
+            shape = source["shape"]
+            if "error" in shape:
+                out["lastReadError"] = shape["error"]
+                continue
+            if not shape.get("hasNonce"):
+                rejected[src] = stamp
+                continue
+            if _copy_recovery(src, stamp, source, path, nonce, out):
+                out.update(ok=True, verified=True)
+                return
+        previous = current
+        left = deadline - time.monotonic()
+        if left <= 0:
+            out.update(ok=False, refusedRule="no-autosave",
+                       error="No stable auto-save containing this Studio's Folder appeared in %s seconds. Check that "
+                             "Auto Recovery is on in Studio settings and allow its full interval in wait_seconds, "
+                             "or use rbx_place_save to save an eligible local place to its own file." % wait_seconds)
+            return
+        time.sleep(min(0.25, left))
+
+
+@T._reports
+def rbx_place_save_copy(path: str, wait_seconds: int = 300, confirm: bool = False) -> dict:
+    """Roblox Studio: save a copy of the open place to a new local .rbxl file without a dialog or writing the opened file.
+    Pass a full path outside AutoSaves. Without confirm, show the newest recovery candidate, its age and bridge writes
+    since then. With confirm true, wait up to wait_seconds for Studio's Auto Recovery to save a temporary ServerStorage
+    Folder. The Folder is removed from Studio and stays in the copy under the nonce name in the reply. Works with
+    scratch, local and cloud places. Checks the copy's size, SHA-256, services and Folder, and the opened file's size
+    and modification time when there is a local file."""
+    import mif_write_roots as W
+    from mif_roblox import domain_journal as J
+    from mif_roblox import launch as L
+    if not isinstance(confirm, bool):
+        return _no("confirm is true or false")
+    if not isinstance(wait_seconds, int) or isinstance(wait_seconds, bool) or wait_seconds < 0:
+        return _no("wait_seconds is a non-negative whole number of seconds")
+    if not isinstance(path, str) or not os.path.isabs(path) or not path.lower().endswith(".rbxl") or "\0" in path:
+        return _no("give a full path ending in .rbxl for a new file")
+    path = os.path.abspath(path)
+    folder = os.path.abspath(L.recovery_dir())
+    if W._inside(path, folder):
+        return _no("choose a file outside Studio's AutoSaves folder %s" % folder, refusedRule="autosaves")
+    refused = W.check(path, project=None, scratch=[tempfile.gettempdir()])
+    if refused:
+        return refused
+    if not os.path.isdir(os.path.dirname(path)):
+        return _no("choose an existing folder for the copy: %s does not exist" % os.path.dirname(path))
+    _mode, st = T._plugin_mode()
+    pid = ((st or {}).get("plugin") or {}).get("studioPid")
+    args = L.CMD_ARGS(pid) if pid else None
+    if not args:
+        return _no("cannot read the connected Studio's command line: check rbx_status and reconnect Studio")
+    place = L._place_arg(args)
+    if not place and not ("-task" in args and "EditPlace" in args):
+        return _no("cannot identify the open place: open a local file or a place from Roblox and try again")
+    if place and W._real(path) == W._real(place):
+        return _no("that is the file Studio opened: choose a new file for the copy", refusedRule="opened-file")
+    if os.path.lexists(path):
+        return _no("%s already exists: choose a new file for the copy" % path, refusedRule="exists")
+    stem = L.place_stem(place) if place else None
+    out = {"ok": False, "ran": False, "studioPid": pid, "stem": stem, "folder": folder, "target": path}
+    if not confirm:
+        rows = _recoveries(stem, folder)
+        newest, stamp = rows[0] if rows else (None, None)
+        written = stamp["mtime"] if stamp else None
+        out.update(ok=True, dryRun=True, newest=newest,
+                   ageSeconds=max(0, time.time() - written) if stamp else None,
+                   bridgeWritesSince=J.writes_since(written),
+                   note="The newest candidate may belong to another Studio. Pass confirm true and allow up to one "
+                        "Auto Recovery interval for a save containing this Studio's temporary Folder.")
+        return out
+    before = _place_stamp(place) if place else None
+    if place and before is None:
+        return _no("cannot check the opened file %s: make sure it is readable and try again" % place)
+    nonce = _save_nonce_name()
+    out.update(nonce=nonce, openedFile=None, verified=False)
+    cleanup = True
+    try:
+        # A tick can finish while the plugin's create reply is on its way back.
+        since = time.time()
+        made = _create_save_nonce(nonce)
+        if not made.get("ok"):
+            cleanup = bool(made.get("outcomeUnknown"))
+            out.update(made)
+            return out
+        out["ran"] = True
+        _wait_for_recovery(out, path, nonce, since, wait_seconds)
+    except FileExistsError:
+        out.update(ok=False, refusedRule="exists", error="%s now exists: choose a new file for the copy" % path)
+    except Exception as exc:  # noqa: BLE001 - keep the cleanup result even on a file or plugin error
+        out.update(ok=False, error="Could not finish the copy to %s: %s. Check the folder and file before retrying."
+                   % (path, exc))
+    finally:
+        if cleanup:
+            try:
+                problem = _drop_save_nonce(nonce)
+            except Exception as exc:  # noqa: BLE001 - name the Folder even if the plugin stopped answering
+                problem = repr(exc)
+            out["nonceRemoved"] = not problem
+            if problem:
+                out.update(ok=False, verified=False, cleanupError=problem,
+                           error=(out.get("error", "") + " Could not remove ServerStorage.%s (%s). Check Studio "
+                                  "and remove that Folder if it remains." % (nonce, problem)).strip())
+        if place:
+            after = _place_stamp(place)
+            out["openedFile"] = {"path": place, "before": before, "after": after, "unchanged": before == after}
+            if before != after:
+                out.update(ok=False, verified=False,
+                           error=(out.get("error", "") + " The opened file changed or became unreadable. "
+                                  "Check %s before continuing." % place).strip())
+    return out
 
 
 __all__ = sorted(n for n in list(globals()) if n.startswith("rbx_"))

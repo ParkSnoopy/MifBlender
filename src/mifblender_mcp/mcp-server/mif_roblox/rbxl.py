@@ -546,10 +546,8 @@ def _launched_chunks(blob, write):
 SCRIPT_CLASSES = ("Script", "LocalScript", "ModuleScript")
 
 
-def instance_paths(blob):
-    """[path (names from the root service)] of every instance in a binary place: INST, every PROP named Name, and PRNT;
-    writes nothing. BinaryPlaceError when the file cannot be read."""
-    _ncls, _ninst, chunks, _trailing = parse(blob)
+def instance_tree(chunks):
+    """Classes by id, names by referent and parents by referent, from the place's INST, Name and PRNT chunks."""
     insts, names, parent = {}, {}, {}
     for c in chunks:
         if c.name == "INST":
@@ -566,6 +564,14 @@ def instance_paths(blob):
         elif c.name == "PRNT":
             kids, pars = _prnt(c)
             parent.update(zip(kids, pars))
+    return insts, names, parent
+
+
+def instance_paths(blob):
+    """[path (names from the root service)] of every instance in a binary place: INST, every PROP named Name, and PRNT;
+    writes nothing. BinaryPlaceError when the file cannot be read."""
+    _ncls, _ninst, chunks, _trailing = parse(blob)
+    insts, names, parent = instance_tree(chunks)
     out = []
     for v in insts.values():
         for ref in v["refs"]:

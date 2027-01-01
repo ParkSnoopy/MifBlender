@@ -1207,17 +1207,142 @@ def _vec3(params, key, tail, default=None):
 
 
 OBJECT_ARRAY_PARAMS = ("object", "pattern", "count", "counts", "offset", "radius", "axis", "faceCenter", "linked",
-                       "collection", "name", "limit")
-_ARRAY_PATTERNS = ("LINE", "GRID", "CIRCLE")
+                       "collection", "name", "limit", "path", "spacing", "turn")
+_ARRAY_PATTERNS = ("LINE", "GRID", "CIRCLE", "PATH")
+_ARRAY_TURNS = ("FULL", "UPRIGHT", "NONE")
+_PATH_CORNER = math.radians(35.0)      # a sharper bend is a corner: pieces before it face one way, pieces after it the other
+
+
+def _array_path(params, tail):
+    """(points, closed) of the path an array follows: world points, or a curve object's own line."""
+    raw = params.get("path")
+    if isinstance(raw, str):
+        from .ops_simbuild import _polyline_from_curve                 # noqa: PLC0415
+        cobj = get_object(raw)
+        if cobj.type != "CURVE":
+            raise MifOpError("path '%s' is a %s; name a CURVE, or pass points [[x, y, z], ...]. %s" % (raw, cobj.type, tail))
+        pts = _polyline_from_curve(cobj, tail)
+    elif isinstance(raw, (list, tuple)) and len(raw) >= 2 and all(isinstance(p, (list, tuple)) and len(p) == 3 for p in raw):
+        pts = [Vector(finite_floats(list(p), "path")) for p in raw]
+    else:
+        raise MifOpError("PATH needs path: two or more [x, y, z] in world space, or the name of a curve. %s" % tail)
+    out = pts[:1]
+    for p in pts[1:]:
+        if (p - out[-1]).length > 1e-7:
+            out.append(p)
+    closed = len(out) > 3 and (out[0] - out[-1]).length <= 1e-6
+    if closed:
+        out.pop()
+    if len(out) < 2:
+        raise MifOpError("the path's points are all on one spot. %s" % tail)
+    return out, closed
+
+
+def _path_end(d0, d1, d2, l0, l1):
+    """The direction at an open end of a path whose first three pieces point d0, d1, d2 (l0, l1 the first two's lengths). Points
+    along a curve: the first piece is a chord, half a step off the curve's own direction there, so the bend is carried on to the
+    end. A straight piece before a single bend keeps its own direction."""
+    if not 0.6 < l0 / l1 < 1.7:
+        return d0
+    one, two = d0.cross(d1), d1.cross(d2)
+    a, b = d0.angle(d1, 0.0), d1.angle(d2, 0.0)
+    if not (1e-4 < a <= _PATH_CORNER and 0.5 < b / a < 2.0 and one.dot(two) > 0.8 * one.length * two.length):
+        return d0
+    return Matrix.Rotation(-a / 2.0, 3, one.normalized()) @ d0
+
+
+def _array_places(pts, closed, params, tail):
+    """[(point, x axis, tangent)] at equal lengths along the path, and what was measured. The axes are carried along without a
+    twist; between two points the direction eases from one to the next, except at a corner, where it changes at once."""
+    from .partsbuild import _frames                                    # noqa: PLC0415
+    n = len(pts)
+    steps = [pts[(i + 1) % n] - pts[i] for i in range(n if closed else n - 1)]
+    lens = [s.length for s in steps]
+    total = sum(lens)
+    spacing = take_float(params, "spacing", default=None)
+    if (params.get("count") is None) == (spacing is None):
+        raise MifOpError("PATH takes count (that many, evenly along the whole path) or spacing (one every so many metres), one of "
+                         "the two. %s" % tail)
+    if spacing is None:
+        many = take_int(params, "count", required=True)
+        if not 2 <= many <= _OBJECTS_CAP + 1:
+            raise MifOpError("count is 2-%d, not %d. %s" % (_OBJECTS_CAP + 1, many, tail))
+        gap = total / (many if closed else many - 1)
+    else:
+        if not (math.isfinite(spacing) and spacing > 0):
+            raise MifOpError("spacing is metres above 0, not %r. %s" % (spacing, tail))
+        fits = total / spacing
+        if fits > _OBJECTS_CAP + 1:
+            raise MifOpError("a path of %.4g m holds %d at that spacing; an array is 2-%d. %s"
+                             % (total, int(fits), _OBJECTS_CAP + 1, tail))
+        many = int(round(fits)) if closed else int(math.floor(fits + 1e-6)) + 1
+        if many < 2:
+            raise MifOpError("the path is %.4g m long, shorter than one spacing of %g m. %s" % (total, spacing, tail))
+        gap = total / many if closed else spacing                      # a loop closes evenly, so its spacing is the nearest that fits
+    frames = _frames(pts, closed, Vector((0.0, 0.0, 1.0)))
+    dirs = [s.normalized() for s in steps]
+    corner = [(closed or 0 < i < n - 1) and dirs[i - 1].angle(dirs[i % len(dirs)], 0.0) > _PATH_CORNER for i in range(n)]
+    tans = [f[3] for f in frames]
+    if not closed and len(dirs) >= 3:
+        tans[0] = _path_end(dirs[0], dirs[1], dirs[2], lens[0], lens[1])
+        tans[-1] = -_path_end(-dirs[-1], -dirs[-2], -dirs[-3], lens[-1], lens[-2])
+    out, seg, run = [], 0, 0.0
+    for k in range(many):
+        want = min(gap * k, total)
+        while seg < len(lens) - 1 and run + lens[seg] < want - 1e-9:
+            run += lens[seg]
+            seg += 1
+        t = min(1.0, max(0.0, (want - run) / lens[seg]))
+        a, b = seg, (seg + 1) % n
+        ta = dirs[seg] if corner[a] else tans[a]
+        tb = dirs[seg] if corner[b] else tans[b]
+        tan = ta.lerp(tb, t).normalized()
+        x = (frames[a][3].rotation_difference(tan) @ frames[a][1]).lerp(frames[b][3].rotation_difference(tan) @ frames[b][1], t)
+        x = (x - tan * x.dot(tan)).normalized()
+        out.append((pts[a].lerp(pts[b], t), x, tan))
+    return out, {"length": round(total, 6), "closed": closed, "spacing": round(gap, 6),
+                 "left": 0.0 if closed else round(total - gap * (many - 1), 6)}
+
+
+def _array_on_path(src, base, params, tail):
+    pts, closed = _array_path(params, tail)
+    turn = str(take(params, "turn", default="FULL", kind=str)).upper()
+    if turn not in _ARRAY_TURNS:
+        raise MifOpError("turn is FULL (with the path), UPRIGHT (about Z only) or NONE, not %r. %s" % (params.get("turn"), tail))
+    places, info = _array_places(pts, closed, params, tail)
+
+    def pose(place):
+        point, x, tan = place
+        if turn == "NONE":
+            return Matrix.Translation(point)
+        if turn == "UPRIGHT":
+            if math.hypot(tan.x, tan.y) < 1e-6:
+                raise MifOpError("the path runs straight up at %s, so UPRIGHT has no direction there; use FULL or NONE. %s"
+                                 % (_r(point), tail))
+            return Matrix.Translation(point) @ Matrix.Rotation(math.atan2(tan.y, tan.x), 4, "Z")
+        return Matrix.Translation(point) @ Matrix((x, tan.cross(x), tan)).transposed().to_4x4()
+
+    first = pose(places[0]).inverted()
+    info["turn"] = turn
+    info["startOffset"] = round((base.translation - places[0][0]).length, 6)
+    if info["startOffset"] > info["spacing"]:
+        info["note"] = ("'%s' is %.4g m from the path's start and every copy keeps that distance from the path: put it at the start "
+                        "first if it belongs on the path" % (src.name, info["startOffset"]))
+    return [pose(p) @ first @ base for p in places[1:]], info
 
 
 def op_object_array(params):
-    """Copies of one object placed in a line, a grid or a circle - fence posts, a shelf of jars, a ring of chairs -
-    each its own object, every copy's world position read back.
+    """Copies of one object placed in a line, a grid, a circle or along a path - fence posts, a shelf of jars, a ring of
+    chairs, the boards of a curved lid - each its own object, every copy's world position read back.
 
     params:
       object (str)          required, the object copied (it stays where it is: the array's first place)
-      pattern (str)         LINE (default), GRID or CIRCLE
+      pattern (str)         LINE (default), GRID, CIRCLE or PATH
+      path (list or str)    PATH: [[x, y, z], ...] in world space (a loop repeats its first point at the end), or a curve
+      spacing (float)       PATH: metres along the path from one to the next, instead of count (which spreads that many over
+                            the whole path). On a loop the nearest spacing that closes evenly
+      turn (str)            PATH: FULL (default: each turns with the path, without a twist), UPRIGHT (about Z only: posts up a
+                            hill) or NONE. The original is the first and stays; the copies keep its place beside the path
       count (int)           LINE and CIRCLE: how many objects the array holds, the original included (2-1001), as
                             Blender's Array modifier counts
       counts [nx, ny, nz]   GRID: places per axis, the original at [0, 0, 0] (each 1 or more, 2-1001 in all)
@@ -1238,8 +1363,8 @@ def op_object_array(params):
     limit = _limit(params, tail)
     pattern = str(take(params, "pattern", default="LINE", kind=str)).upper()
     if pattern not in _ARRAY_PATTERNS:
-        raise MifOpError("pattern is LINE, GRID or CIRCLE, not %r. %s" % (params.get("pattern"), tail))
-    owners = {"count": ("LINE", "CIRCLE"), "counts": ("GRID",), "offset": ("LINE", "GRID"), "radius": ("CIRCLE",),
+        raise MifOpError("pattern is LINE, GRID, CIRCLE or PATH, not %r. %s" % (params.get("pattern"), tail))
+    owners = {"path": ("PATH",), "spacing": ("PATH",), "turn": ("PATH",), "count": ("LINE", "CIRCLE", "PATH"), "counts": ("GRID",), "offset": ("LINE", "GRID"), "radius": ("CIRCLE",),
               "axis": ("CIRCLE",), "faceCenter": ("CIRCLE",)}
     wrong = sorted(k for k, pats in owners.items() if params.get(k) is not None and pattern not in pats)
     if wrong:
@@ -1249,8 +1374,10 @@ def op_object_array(params):
     name = take(params, "name", kind=str)
     colls = _target_collections(params, src, tail)
     base = src.matrix_world.copy()
-    mats = []
-    if pattern == "LINE":
+    mats, on_path = [], None
+    if pattern == "PATH":
+        mats, on_path = _array_on_path(src, base, params, tail)
+    elif pattern == "LINE":
         n = take_int(params, "count", required=True)
         step = _vec3(params, "offset", tail)
         if step is None:
@@ -1315,7 +1442,7 @@ def op_object_array(params):
             "copiesTruncated": len(made) > limit, "maxPlacementError": round(err, 9),
             "extent": {"min": _r([min(p[k] for p in locs) for k in range(3)]),
                        "max": _r([max(p[k] for p in locs) for k in range(3)])},
-            "note": "origins are placed; children of the original are not copied"}
+            "path": on_path, "note": "origins are placed; children of the original are not copied"}
 
 
 OBJECT_SCATTER_PARAMS = ("objects", "target", "count", "seed", "minDistance", "alignToNormal", "rotationRandom",

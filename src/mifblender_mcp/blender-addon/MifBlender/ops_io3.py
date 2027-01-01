@@ -47,6 +47,7 @@ _CHANGED = "NOTHING was changed."
 
 UEFN_MARKER_MANIFEST_PARAMS = ("objects", "collection", "prefix", "file", "overwrite", "deviceProperty", "minSpacing",
                                "listLimit")
+LIGHT_BLEND_BYTES = 64 << 20          # file_diff reads a .blend up to this size beside a running heavy job
 FILE_DIFF_PARAMS = ("file", "against", "tolerance", "listLimit", "timeout")
 RENDER_FARM_JOB_PARAMS = ("file", "scene", "frameStart", "frameEnd", "frameStep", "chunkSize", "outputPath", "blender",
                           "overwrite")
@@ -358,12 +359,16 @@ def _dump_file(path, timeout, tail):
     args = [bpy.app.binary_path, *childproc.thread_args(), "-b", "--factory-startup", "--disable-autoexec", path,
             "--python", script]
     try:
-        # A FREE SLOT IS WAITED FOR, up to a minute (a design choice): the read is short, and a refusal because another
-        # Blender's job held the machine's one slot for a few seconds sent the caller round again for nothing.
+        # A SMALL FILE IS READ WITHOUT A HEAVY JOB'S SLOT (found 2026-12-27): a scene of 150 KB was held back by a render
+        # of its own session, and each of four calls held Blender for a minute before it was refused, render_status
+        # waiting behind it. The slot is there for memory, and the watchdog's ceiling still holds. A large one waits for
+        # a free slot, a few seconds only, because the wait blocks every other call.
+        light = os.path.getsize(path) <= LIGHT_BLEND_BYTES
         import time                                                 # noqa: PLC0415
-        wait_until = time.monotonic() + min(60.0, timeout)
+        wait_until = time.monotonic() + min(5.0, timeout)
         while True:
-            proc, rep, refusal = childproc.run(args, "file_diff", label=os.path.basename(path), timeout=timeout)
+            proc, rep, refusal = childproc.run(args, "file_diff", label=os.path.basename(path), timeout=timeout,
+                                                slot=not light)
             # a slot held, or the slot registry's lock held past its own 5 s: both pass; a program that would not
             # start does not
             if proc is not None or time.monotonic() > wait_until or "could not start" in (refusal or ""):

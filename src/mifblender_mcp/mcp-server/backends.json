@@ -126,6 +126,13 @@
       "liveNote": "No results file records this backend's live runs yet."
     },
     {
+      "id": "blockbench", "name": "Blockbench", "toolPrefix": "blockbench_", "packBackend": "blockbench", "findWords": ["blockbench"],
+      "module": "mcp-server/mif_web", "status": "preview", "since": "1.6", "held": true,
+      "docs": "/docs", "logo": "blockbench",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet."
+    },
+    {
       "id": "minecraft", "name": "Minecraft: Java Edition", "toolPrefix": "mc_", "packBackend": "minecraft",
       "findWords": ["minecraft"],
       "module": "mcp-server/mif_minecraft", "status": "preview", "since": "1.5", "held": true,

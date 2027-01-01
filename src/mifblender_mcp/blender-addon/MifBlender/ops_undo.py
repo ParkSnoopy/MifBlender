@@ -97,7 +97,8 @@ UNDO_OPS = frozenset({"undo", "redo", "undo_history", "undo_settings"})
 # 2026-12-23: render_animation renders in a second Blender from the file on disk and sets nothing here, but it was
 # counted, so rendering the same saved file a second time was refused for unsaved changes that did not exist.
 # 2026-12-25: long_job saves a copy of the session and works on that in a second Blender.
-FILE_ONLY_OPS = frozenset({"long_job", "render_farm_job", "render_animation", "vse_export_edl", "vse_export_subtitles",
+# 2026-12-27: look draws from a scene it adds and removes again; what is left is a picture in the temp folder.
+FILE_ONLY_OPS = frozenset({"long_job", "look", "render_farm_job", "render_animation", "vse_export_edl", "vse_export_subtitles",
                            "uefn_marker_manifest"})
 # FILE-ONLY BY ACTION (2026-12-02): pose_json, action_json and layout_json EXPORT a file and IMPORT into the scene (a
 # pose written onto bones, a new action, placed objects), so the op's name cannot say which. A call whose action - the
@@ -333,6 +334,12 @@ def before_write(endpoint):
         return                                  # a status poll: poll_writes() bases the stack if it comes to write
     if (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or file_only(endpoint) or _this_reads(endpoint) or _STATE["based"]
             or _extension_read(endpoint)):
+        return
+    # NO BASE STEP BEFORE A FILE LOAD OR A SAVE (FOUND 2026-12-29 installing the package into fresh profiles): with a
+    # window the push sets Blender's own dirty flag, so "open my file" as the first request in an untouched Blender was
+    # refused for unsaved changes that were only this step. A load replaces the stack and a save changes nothing in it;
+    # the next call that writes pushes the base.
+    if endpoint in RESETS_STACK or endpoint == "save_file":
         return
     if not recording()[0]:
         return

@@ -17,6 +17,8 @@ NEVER RAISE.
 import functools
 import urllib.parse
 
+from mif_roblox import team_create as TC
+
 __all__ = []
 
 USERS = "https://users.roblox.com/v1/users/%d"
@@ -33,25 +35,48 @@ BADGE_PAGES = 10            # pages of 100 badges read before the list is called
 
 # MifBridge's Open Cloud tools and the scopes each needs, from their own code and docstrings (2026-11-29). reads are
 # what the tool's reads need; writes what its writes add. Scope names as introspection answers them (RB3090).
+SCOPE_ANALYTICS = ("universe.analytics", "read")
+LANGUAGE_SCOPE = ("legacy-universe", "manage")
 NEEDS = {
-    "rbx_place_publish": {"writes": [("universe-places", "write")], "reads": [("universe.secret", "read")],
-                          "note": "the preflight's secretsPresent check reads the experience's secret names"},
+    "rbx_analytics_query": {"reads": [SCOPE_ANALYTICS], "writes": [], "note": "read only"},
+    "rbx_localization": {"reads": [LANGUAGE_SCOPE], "writes": [LANGUAGE_SCOPE],
+                         "note": "Only action languages needs this scope, including its reads. Studio tables do not."},
+    "rbx_place_versions": {"reads": [("universe.place", "read")], "writes": [],
+                           "note": "history and contributors need this scope. Kept copies are local"},
+    "rbx_place_publish": {"writes": [("universe-places", "write")],
+                          "reads": [("universe.secret", "read"), TC.SETTING_SCOPE, TC.MEMBERS_SCOPE],
+                          "noteScope": ("universe.place", "write"),
+                          "note": "the preflight's secretsPresent check reads the experience's secret names. "
+                                  "A missing version note scope leaves the publish successful. "
+                                  "teamCreateOff reads the setting and requests members when on. " + TC.CHOICE},
+    "rbx_collab_guard": {"reads": [TC.SETTING_SCOPE, TC.MEMBERS_SCOPE], "writes": [],
+                         "note": "Only the optional Team Create check needs these scopes. " + TC.CHOICE},
     "rbx_universe_settings": {"writes": [("universe", "write"), ("universe.place", "write")], "reads": []},
+    "rbx_config": {"reads": [("universe", "read")], "writes": [("universe", "write")]},
     "rbx_cloud_luau": {"writes": [("universe.place.luau-execution-session", "write")],
-                       "reads": [("universe.place.luau-execution-session", "read")]},
+                       "reads": [("universe.place.luau-execution-session", "read")],
+                       "note": "gate true also needs universe-places:write to save the test place"},
     "rbx_datastore_cloud": {"reads": [("universe-datastores.control", "list"), ("universe-datastores.objects", "list"),
                                       ("universe-datastores.objects", "read")],
                             "writes": [("universe-datastores.objects", "create"), ("universe-datastores.objects", "update"),
                                        ("universe-datastores.objects", "delete")]},
     "rbx_game_pass": {"reads": [("game-pass", "read")], "writes": [("game-pass", "write")]},
+    "rbx_user_restrictions": {"reads": [("universe.user-restriction", "read")],
+                              "writes": [("universe.user-restriction", "write")]},
+    "rbx_live_logs": {"reads": [("universe.analytics", "read")], "writes": [],
+                      "note": "Reading error details also needs the universe on the write-target list or in allow_ids."},
     "rbx_asset_upload": {"reads": [("asset", "read")], "writes": [("asset", "write")]},
     "rbx_asset_upload_batch": {"reads": [("asset", "read")], "writes": [("asset", "write")]},
     "rbx_audio_upload": {"reads": [("asset", "read")], "writes": [("asset", "write")]},
     "rbx_anim_upload": {"reads": [("asset", "read")], "writes": [("asset", "write")]},
     "rbx_store_list": {"reads": [], "writes": [("creator-store-product", "write")]},
+    "rbx_store_art_check": {"reads": [("legacy-universe", "manage")], "writes": [("legacy-universe", "manage")],
+                            "note": "localized icons and thumbnails only. The local art check needs no key"},
 }
 STEP = ("Creator Hub > Open Cloud > API Keys > this key > Access Permissions: add %s with %s for the experience, then "
         "Save")
+LANGUAGE_STEP = (STEP % LANGUAGE_SCOPE + ". The legacy-universe:manage scope allows more than this tool does. "
+                 "Limit the key to the intended experience.")
 
 
 def _T():
@@ -106,7 +131,7 @@ def _covers(scope, universe_id):
 
 @_tool
 def rbx_cloud_key_check(universe_id: int = None) -> dict:
-    "Roblox Open Cloud: what the person's own key may do, read from Roblox's key introspection (POST /api-keys/v1/introspect with the key in the JSON body - never a URL, never in the answer). Answers enabled, expired, expirationTimeUtc and daysLeft (null when the key never expires), scopes (each name, its operations and how many universes, users, groups or data stores it covers, or that it covers every one), universes (the experience ids the scopes name), and tools: for each of MifBridge's Open Cloud tools (rbx_place_publish, rbx_universe_settings, rbx_cloud_luau, rbx_datastore_cloud, rbx_game_pass, rbx_asset_upload, rbx_asset_upload_batch, rbx_audio_upload, rbx_anim_upload, rbx_store_list) whether its reads and its writes are open, with the missing scope names and the Creator Hub step to add each. With universe_id, a scope only counts when it covers that experience (or every one); without it, any universe counts. ok false when the key is missing, disabled or expired, or the introspection fails (its status named). The key's own text is never read back, logged or answered. A read: nothing is changed."
+    "Roblox Open Cloud: what the person's own key may do, read from Roblox's key introspection (POST /api-keys/v1/introspect with the key in the JSON body - never a URL, never in the answer). Answers enabled, expired, expirationTimeUtc and daysLeft (null when the key never expires), scopes (each name, its operations and how many universes, users, groups or data stores it covers, or that it covers every one), universes (the experience ids the scopes name), and tools: for each of MifBridge's Open Cloud tools (rbx_place_publish, rbx_universe_settings, rbx_cloud_luau, rbx_datastore_cloud, rbx_game_pass, rbx_user_restrictions, rbx_asset_upload, rbx_asset_upload_batch, rbx_audio_upload, rbx_anim_upload, rbx_store_list, rbx_analytics_query, rbx_live_logs, rbx_config, rbx_localization, rbx_store_art_check, rbx_collab_guard, rbx_place_versions) whether its reads and its writes are open, with the missing scope names and the Creator Hub step to add each. With universe_id, a scope only counts when it covers that experience (or every one); without it, any universe counts. ok false when the key is missing, disabled or expired, or the introspection fails (its status named). The key's own text is never read back, logged or answered. A read: nothing is changed."
     import datetime
     from mif_roblox import opencloud as OC
     if universe_id is not None and (not isinstance(universe_id, int) or isinstance(universe_id, bool) or universe_id <= 0):
@@ -148,11 +173,21 @@ def rbx_cloud_key_check(universe_id: int = None) -> dict:
             miss = ["%s:%s" % (n, o) for n, o in need.get(side) or [] if not holds(n, o)]
             row[side] = "open" if not miss else "blocked"
             if miss:
-                row.setdefault("missing", []).extend(miss)
+                missing = row.setdefault("missing", [])
+                missing.extend(m for m in miss if m not in missing)
         if row.get("missing"):
-            row["steps"] = [STEP % tuple(m.split(":")) for m in row["missing"]]
+            # A single permission can cover both reads and writes.
+            row["missing"] = list(dict.fromkeys(row["missing"]))
+            row["steps"] = [LANGUAGE_STEP if m == ":".join(LANGUAGE_SCOPE) else STEP % tuple(m.split(":"))
+                            for m in row["missing"]]
         if need.get("note"):
             row["note"] = need["note"]
+        if need.get("noteScope"):
+            # The optional note has its own permission. Losing it does not block Place Publishing.
+            scope = need["noteScope"]
+            row["versionNote"] = {"scope": "%s:%s" % scope, "open": holds(*scope)}
+            if not row["versionNote"]["open"]:
+                row["versionNote"]["steps"] = [STEP % scope]
         tools[tool] = row
     out = {"ok": bool(info.get("enabled")) and not info.get("expired"), "ran": True, "enabled": info.get("enabled"),
            "expired": info.get("expired"), "expirationTimeUtc": exp, "daysLeft": days, "scopes": scopes,

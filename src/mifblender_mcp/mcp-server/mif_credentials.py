@@ -8,8 +8,7 @@ whatever held the port it was told, so a process that bound the port first - ano
 collected the secret and then drove the real editor with it.
 
 THE TOKEN FILE for the editor bridges extends the add-on's rule with a file of its own: MIF_BRIDGE_TOKEN_FILE, else
-~/.mifbridge/bridge_token, one line, the token. An editor makes it on its first start (MifBridge.cpp's StartupModule,
-the Unity package's Server.cs), with owner-only permissions where the OS has them; clients only read it. A
+~/.mifbridge/bridge_token, one line, the token. An editor makes it on its first start (MifBridgeToken.cpp, the Unity package's Server.cs), with owner-only permissions where the OS has them; clients only read it. A
 valid token is at least 16 printable ASCII characters (0x21-0x7E); anything else counts as missing and is replaced. The
 Blender file stays separate (~/.mifbridge/blender_token), so a Blender port is never offered the editors' secret.
 
@@ -54,9 +53,19 @@ def read_token(path):
     return tok if valid(tok) else None
 
 
+def named_tokens(token):
+    """The tokens to try for one a config names. Its own and nothing else, except for "dev": until the Unreal editor took
+    the token file too, Set up wrote that word into every client entry, so an entry naming it is as likely an old one as
+    somebody's choice. The file's token goes second, and an entry written before the change keeps working unedited."""
+    if token.strip().lower() == LEGACY_TOKEN:
+        tok = read_token(bridge_token_file())
+        if tok:
+            return [token, tok]
+    return [token]
+
+
 def bridge_tokens():
-    """(tokens to try in order, source). MIF_BRIDGE_TOKEN when set (an explicit "dev" too: it was set on purpose) and
-    nothing else; otherwise the token file's, then "dev" for an editor built before the token file, whose refusal runs
+    """(tokens to try in order, source). MIF_BRIDGE_TOKEN when set (named_tokens above); otherwise the token file's, then "dev" for an editor built before the token file, whose refusal runs
     nothing. Read on every call, because an editor started later makes the file then.
 
     A CLIENT READS THE FILE AND NEVER MAKES IT. Only an editor built with the token file makes it, so a file that exists
@@ -64,7 +73,7 @@ def bridge_tokens():
     tool that sends the file's token without a fallback would be locked out of it."""
     env = (os.environ.get(BRIDGE_TOKEN_ENV) or "").strip()
     if env:
-        return [env], "environment"
+        return named_tokens(env), "environment"
     tok = read_token(bridge_token_file())
     return ([tok, LEGACY_TOKEN], "file") if tok else ([LEGACY_TOKEN], "default")
 

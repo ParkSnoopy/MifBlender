@@ -23,7 +23,7 @@ Each chapter ends with a checklist and a prompt that works. Chapter 3, *The rule
 - Call `bl_status` first, then `bl_scene_info` and `bl_list_objects`: read what is there before you write.
 - `bl_describe_op` gives an op's real parameters. Never guess a parameter name or shape; `mif_help` gives a tool's traps before a destructive step new to you, or after a refusal you do not understand.
 - Read back after every write. Each tool answers with what it read from the scene; compare that with what was asked (`bl_object_info` for an object), and report what Blender returned, not what you asked for.
-- Render to check before you say it looks right: `bl_render_still` (or `bl_render_viewport`, `bl_capture_views` for several angles), and look at close-ups as well as the whole frame.
+- Look before you say it looks right: `bl_look` shows the scene from up to four sides, framed and lit for you, an object's name gives a close-up, `{at, across, from}` any spot, `frames` the animation; `run_python` takes the same words as `look`. `bl_render_still` is the picture through the camera.
 - Prefer these typed tools to `run_python`. A mistake is one undo step: `bl_undo`.
 - Batch the steps you already know. Several calls that do not wait on each other's answers (a run of modifiers, materials or transforms) go in one `bl_batch`: one round trip instead of one per step, and one undo step for all of them. It stops at the first failure and names what applied, failed and was skipped; read its `results` as you would each call's reply. A step whose input is an earlier step's answer stays a call of its own.
 
@@ -204,10 +204,12 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_print_split`: Cut a Blender mesh larger than a printer's build volume into parts that fit ...
 - `bl_print_wall_thickness`: Find a Blender mesh's walls thinner than a nozzle or resin threshold
 
-### Blender: Mesh Operations (`blender_mesh_ops`, 18 tools)
+### Blender: Mesh Operations (`blender_mesh_ops`, 20 tools)
 
 - `bl_beautify_faces`: Beautify a Blender mesh's triangles
 - `bl_bevel_vertices`: Bevel Blender mesh vertices
+- `bl_build_staves`: Boards side by side along a curve in Blender
+- `bl_build_strap`: A flat iron strap round a Blender shape, or along a path, with rivets at a ...
 - `bl_collision_cap`: Build one closed collision solid under a walkable Blender surface
 - `bl_fasteners`: Rivets, bolts or beads set evenly along a ring, a line or an edge loop of a ...
 - `bl_hard_surface_detail`: Hard-surface detail on a Blender mesh in one call
@@ -250,16 +252,17 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_set_texture_space`: Set or freeze the texture space of a Blender mesh, curve, text or metaball
 - `bl_snap_vertices_to_grid`: Round a Blender mesh's vertices to a grid step per axis, in local or world space
 
-### Blender: Scene Tools & Audits (`blender_scene_tools`, 24 tools)
+### Blender: Scene Tools & Audits (`blender_scene_tools`, 25 tools)
 
 - `bl_apply_visual_transform`: Write where Blender's constraints and parent put objects or pose bones into ...
 - `bl_audit_placement`: Sweep a whole Blender scene for objects that leave the room, float, sink into ...
 - `bl_building_rules_check`: Measure a Blender interior's doors, stairs, handrails, guards, ramps and ...
 - `bl_link_collection`: Link an existing Blender collection under another collection or a scene's root ...
 - `bl_map_review_marks`: Say which Blender objects, materials and vertex groups a reviewer's coloured ...
+- `bl_match_world_transform`: Match a Blender object's or pose bone's world transform to another's at frames ...
 - `bl_mirror_object`: Mirror Blender objects across a world plane, in place
 - `bl_object_align`: Line Blender objects up by their world bounds along world axes
-- `bl_object_array`: Place copies of a Blender object in a line, a grid or a circle
+- `bl_object_array`: Place copies of a Blender object in a line, a grid, a circle or along a path or ...
 - `bl_object_drop_to_floor`: Move Blender objects straight down or up until their lowest point rests on a ...
 - `bl_object_scatter`: Scatter copies of Blender objects over a mesh surface
 - `bl_object_select_by_rule`: Select the Blender objects that match every rule given
@@ -279,7 +282,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 
 ### Blender: Curves & Settling (`blender_curves_fx`, 16 tools)
 
-- `bl_cloth_settle`: Drape a Blender cloth until it comes to rest and keep the draped shape as the ...
+- `bl_cloth_settle`: Drape a Blender cloth until it comes to rest and keep the shape as the mesh or ...
 - `bl_curve_bend_check`: Check a Blender curve's bends
 - `bl_curve_boolean_2d`: Combine two flat Blender curves' closed splines by UNION, DIFFERENCE or ...
 - `bl_curve_extend`: Extrude a Blender curve spline's end

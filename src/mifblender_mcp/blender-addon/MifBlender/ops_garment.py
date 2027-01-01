@@ -963,10 +963,24 @@ def _garment_tree(obj):
         bm.free()
 
 
-def _cast(tree, p, n, reach):
+def _skin_tree(body):
+    """BVHTree of the body as it evaluates now in world space: how far the flesh behind a point of its skin goes."""
+    from mathutils.bvhtree import BVHTree                   # noqa: PLC0415
+    bm = evaluated_world(body, True)
+    try:
+        return BVHTree.FromBMesh(bm)
+    finally:
+        bm.free()
+
+
+def _cast(tree, p, n, reach, skin):
     """(signed gap, hit point, face): the ray along the body normal n from p meets the garment at +gap; when it meets
     nothing, the ray back into the body at -gap (the garment is inside the skin there); (None, None, None) when
-    neither meets the garment within reach - a hole."""
+    neither meets the garment within reach - a hole.
+
+    ONLY INSIDE THE BODY (found 2026-12-28): a hand's skin just past a cuff looks back through the hand and out of it, and met the
+    cuff's far side - counted as a garment under the skin, 8 cm deep. push_out_for_poses then blew cuffs, collar and hem up to its
+    limit. The garment is under the skin only when the ray meets it before it leaves the body (skin, the body's own tree)."""
     if n.length < 1e-12:
         return None, None, None
     loc, _nrm, fi, d = tree.ray_cast(p, n, reach)
@@ -974,15 +988,20 @@ def _cast(tree, p, n, reach):
         return d, loc, fi
     loc, _nrm, fi, d = tree.ray_cast(p, -n, reach)
     if loc is not None:
-        return -d, loc, fi
+        step = 1e-5 + 1e-4 * d                              # off the skin it starts on
+        out = skin.ray_cast(p - n.normalized() * step, -n, reach)[3]
+        if out is None or d < out + step:
+            # how deep is the shortest way to the garment: a ray that runs along a shoulder meets it 9 cm on and lies 2 under it
+            near = tree.find_nearest(p, d)
+            return (-near[3], near[0], near[2]) if near[0] is not None else (-d, loc, fi)
     return None, None, None
 
 
-def _cover_row(tree, posed, idx, reach, margin=0.0):
+def _cover_row(tree, posed, idx, reach, skin, margin=0.0):
     """One frame's coverage: (uncovered vertex indices, inside count, hole count, closer-than-margin count, casts)."""
     unc, inside, holes, close, casts = [], 0, 0, 0, []
     for (p, n), vi in zip(posed, idx):
-        g, loc, fi = _cast(tree, p, n, reach)
+        g, loc, fi = _cast(tree, p, n, reach, skin)
         casts.append((g, loc, fi))
         if g is None:
             holes += 1
@@ -1065,7 +1084,8 @@ def op_pose_coverage(params):
         if posed is None or tree is None:
             skipped.append(f)
             return
-        unc, inside, holes, _c, _x = _cover_row(tree, posed, idx, reach)
+        skin = _skin_tree(body)
+        unc, inside, holes, _c, _x = _cover_row(tree, posed, idx, reach, skin)
         row = {"frame": f, "uncovered": len(unc), "share": round(len(unc) / len(idx), 6), "inside": inside,
                "holes": holes, "uncoveredVertices": unc[:limit], "truncated": len(unc) > limit}
         ever.update(unc)
@@ -1074,7 +1094,7 @@ def op_pose_coverage(params):
             if ctree is None:
                 skipped.append(f)
                 return
-            cunc = set(_cover_row(ctree, posed, idx, reach)[0])
+            cunc = set(_cover_row(ctree, posed, idx, reach, skin)[0])
             ever_cmp.update(cunc)
             mine = set(unc)
             row.update({"compareUncovered": len(cunc), "shared": len(mine & cunc),
@@ -1205,14 +1225,17 @@ def op_push_out_for_poses(params):
     THE GAP: the fix after a coverage failure was raw Python - move the garment's rest vertices out near the failing
     points, enough for the worst pose plus a margin. EACH FRAME, as pose_coverage casts: a body vertex fails when the
     garment is under its skin (need = depth + margin) or covers it closer than margin (need = margin - gap); a hole (no
-    garment near either way) is counted and not pushed. A need aims 10% (at least 0.5 mm) past the margin, so the
+    garment near either way, also skin past a cuff or a collar) is counted and not pushed. A need aims 10% (at least 0.5 mm) past the margin, so the
     passes converge. The garment face the ray met moves its vertices by the full need, and every garment vertex within
     spread (default 0.05 m) of the hit point by need x (1 - (d/spread)^2)^2; the largest need over frames and points
     counts. Rest vertices move along their rest normals (world), capped at maxPush (default
-    0.1 m). Then it measures again and repeats, up to `passes` (default 4), until no frame fails.
+    0.1 m). Then it measures again and repeats, up to `passes` (default 4), until no frame fails. A body vertex whose
+    shortfall a pass did not shrink stops asking: it lies in a crease of the body itself; one that no push helped has its
+    pushes taken back (the run starts again without it). The body may be another
+    garment: a jacket is pushed out of the sweater under it.
 
     Reply: before and after per frame (uncovered, inside, holes, closerThanMargin), verticesMoved, push stats, capped,
-    passes. dryRun reports the first pass's push and writes nothing. Refused: margin below 0, spread 0, a garment whose
+    passes, notHelped (the body vertices no push reached, when there are any). dryRun reports the first pass's push and writes nothing. Refused: margin below 0, spread 0, a garment whose
     modifiers change its vertex count, a garment with shape keys (moving the basis would shift every key).
     """
     tail = "NOTHING was changed, and the frame did not move."
@@ -1262,6 +1285,9 @@ def op_push_out_for_poses(params):
     # AIMED PAST THE MARGIN: a pushed face tilts, so a push of exactly the need leaves a residue that halves each pass
     # and never reaches the margin (measured: 3, 1, 1, 1 points still short after 1, 2, 4, 8 passes).
     aim = margin + max(0.1 * margin, 0.0005)
+    # A POINT THE PUSH DOES NOT HELP STOPS ASKING: skin (or an inner garment) tucked into its own armpit crease is not reached from
+    # outside; its shortfall grew with every pass, 13 to 34 mm, and the garment was blown out to maxPush for it (2026-12-28).
+    asked, given_up, first, in_vain = {}, set(), {}, set()
 
     def measure(collect):
         rows, need = [], {}
@@ -1272,15 +1298,23 @@ def op_push_out_for_poses(params):
             if posed is None or tree is None:
                 rows.append({"frame": f, "skipped": True})
                 return
-            unc, inside, holes, close, casts = _cover_row(tree, posed, idx, reach, margin)
+            unc, inside, holes, close, casts = _cover_row(tree, posed, idx, reach, _skin_tree(body), margin)
             rows.append({"frame": f, "uncovered": len(unc), "inside": inside, "holes": holes, "closerThanMargin": close})
             if not collect:
                 return
             kd = None
-            for g, loc, fi in casts:
-                if g is None or g >= margin:
+            for bi, (g, loc, fi) in zip(idx, casts):
+                if g is None or g >= margin or (f, bi) in given_up:
                     continue
                 want = aim - g
+                last = asked.get((f, bi))
+                if last is not None and want > 0.9 * last and want > 2.0 * aim:
+                    given_up.add((f, bi))
+                    if want > 0.9 * first[(f, bi)]:
+                        in_vain.add((f, bi))
+                    continue
+                asked[(f, bi)] = want
+                first.setdefault((f, bi), want)
                 for vi in gfaces[fi]:
                     need[vi] = max(need.get(vi, 0.0), want)
                 if kd is None:
@@ -1296,7 +1330,7 @@ def op_push_out_for_poses(params):
         return rows, need, restored
 
     before, need, restored = measure(True)
-    used, capped = 0, set()
+    used, capped, undone = 0, set(), 0
     while need and used < passes:
         used += 1
         for vi, w in need.items():
@@ -1311,6 +1345,18 @@ def op_push_out_for_poses(params):
             me.vertices[vi].co = mwi @ (rest[vi] + rnorm[vi] * total[vi])
         me.update()
         after, need, restored = measure(used < passes)
+        if in_vain and undone < 3:
+            # what was pushed for them helped nobody and left a notch in the hem: once more from the start, without them
+            undone += 1
+            in_vain.clear()
+            asked.clear()
+            first.clear()
+            capped.clear()
+            used, total = 0, [0.0] * len(rest)
+            for v, p in zip(me.vertices, rest):
+                v.co = mwi @ p
+            me.update()
+            after, need, restored = measure(True)
         need = {vi: w for vi, w in need.items() if total[vi] < cap}
     moved = [w for w in total if w > 0]
     out = {"garment": garment.name, "body": body.name, "frames": frames, "region": desc, "reach": reach,
@@ -1319,6 +1365,10 @@ def op_push_out_for_poses(params):
            "dryRun": dry, "frameRestored": restored}
     if not dry:
         out["after"] = after if used else before
+    if given_up:
+        out["notHelped"] = {"count": len({bi for _f, bi in given_up}), "bodyVertices": sorted({bi for _f, bi in given_up})[:20],
+                            "note": "pushing the garment out did not bring it nearer to these - they lie in a crease of the body "
+                                    "itself. Smooth the crease there, or hide them under the garment."}
     if not moved:
         out["note"] = "no body vertex in these frames is under the garment's skin or closer than margin - nothing moved."
     out.update(sim)
@@ -3522,14 +3572,14 @@ def op_build_collar(params):
     out fallWidth (0.045) at fallAngle (20 degrees from vertical) in fallRows (3). frontGap (0.02 m, 0 = a closed band)
     is left open at the front; there COLLAR POINTS grow over pointSpan (40 degrees): the fall lengthens by pointDrop
     (0.02) and its tip swings pointAngle (15 degrees, + toward the gap) round the neck. shirt lays the fall onto that
-    mesh: a fall point inside it, or within layReach (0.03) outside, goes to its surface plus layOffset (0.002).
+    mesh: a fall point inside it, or within layReach (0.03) outside, goes to its surface plus layOffset (0.002). One that
+    stands over the shirt's neck opening (nothing of the shirt under it) hangs free, counted in laid.overOpening.
 
     One sheet (give it thickness with a SOLIDIFY modifier), vertex groups CollarStand and CollarFall, u along the
     neckline and v down the section in metres / uvScale (1). material, smooth (default true), name, collection,
     takeOverName. Refused before anything exists: a neckline under 8 points or not round its axis, sizes out of range,
     a front gap wider than the neck, an unknown shirt or material.
     """
-    from mathutils.bvhtree import BVHTree
     tail = "NOTHING was created."
     reject_unknown(params, _COLLAR_KEYS, "build_collar")
     segs = take_int(params, "segments", default=64)
@@ -3572,6 +3622,8 @@ def op_build_collar(params):
     if params.get("shirt") is not None:
         shirt = get_object(take(params, "shirt", kind=str), want_mesh=True)
     ring, (cx, cy), source = _neckline_ring(params, tail)
+    from mathutils import geometry   # noqa: PLC0415 - after the refusals: the offline sweep stubs mathutils
+    from mathutils.bvhtree import BVHTree   # noqa: PLC0415
 
     r_front = _ring_at(ring, front)[0] + ease
     half = 0.0
@@ -3593,9 +3645,10 @@ def op_build_collar(params):
         if not len(sbm.faces):
             sbm.free()
             raise MifOpError("shirt '%s' has no faces to lay the fall on. %s" % (shirt.name, tail))
+        sbm.faces.ensure_lookup_table()
         tree = BVHTree.FromBMesh(sbm)
     try:
-        verts, lay_gaps, moved = [], [], 0
+        verts, lay_gaps, moved, over = [], [], 0, 0
         for k, a in enumerate(angles):
             r, zb = _ring_at(ring, a)
             r0, zt = r + ease, zb + stand_h
@@ -3617,8 +3670,14 @@ def op_build_collar(params):
                 ang = math.radians(a + da)
                 p = Vector((cx + rr * math.cos(ang), cy + rr * math.sin(ang), z))
                 if tree is not None and j > stand_rows + 1:
-                    loc, nrm, _i, _d = tree.find_nearest(p)
-                    if loc is not None:
+                    loc, nrm, fi, _d = tree.find_nearest(p)
+                    # OVER THE NECK OPENING THERE IS NO SHIRT TO LIE ON: the nearest of it is its open rim, and every row of the fall
+                    # was pulled onto that one line - a pleated ruff round a wide-necked sweater (2026-12-28).
+                    if loc is not None and any(
+                            e.is_boundary and (geometry.intersect_point_line(loc, e.verts[0].co, e.verts[1].co)[0] - loc).length < 1e-5
+                            for e in sbm.faces[fi].edges):
+                        over += 1
+                    elif loc is not None:
                         side = (p - loc).dot(nrm)
                         if side < max(lay_off, lay_reach):
                             p = loc + nrm * lay_off
@@ -3657,7 +3716,11 @@ def op_build_collar(params):
     out.update({"neckline": source, "center": rnd([cx, cy]), "columns": cols, "closedBand": closed,
                 "angleStep": round(360.0 / segs if closed else span / segs, 6), "frontGapDegrees": round(2 * half, 4),
                 "sectionPoints": sec_n, "standHeight": stand_h, "ease": ease, "fallWidth": fall_w, "front": ends,
-                "laid": None if shirt is None else {"shirt": shirt.name, "fallPointsMoved": moved,
+                "laid": None if shirt is None else {"shirt": shirt.name, "fallPointsMoved": moved, "fallPoints": cols * fall_rows,
+                                                     "overOpening": over,
+                                                     **({"openingNote": "%d fall points stand over the shirt's neck opening, which is wider "
+                                                                        "than the collar there, and hang free; a shirt that reaches the neckline "
+                                                                        "carries them" % over} if over else {}),
                                                      "gap": stats(lay_gaps, [5])},
                 "note": "one sheet - its outer side is the stand's outside and the fall's underside; give it "
                         "thickness with a SOLIDIFY modifier, or render it two-sided."})
@@ -4581,13 +4644,22 @@ def op_add_accessory_physics(params):
         _acc_rollback(cage, obj, deform.name if deform is not None else None)
         msg = str(exc)
         raise MifOpError(msg if "NOTHING" in msg else msg.rstrip(".") + ". NOTHING was changed - the cage was removed.")
-    collisions = {}
+    # A cage lies against the skin, inside Blender's own 20 mm shell and 15 mm cloth distance: the first step threw it off (as the
+    # settle of add_cloth did, measured there 2026-12-28), so what is added here fits the gap it starts with.
+    from .ops_physics import _worn_gap, fit_shell   # noqa: PLC0415
+    keep = next(m for m in cage.modifiers if m.type == "CLOTH").collision_settings
+    free = [w for i, w in enumerate(world) if i not in pinned] or world
+    collisions, shells = {}, {}
     for o in [body] + others:
+        fit = fit_shell(_worn_gap(o, free))
+        keep.distance_min = min(keep.distance_min, fit)
         if any(m.type == "COLLISION" for m in o.modifiers):
             collisions[o.name] = "present"
         else:
             o.modifiers.new(name="Collision", type="COLLISION")
+            o.collision.thickness_outer = fit
             collisions[o.name] = "added"
+        shells[o.name] = round(o.collision.thickness_outer, 6)
     out = {"object": obj.name, "body": body.name,
            "cage": {"name": cage.name, "vertices": len(cage.data.vertices), "faces": len(cage.data.polygons),
                     "voxelSize": dens, "margin": margin},
@@ -4595,7 +4667,7 @@ def op_add_accessory_physics(params):
                     "pinRadius": pin_r, "pinWithin": within},
            "cloth": {k: cl.get(k) for k in ("modifier", "quality", "mass", "pinGroup", "bending", "selfCollision")},
            "deform": {"modifier": deform.name, "target": cage.name, "bound": bound.get("bound")},
-           "collisions": collisions,
+           "collisions": collisions, "collisionThickness": shells, "clothDistance": round(keep.distance_min, 6),
            "note": "step_simulation (or bake_physics) drives the cage; the accessory follows it through %s. Apply "
                    "the deform at a settled frame to keep that shape." % deform.name}
     if any(m.type == "CLOTH" for o in others for m in o.modifiers):
@@ -5903,7 +5975,7 @@ def op_transfer_by_uv(params):
 
 _LOFT_KEYS = ("body", "armature", "rings", "segments", "ease", "offset", "edgeLength", "evaluated", "name",
               "collection", "takeOverName", "garment", "easeTable", "axis", "center", "limb", "maxWidthRatio",
-              "limbClip", "targets", "cast", "hull", "profile", "opening", "thickness", "creaseHem", "hem", "mode", "last",
+              "limbClip", "without", "legs", "targets", "cast", "hull", "profile", "opening", "thickness", "creaseHem", "hem", "mode", "last",
               "outline", "curl", "rows", "facing", "weld")   # the last five are mode OUTLINE's
 _RIM_KEYS = {"roll", "flare", "thickness"}
 
@@ -6291,18 +6363,31 @@ def _ray_hit(dx, dy, ax, ay, bx, by):
     return t
 
 
-def _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d, outermost=False, counts=None):
+def _lg_first(section, c, n, ux, angles):
+    """How far the first crossing of the section lies along each angle, None where a ray meets nothing."""
+    uy = n.cross(ux)
+    segs = [((a - c).dot(ux), (a - c).dot(uy), (b - c).dot(ux), (b - c).dot(uy)) for a, b in section]
+    out = []
+    for ang in angles:
+        d = (math.cos(ang), math.sin(ang))
+        out.append(min((r for r in (_ray_hit(d[0], d[1], *s) for s in segs) if r is not None), default=None))
+    return out
+
+
+def _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d, outermost=False, counts=None, limits=None):
     """(garment ring, body points, rays missed): along each angle (0 on ux) in the plane (c, n), the first crossing of
-    the body's section from c (outermost: the last), times 1 + e plus o. counts, a list, gets the crossings each ray met."""
+    the body's section from c (outermost: the last), times 1 + e plus o. counts, a list, gets the crossings each ray met; limits, a
+    distance or None per angle, drops what lies past it."""
     uy = n.cross(ux)
     segs = [((a - c).dot(ux), (a - c).dot(uy), (b - c).dot(ux), (b - c).dot(uy)) for a, b in section]
     ring, body_pts, missed = [], [], 0
-    for ang in angles:
+    for k, ang in enumerate(angles):
         d = (math.cos(ang), math.sin(ang))
         best, hits = None, 0
+        far = None if limits is None or limits[k] is None else limits[k] * 1.001 + 1e-6
         for ax, ay, bx, by in segs:
             r = _ray_hit(d[0], d[1], ax, ay, bx, by)
-            if r is not None:
+            if r is not None and (far is None or r <= far):
                 hits += 1
                 if best is None or (r > best if outermost else r < best):
                     best = r
@@ -6315,6 +6400,62 @@ def _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d, outermost=
         body_pts.append(c + dirw * best)
         ring.append(c + dirw * (best * (1.0 + e) + o))
     return ring, body_pts, missed
+
+
+def _limb_faces(bm, body, arm, roots, key, tail):
+    """The faces of the body that the bones in roots and everything below them move: over half the vertices on them with over half
+    their weight. Which skin is the arm's is written in the weights and nowhere else."""
+    if arm is None:
+        raise MifOpError("%s goes by the skin's weights, so it needs armature. %s" % (key, tail))
+    if isinstance(roots, str) or not isinstance(roots, (list, tuple)) or not roots or not all(isinstance(r, str) for r in roots):
+        raise MifOpError("%s is a list of bone names, got %r. %s" % (key, roots, tail))
+    bones = arm.data.bones
+    gone = [r for r in roots if bones.get(r) is None]
+    if gone:
+        raise MifOpError("%s: '%s' has no bone %s. %s" % (key, arm.name, ", ".join("'%s'" % g for g in gone), tail))
+    limb = {b.name for r in roots for b in [bones[r]] + list(bones[r].children_recursive)}
+    layer = bm.verts.layers.deform.active
+    names = {g.index: g.name for g in body.vertex_groups if bones.get(g.name) is not None}
+    on = set()
+    for v in bm.verts if layer is not None else ():
+        w = [(names[g] in limb, x) for g, x in v[layer].items() if g in names]
+        if sum(x for hit, x in w if hit) > 0.5 * sum(x for _h, x in w) > 0.0:
+            on.add(v.index)
+    faces = [f for f in bm.faces if sum(v.index in on for v in f.verts) * 2 > len(f.verts)]
+    if not faces or len(faces) == len(bm.faces):
+        raise MifOpError("%s: the weights of '%s' give %s %s of its faces, so there is no limb to tell from the rest. %s"
+                         % (key, body.name, "/".join(roots), "all" if faces else "none", tail))
+    return faces
+
+
+def _lg_bridge(section, c, n, ux, angles, e, o, intersect_line_line_2d, outermost, limits=None):
+    """_lg_cast for a section with gaps where a limb was left out: a ray through a gap ends on the straight line between the
+    gap's two edges, as cloth pulled across an armhole. (ring, body points, rays missed, rays bridged)."""
+    uy = n.cross(ux)
+    pts = []
+    for k, a in enumerate(angles):
+        _r, bp, _m = _lg_cast(section, c, n, ux, [a], e, o, intersect_line_line_2d, outermost=outermost, limits=limits and [limits[k]])
+        pts.append(bp[0] if bp else None)
+    seg = len(angles)
+    lost, bridged = 0, 0
+    out = list(pts)
+    for i in range(seg):
+        if pts[i] is not None:
+            continue
+        a = next((k for k in range(1, seg) if pts[i - k] is not None), None)
+        b = next((k for k in range(1, seg) if pts[(i + k) % seg] is not None), None)
+        r = None
+        if a is not None and b is not None and (a + b) * 2 < seg:
+            p, q = pts[i - a] - c, pts[(i + b) % seg] - c
+            r = _ray_hit(math.cos(angles[i]), math.sin(angles[i]), p.dot(ux), p.dot(uy), q.dot(ux), q.dot(uy))
+        if r is None:
+            lost += 1
+            continue
+        out[i] = c + (ux * math.cos(angles[i]) + uy * math.sin(angles[i])) * r
+        bridged += 1
+    body_pts = [p for p in out if p is not None]
+    ring = [p + (p - c).normalized() * ((p - c).length * e + o) for p in body_pts]
+    return ring, body_pts, lost, bridged
 
 
 def _hull2d(pts):
@@ -7227,8 +7368,106 @@ def _lg_inner_shell(inner, verts, faces, uvs, segments, circ, vpos):
             uvs[i] = list(reversed(uvs[i]))
 
 
+def _lg_legs(legs, rim, centre, body, evaluated, arm, ease0, off0, step, max_ratio, clip, tail):
+    """Two tubes grown from one ring: [(loop, rows, ring rows)] per leg and the crotch seam's points. The ring is split at its front and
+    back middle, a seam between the two follows the body's own midline underneath, and each leg's first loop is its half of the ring
+    plus the seam - so the garment stays one part of quads. A loop names the ring's vertices by index and the seam's by -1 - k."""
+    from mathutils.geometry import intersect_line_line_2d   # noqa: PLC0415
+    n = len(rim)
+    frames = []
+    for rings in legs:
+        fr, prev = [], None
+        for pb, at, e, o in rings:
+            c, nrm, ux = _lg_frame(arm, pb, at, tail)
+            if prev is not None:
+                t = prev - nrm * prev.dot(nrm)
+                ux = t.normalized() if t.length > 1e-9 else ux
+            prev = ux
+            fr.append((pb, at, c, nrm, ux, ease0 if e is None else e, off0 if o is None else o))
+        frames.append(fr)
+    ca, cb = frames[0][0][2], frames[1][0][2]
+    side = ca - cb
+    up = sum((rim[i].cross(rim[(i + 1) % n]) for i in range(n)), Vector())
+    up = up.normalized() if up.length > 1e-12 else Vector((0, 0, 1))
+    side = side - up * side.dot(up)
+    if side.length < 1e-6:
+        raise MifOpError("legs: the two first rings stand over one another, so nothing says left from right. %s" % tail)
+    side.normalize()
+    half = n // 2
+    front = min(range(half), key=lambda i: abs((rim[i] - centre).dot(side)) + abs((rim[(i + half) % n] - centre).dot(side)))
+    if (rim[(front + half // 2) % n] - centre).dot(side) < 0:
+        front += half
+    f, b = rim[front % n], rim[(front + half) % n]
+    mid = (f + b) / 2
+    down = (ca + cb) / 2 - mid
+    along = (b - f).normalized()
+    down = down - side * down.dot(side) - along * down.dot(along)
+    if down.length < 1e-6:
+        raise MifOpError("legs: the first leg rings lie in the last ring's plane - put them further down the legs. %s" % tail)
+    down.normalize()
+    bm = evaluated_world(body, evaluated=evaluated)
+    try:
+        def seam(count):
+            angles = [math.pi * (k + 1) / (count + 1) for k in range(count)]
+            return _lg_cast(_lg_section(bm, mid, along.cross(down).normalized()), mid, along.cross(down).normalized(), -along,
+                            [a if (along.cross(down).normalized()).cross(-along).dot(down) > 0 else -a for a in angles], ease0, off0,
+                            intersect_line_line_2d)
+        pts, _bp, missed = seam(24)
+        if missed:
+            raise MifOpError("legs: under the last ring %d of 24 rays from its middle met no skin - the ring stands off the trunk or below "
+                             "the crotch. Put the last ring higher. %s" % (missed, tail))
+        path = [f] + pts + [b]
+        long = sum((p - q).length for p, q in zip(path, path[1:]))
+        m = max(1, int(round(long / step)) - 1)
+        pts = seam(m)[0]
+        out = []
+        for leg, fr in enumerate(frames):
+            start = front if leg == 0 else front + half
+            names = [(start + i) % n for i in range(half + 1)] + ([-1 - k for k in range(m - 1, -1, -1)] if leg == 0 else [-1 - k for k in range(m)])
+            loop = [rim[i] if i >= 0 else pts[-1 - i] for i in names]
+            arc = [0.0]
+            for p, q in zip(loop, loop[1:] + loop[:1]):
+                arc.append(arc[-1] + (q - p).length)
+            c, nrm, ux = fr[0][2:5]
+            uy = nrm.cross(ux)
+            raw = [math.atan2((p - c).dot(uy), (p - c).dot(ux)) for p in loop]
+            turn = sum(_wrapped(raw[(i + 1) % len(raw)] - raw[i]) for i in range(len(raw)))
+            if abs(abs(turn) - 2.0 * math.pi) > 0.5:
+                raise MifOpError("legs[%d]: its half of the last ring does not go round bone '%s' - start the leg's rings further down, or "
+                                 "swap nothing: legs is [one side, the other]. %s" % (leg, fr[0][0].name, tail))
+            sgn = 1.0 if turn > 0 else -1.0
+            even = [sgn * 2.0 * math.pi * a / arc[-1] for a in arc[:-1]]
+            # turned so that the loop's points and the ring's lie nearest one another, all round
+            off = math.atan2(sum(math.sin(r - e) for r, e in zip(raw, even)), sum(math.cos(r - e) for r, e in zip(raw, even)))
+            angles = [e + off for e in even]
+            built, rows = [], []
+            for k, (pb, at, c, nrm, ux, e, o) in enumerate(fr):
+                sec = _lg_section(bm, c, nrm)
+                ring, bpts, missed = _lg_cast(sec, c, nrm, ux, angles, e, o, intersect_line_line_2d)
+                if missed:
+                    raise MifOpError("legs[%d][%d] (bone '%s' at %g): %d of %d rays met no body surface - the bone there is not inside '%s'. %s"
+                                     % (leg, k, pb.name, at, missed, len(angles), body.name, tail))
+                width = None
+                if not isinstance(pb, _Place) and (max_ratio or clip):
+                    ring, bpts, width = _lg_limb_width(bm, arm, pb, at, c, nrm, ux, angles, e, o, ring, bpts, max_ratio, clip, k, tail,
+                                                       intersect_line_line_2d, section=sec)
+                built.append(ring)
+                rows.append(_lg_row(pb, at, c, e, o, bpts, ring))
+                if width is not None:
+                    rows[-1]["limbWidth"] = width
+            full = []
+            for a, bb in zip([loop] + built, built):
+                gap = sum((p - q).length for p, q in zip(a, bb)) / len(a)
+                nrow = max(1, int(round(gap / step)))
+                full += [[p.lerp(q, t / nrow) for p, q in zip(a, bb)] for t in range(1, nrow + 1)]
+            out.append((names, full, rows, arc))
+    finally:
+        bm.free()
+    return out, pts
+
+
 def op_loft_garment(params):
-    """Loft a garment tube round a body through rings placed at its bones - a sleeve, a trouser leg, a torso - each
+    """Loft a garment tube round a body through rings placed at its bones - a sleeve, a trouser leg, a torso, trousers - each
     ring the body's own cross-section there, eased out.
 
     THE GAP (spec "A garment builder: patterns, cloth drape, weight transfer", route revised 2026-10-03, steps 1-3):
@@ -7261,6 +7500,10 @@ def op_loft_garment(params):
     of that radius, thickness gives the garment an inner wall that far in and joins the two at both ends - one closed
     shell; the reply's rims say each end's outer radius. Refused: a rim on a middle ring, two rims with different
     thicknesses, a rim value not above 0.
+
+    CUFFS, POCKETS, A FLY come after, in this order: build_rib on each leg's rim (bone calf_l / calf_r, under the body)
+    for the cuffs; push_out_of, so the garment covers the skin; build_applique for back pockets and a fly. A patch laid
+    before the push stood jagged across the seat (seen 2026-12-28).
     """
     last = params.get("last")
     if last is not None:
@@ -7349,6 +7592,16 @@ def op_loft_garment(params):
     if opening and any(v.get("thickness") for _k, v in rims):
         raise MifOpError("an open panel takes the call's thickness, not a rim's (a rim's inner wall closes a whole "
                          "ring). %s" % tail)
+    legs = params.get("legs")
+    if legs is not None:
+        if not isinstance(legs, (list, tuple)) or len(legs) != 2:
+            raise MifOpError("legs is [rings of one leg, rings of the other], each a list like rings, got %r. %s" % (legs, tail))
+        if segments % 2:
+            raise MifOpError("legs splits the last ring in two halves: segments must be even, got %d. %s" % (segments, tail))
+        clash = [k for k in ("opening", "hem", "takeOverName") if params.get(k) is not None] + (["rim"] if rims else [])
+        if clash:
+            raise MifOpError("legs does not go with %s - the last ring is a seam here, not a hem. %s" % (", ".join(clash), tail))
+        legs = [_lg_rings(r, arm, "legs: " + tail, least=1, params=params) for r in legs]
     max_ratio = take_float(params, "maxWidthRatio", default=2.0)
     clip = params.get("limbClip")
     if isinstance(clip, str) and clip.upper() == "LOOP":
@@ -7369,6 +7622,17 @@ def op_loft_garment(params):
     try:
         if not len(bm.faces):
             raise MifOpError("body '%s' has no faces. %s" % (body.name, tail))
+        without = params.get("without")
+        whole = None
+        if without is not None:
+            # WHERE A LEFT-OUT LIMB WAS, what lies behind it is not the body's: a trouser's waist without the thighs looked through their
+            # gap at the hands hanging beside the hip and reached out to both (2026-12-28). Such a ray is a gap, and bridged.
+            whole = []
+            for pb, at, _e, _o in rings if cast == "FIRST" else ():
+                c, n, ux = _lg_frame(arm, pb, at, tail)
+                whole.append(_lg_first(_lg_section(bm, c, n), c, n, ux, [2.0 * math.pi * s / segments for s in range(segments)]))
+            bmesh.ops.delete(bm, geom=_limb_faces(bm, body, arm, without, "without", tail), context="FACES_ONLY")
+            bm.verts.ensure_lookup_table()
         built, rows, cents = [], [], []
         angles = [2.0 * math.pi * s / segments for s in range(segments)]
         for k, (pb, at, ease, off) in enumerate(rings):
@@ -7380,10 +7644,19 @@ def op_loft_garment(params):
                 section = section + _lg_section(tb, c, n)
             counts = []
             ring, body_pts, missed = _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d,
-                                              outermost=cast == "OUTERMOST", counts=counts)
+                                              outermost=cast == "OUTERMOST", counts=counts, limits=whole[k] if whole else None)
+            bridged = 0
+            if missed and without is not None:
+                ring, body_pts, missed, bridged = _lg_bridge(section, c, n, ux, angles, e, o, intersect_line_line_2d,
+                                                             cast == "OUTERMOST", limits=whole[k] if whole else None)
             if missed:
                 raise MifOpError("ring %d (bone '%s' at %g): %d of %d rays met no body surface - the bone there is not "
-                                 "inside '%s'. %s" % (k, pb.name, at, missed, segments, body.name, tail))
+                                 "inside '%s'%s. %s" % (k, pb.name, at, missed, segments, body.name,
+                                                        ", or without leaves out half of the section" if without else "", tail))
+            if bridged * 2 > segments:
+                raise MifOpError("ring %d (bone '%s' at %g): %d of %d rays go through the gap that without %s leaves - at this height that "
+                                 "skin is most of the body, and the ring would cut through it. Leave out only what hangs beside the ring. %s"
+                                 % (k, pb.name, at, bridged, segments, without, tail))
             width = None
             if not isinstance(pb, _Place) and (max_ratio or clip):
                 ring, body_pts, width = _lg_limb_width(bm, arm, pb, at, c, n, ux, angles, e, o, ring, body_pts,
@@ -7398,6 +7671,8 @@ def op_loft_garment(params):
             if targets or cast != "FIRST":
                 rows[-1]["hits"] = sum(1 for h in counts if h)
                 rows[-1]["crossings"] = sum(counts)
+            if bridged:
+                rows[-1]["bridged"] = bridged
             if added is not None:
                 rows[-1]["hullAddedArea"] = round(added, 6)
             if width is not None:
@@ -7448,6 +7723,30 @@ def op_loft_garment(params):
     if inner:
         _lg_inner_shell(inner, verts, faces, uvs, segments, circ, vpos)
     hem_verts = list(range((len(full) - 1) * segments, len(full) * segments))
+    leg_rows, seam_rows = None, 0
+    if legs is not None:
+        grown, seam_pts = _lg_legs(legs, full[-1], fc[-1], body, evaluated, arm, ease0, off0, step, max_ratio, clip, tail)
+        extra = sum(len(rows_) * len(names) for names, rows_, _r, _a in grown)
+        if nfaces + extra > 500000:
+            raise MifOpError("the loft would hold %d faces (over 500,000) - raise edgeLength. %s" % (nfaces + extra, tail))
+        base, seam_at = (len(full) - 1) * segments, len(verts)
+        verts += [list(p) for p in seam_pts]
+        seam_rows, leg_rows, hem_verts, right = len(seam_pts), [], [], circ
+        for names, tube, rows_, arc in grown:
+            prev, v0, right = [base + i if i >= 0 else seam_at - 1 - i for i in names], 0.0, right + 0.05 * circ
+            last = [Vector(verts[i]) for i in prev]
+            for row in tube:
+                now = list(range(len(verts), len(verts) + len(row)))
+                verts += [list(p) for p in row]
+                v1 = v0 + sum((p - q).length for p, q in zip(last, row)) / len(row)
+                for s in range(len(row)):
+                    s2 = (s + 1) % len(row)
+                    faces.append([prev[s], prev[s2], now[s2], now[s]])
+                    uvs.append([[right + arc[s], v0], [right + arc[s + 1], v0], [right + arc[s + 1], v1], [right + arc[s], v1]])
+                prev, last, v0 = now, row, v1
+            right += arc[-1]
+            hem_verts += prev
+            leg_rows.append(rows_)
     if cut:
         if not faces:
             raise MifOpError("opening removes every face of the loft - narrow fromAngle-toAngle. %s" % tail)
@@ -7456,6 +7755,13 @@ def op_loft_garment(params):
         verts = [verts[i] for i in used]
         faces = [[remap[i] for i in f] for f in faces]
         hem_verts = [remap[i] for i in hem_verts if i in remap]
+    # OUTWARD, whichever way the rings run: listed against their bone's direction (a waist from the top down, on a pelvis that points
+    # up) every face looked inward, and push_out_for_poses then pushed the garment into the skin (2026-12-28)
+    facing = sum(((q - p).cross(fc[1] - fc[0])).dot((p + q) / 2 - fc[0]) for p, q in zip(full[0], full[0][1:] + full[0][:1]))
+    turned = facing < 0
+    if turned:
+        faces = [f[::-1] for f in faces]
+        uvs = [u[::-1] for u in uvs]
     from .ops_create import op_create_mesh   # noqa: PLC0415 - create_mesh owns naming and the read-back
     sub = {"name": params.get("name") or body.name + "_loft", "vertices": verts, "faces": faces, "uvs": {"UVMap": uvs}}
     for kk in _PLACE_KEYS[1:]:
@@ -7483,6 +7789,11 @@ def op_loft_garment(params):
     out["rows"] = len(full)
     out["segments"] = segments
     out["edgeLength"] = round(step, 6)
+    if turned:
+        out["turnedOutward"] = True
+    if leg_rows is not None:
+        out["legs"] = leg_rows
+        out["crotchSeamVertices"] = seam_rows
     if rim_rows:
         out["rims"] = rim_rows
     table = _lg_ease_table(params, tail)
@@ -7610,11 +7921,37 @@ def op_measure_garment_ease(params):
 # --------------------------------------------------------------------------------------------- attach_sleeve
 
 _SLEEVE_KEYS = ("object", "body", "armature", "rings", "ease", "offset", "edgeLength", "armholeRadius", "minFacing",
-                "evaluated", "garment", "easeTable", "axis", "center", "limb")
+                "evaluated", "garment", "easeTable", "axis", "center", "limb", "armhole")
 
 
 def _wrapped(a):
     return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _ease_round(rim, tree, rows=4, passes=30):
+    """Let the garment round a moved rim follow it: the vertices of the next rows go toward their neighbours' middle, less with every
+    row, and stay on the garment as it was (tree). Answers how many there are. FOUND 2026-12-28: a sweater's armhole moved up to
+    36 mm onto its circle while the row behind it stood still, and the shoulder was creases and spikes."""
+    depth, front = {v: 0 for v in rim}, list(rim)
+    for d in range(1, rows + 1):
+        nxt = []
+        for v in front:
+            for e in v.link_edges:
+                o = e.other_vert(v)
+                if o not in depth:
+                    depth[o] = d
+                    nxt.append(o)
+        front = nxt
+    free = [(v, 0.5 * (1.0 - (d - 1) / rows)) for v, d in depth.items() if d and not v.is_boundary]
+    for _ in range(passes):
+        new = []
+        for v, w in free:
+            mid = sum((e.other_vert(v).co for e in v.link_edges), Vector()) / len(v.link_edges)
+            p = v.co.lerp(mid, w)
+            new.append(tree.find_nearest(p)[0] or p)
+        for (v, _w), p in zip(free, new):
+            v.co = p
+    return len(free)
 
 
 def op_attach_sleeve(params):
@@ -7636,6 +7973,10 @@ def op_attach_sleeve(params):
     bones without twisting), so rows between them, at edgeLength (default the armhole's edge), are all quads; a denser
     garment round the arm gives a sleeve of more sides. Winding follows the garment's; UVs (the active map) for the
     new faces form one island to the right of the existing ones, u round the sleeve, v down it, in world units.
+    armhole SEAM (2026-12-28) puts the hole where the arm's skin leaves the body instead - the edge of what the first ring's
+    bone and its children move, by the weights: its middle, its direction and, unless armholeRadius is given, its size with
+    the first ring's ease. For arms that hang (an A-pose), whose bone line runs out over the shoulder and never meets the
+    torso's side. The torso wants loft_garment's without for the same arms.
     Reply: armhole {vertices, radius, perimeter, facesRemoved, largestMove}, rings (as loft_garment's), rows,
     newFaces, counts. Refused, nothing changed: no face to cut, a cut that is not one hole or does not go round the
     line, a ray from a ring missing the body, a garment face turned over by the rounding, a bone not on the
@@ -7667,6 +8008,10 @@ def op_attach_sleeve(params):
         raise MifOpError("armholeRadius must be above 0 (world units), got %r. %s" % (rad, tail))
     if not (math.isfinite(min_facing) and 0.0 <= min_facing <= 1.0):
         raise MifOpError("minFacing is 0-1 (a face's normal . the bone's direction), got %r. %s" % (min_facing, tail))
+    where = str(params.get("armhole") or "BONE").upper()
+    if where not in ("BONE", "SEAM"):
+        raise MifOpError("armhole is BONE (on the first ring's bone line, the default) or SEAM (where the limb's skin leaves "
+                         "the body, by the weights), got %r. %s" % (params.get("armhole"), tail))
     rings = _lg_rings(params.get("rings"), arm, tail, least=1, params=params)
     from mathutils.bvhtree import BVHTree   # noqa: PLC0415 - after the refusals (offline stub)
     from mathutils.geometry import intersect_line_line_2d   # noqa: PLC0415
@@ -7685,9 +8030,24 @@ def op_attach_sleeve(params):
         if not len(bmb.faces):
             raise MifOpError("body '%s' has no faces. %s" % (body.name, tail))
         sections = [_lg_section(bmb, c, n) for _pb, _at, c, n, _ux, _e, _o in frames]
+        pb0, at0, c0w, n0, ux0, e0, o0 = frames[0]
+        if where == "SEAM":
+            limb = _limb_faces(bmb, body, arm, [pb0.name], "armhole SEAM", tail)
+            inside = set(limb)
+            rim = {v for f in limb for ed in f.edges if any(g not in inside for g in ed.link_faces) for v in ed.verts}
+            # an open limb's face areas add up to its opening, seen from the body: the hole's direction and its size
+            area = sum((f.normal * f.calc_area() for f in limb), Vector())
+            if len(rim) < 3 or area.length < 1e-12:
+                raise MifOpError("armhole SEAM: the skin of '%s' has no edge to the rest of '%s'. %s" % (pb0.name, body.name, tail))
+            first, c0w, n0 = c0w, sum((v.co for v in rim), Vector()) / len(rim), area.normalized()
+            ux0 = (ux0 - n0 * ux0.dot(n0)).normalized()
+            if rad is None:
+                rad = math.sqrt(area.length / math.pi) * (1.0 + e0) + o0
+            if (first - c0w).dot(n0) < 0.25 * rad:
+                raise MifOpError("ring 0 (bone '%s' at %g) lies in the armhole or behind it: the seam is %.3g units along from it. "
+                                 "Start the sleeve further down the bone. %s" % (pb0.name, at0, (c0w - first).dot(n0), tail))
     finally:
         bmb.free()
-    pb0, at0, c0w, n0, ux0, e0, o0 = frames[0]
     if rad is None:
         probe, _bp, missed = _lg_cast(sections[0], c0w, n0, ux0, [2.0 * math.pi * s / 64 for s in range(64)], e0, o0,
                                       intersect_line_line_2d)
@@ -7707,12 +8067,16 @@ def op_attach_sleeve(params):
         def off_line(p):
             d = p - c0
             return d - n0 * d.dot(n0)
-        cut = [f for f in bm.faces if f.normal.dot(n0) > min_facing and (f.calc_center_median() - c0).dot(n0) < 0.0
+        near = 0.0 if where == "BONE" else 2.0 * rad     # the seam lies on the garment, the first ring beyond it
+        cut = [f for f in bm.faces if f.normal.dot(n0) > min_facing and (f.calc_center_median() - c0).dot(n0) < near
                and off_line(f.calc_center_median()).length < rad]
+        other = "" if where == "SEAM" else (" - with arms that hang, armhole SEAM puts the hole where the arm's skin leaves the body")
         if not cut:
             raise MifOpError("no face of '%s' within armholeRadius %g of bone '%s''s line, before the first ring and "
-                             "facing along the bone (minFacing %g) - the line does not meet the garment there. %s"
-                             % (obj.name, rad, pb0.name, min_facing, tail))
+                             "facing along the bone (minFacing %g) - the line does not meet the garment there: it reaches from %.3g to %.3g "
+                             "in height, the hole's middle is at %.3g%s. %s"
+                             % (obj.name, rad, pb0.name, min_facing, min(v.co.z for v in bm.verts) + shift.z,
+                                max(v.co.z for v in bm.verts) + shift.z, c0w.z, other, tail))
         from .ops_topology import _ordered   # noqa: PLC0415
         before = {frozenset(vs) for _e, vs in _pick_loops(bm)}
         n_removed = len(cut)
@@ -7737,7 +8101,7 @@ def op_attach_sleeve(params):
         turn = sum(_wrapped(angs[(i + 1) % len(angs)] - angs[i]) for i in range(len(angs)))
         if abs(abs(turn) - 2.0 * math.pi) > 0.5:
             raise MifOpError("the armhole's rim does not go round bone '%s''s line (it turns %.2f rad) - the line "
-                             "passes beside the cut. %s" % (pb0.name, turn, tail))
+                             "passes beside the cut%s. %s" % (pb0.name, turn, other, tail))
         k = len(order)
         sgn = 1.0 if turn > 0 else -1.0
         targets = [angs[0] + sgn * 2.0 * math.pi * i / k for i in range(k)]
@@ -7748,16 +8112,21 @@ def op_attach_sleeve(params):
         for v, a in zip(order, targets):
             radial = ux0 * math.cos(a) + uy0 * math.sin(a)
             start = c0 + radial * rad
-            hit = None
-            for direction in (-n0, n0):
+            # at a seam the top of the circle lies over the shoulder, where a ray along the arm runs beside the slope for ever
+            hit = tree.find_nearest(start)[0] if where == "SEAM" else None
+            for direction in (-n0, n0) if where == "BONE" else ():
                 h = tree.ray_cast(start - direction * 1e3, direction)
                 if h[0] is not None and (hit is None or (h[0] - start).dot(n0) > (hit - start).dot(n0)):
                     hit = h[0]
             if hit is None:
                 raise MifOpError("the armhole at angle %.3f rad does not meet '%s' at armholeRadius %g - make it "
-                                 "smaller. %s" % (a, obj.name, rad, tail))
+                                 "smaller%s. %s" % (a, obj.name, rad, other, tail))
             big = max(big, (hit - v.co).length)
             v.co = hit
+        eased = 0
+        if where == "SEAM":
+            eased = _ease_round(order, tree)
+            adj = {f for f in adj if f.is_valid}
         for f in adj:
             f.normal_update()
         flipped = sum(1 for f in adj if f.normal.dot(normals0[f]) < 0.0)
@@ -7815,7 +8184,7 @@ def op_attach_sleeve(params):
     finally:
         bm.free()
     out = {"object": obj.name, "armhole": {"vertices": k, "radius": rad, "perimeter": round(perim, 6),
-                                           "facesRemoved": n_removed, "largestMove": round(big, 6),
+                                           "facesRemoved": n_removed, "verticesEased": eased, "largestMove": round(big, 6),
                                            "center": [round(x, 6) for x in c0w], "bone": pb0.name},
            "rings": rows, "rows": nrows, "segments": k, "edgeLength": round(step, 6), "newFaces": new_faces,
            "uvMap": obj.data.uv_layers.active.name if obj.data.uv_layers.active else None,
@@ -10253,6 +10622,90 @@ def _fo_places(vidx, rest_pts, near, limit=6):
     return out[:limit]
 
 
+def _carry_by_bones(pts, src, arm):
+    """pts (world, one per vertex of src) carried bone by bone from src's armature to arm by the bones both have, or None.
+    A bone's map turns, scales and moves its line in src onto its line in arm; a point follows its bones by weight."""
+    rig = next((m.object for m in src.modifiers if m.type == "ARMATURE" and m.object is not None), None)
+    if rig is None or rig is arm or len(src.data.vertices) != len(pts):
+        return None
+    maps = {}
+    for g in src.vertex_groups:
+        a, b = rig.data.bones.get(g.name), arm.data.bones.get(g.name)
+        if a is None or b is None or not a.use_deform:
+            continue
+        a0, a1 = rig.matrix_world @ a.head_local, rig.matrix_world @ a.tail_local
+        b0, b1 = arm.matrix_world @ b.head_local, arm.matrix_world @ b.tail_local
+        if min((a1 - a0).length, (b1 - b0).length) < 1e-6:
+            continue
+        maps[g.index] = (a0, b0, (a1 - a0).rotation_difference(b1 - b0), (b1 - b0).length / (a1 - a0).length)
+    out = []
+    for v, p in zip(src.data.vertices, pts):
+        rows = [(maps[g.group], g.weight) for g in v.groups if g.group in maps and g.weight > 0.0]
+        if not rows:
+            return None
+        total = sum(w for _m, w in rows)
+        out.append(sum(((b0 + (q @ (p - a0)) * k) * (w / total) for (a0, b0, q, k), w in rows), Vector()))
+    return out
+
+
+def _follow_onto(me, pts, body):
+    """(points, share on the skin): the mesh `me`, standing at pts, laid onto body as ONE motion that gets finer, or None.
+
+    A wrap sends each vertex to the NEAREST skin, so the underside of an arm went to the ribs and the garment over it tore
+    (FOUND 2026-12-28, an adult's sweater on a child of another mesh). Here a vertex only takes skin that faces its way,
+    and moves by its neighbourhood's mean move, over ever fewer neighbours; one that finds none goes with its neighbours."""
+    import numpy as np   # noqa: PLC0415
+    from mathutils.bvhtree import BVHTree   # noqa: PLC0415
+    tb = evaluated_world(body, evaluated=True)
+    try:
+        tree = BVHTree.FromBMesh(tb)
+    finally:
+        tb.free()
+    n = len(pts)
+    ends = np.empty(2 * len(me.edges), dtype=np.int64)
+    me.edges.foreach_get("vertices", ends)
+    a, b = ends[0::2], ends[1::2]
+
+    def around(x):
+        """x summed with its neighbours' x, one row per vertex."""
+        return np.stack([x[:, k] + np.bincount(a, x[b, k], n) + np.bincount(b, x[a, k], n) for k in range(x.shape[1])], axis=1)
+    at = np.array([tuple(p) for p in pts], dtype=np.float64)
+    found = np.zeros(n, dtype=bool)
+    for reach in _FOLLOW_REACH:
+        me.vertices.foreach_set("co", at.astype(np.float32).ravel())
+        me.update()
+        row = np.zeros((n, 4))
+        for i, v in enumerate(me.vertices):
+            co, no, _f, _d = tree.find_nearest(v.co)
+            if co is not None and v.normal.dot(no) > _FOLLOW_FACING:
+                row[i, :3] = tuple(co - v.co)
+                row[i, 3] = 1.0
+        found = row[:, 3] > 0.0
+        if found.sum() < 0.3 * n:            # inside out, or somewhere else altogether
+            return None
+        hit = row.copy()
+        for _k in range(reach):
+            row = around(row)
+            row /= max(1.0, float(row[:, 3].max()))
+        move = row[:, :3] / np.maximum(row[:, 3:4], 1e-12)
+        if reach == 0:
+            move = np.where(found[:, None], hit[:, :3], 0.0)
+        at += move
+    return [Vector(p) for p in at.tolist()], float(found.mean())
+
+
+# neighbour rings the move is averaged over, pass by pass; 0 lays what faces the skin onto it. FACING is a cosine.
+_FOLLOW_REACH = (60, 60, 30, 30, 15, 15, 8, 8, 4, 4, 2, 2, 1, 1, 0)
+_FOLLOW_FACING = 0.5
+
+
+def _same_faces(a, b):
+    """Two meshes are one vertex for vertex when every face of one joins the same numbers in the other; equal counts say nothing (the
+    same figure subdivided on two PCs had them, numbered differently, and the garment came out as shreds, 2026-12-28)."""
+    return (len(a.vertices) == len(b.vertices) and len(a.polygons) == len(b.polygons)
+            and {frozenset(p.vertices) for p in a.polygons} == {frozenset(p.vertices) for p in b.polygons})
+
+
 def op_recipe_fit_outfit(params):
     """Fit a bought garment onto a body in one call, check it in test poses, and refuse - naming the pose and the place -
     where skin shows through or a strap leaves the body.
@@ -10262,7 +10715,8 @@ def op_recipe_fit_outfit(params):
     (`output`, default '<garment>_fit'); the garment itself is never written:
       1. shape    DEFORM (default with sourceBody): the copy follows sourceBody's skin onto body's through a Surface
                   Deform binding (transfer_shape_keys), so its ease and folds come along - when the two bodies differ
-                  in topology sourceBody is first wrapped onto body (wrap_to_target); align RIGID | UNIFORM first fits
+                  in topology or numbering sourceBody is first laid onto body as one motion, limb by limb when its armature
+                  and body's share bone names (with landmarks: wrap_to_target); align RIGID | UNIFORM first fits
                   sourceBody onto body (fit_mesh) and carries the garment. WRAP (no sourceBody): the copy itself is
                   wrapped onto body at `ease` (a skin-tight piece; a loose garment wants a sourceBody).
       2. clearance push_out_of, garment side, to `clearance` (default 0.004 m) smoothed `smooth` (8) rings, at rest.
@@ -10358,7 +10812,7 @@ def op_recipe_fit_outfit(params):
         raise MifOpError("smooth is 0-50, passes 1-20 and tolerance 0 or more, got %r, %r, %r. %s"
                          % (smooth, passes, tolerance, tail))
     landmarks = params.get("landmarks")
-    if landmarks is not None and method != "WRAP" and (src is None or len(src.data.vertices) == len(body.data.vertices)):
+    if landmarks is not None and method != "WRAP" and (src is None or _same_faces(src.data, body.data)):
         raise MifOpError("landmarks guide wrap_to_target, which runs for method WRAP or a sourceBody whose topology "
                          "differs from body's. %s" % tail)
     straps = params.get("straps")
@@ -10470,9 +10924,12 @@ def op_recipe_fit_outfit(params):
                                             ", ".join(m.name for m in copy.modifiers) or "none", tail))
         steps.append({"step": "copy", "detail": "'%s' copied to '%s'; the garment is not written" % (gar.name, copy.name)})
 
+        unaligned = ""
         # ---- 1. shape -------------------------------------------------------------------------------------------
         if method == "DEFORM":
             sbm = evaluated_world(src, True)
+            stood = [v.co.copy() for v in sbm.verts]
+            src_faces = {frozenset(v.index for v in f.verts) for f in sbm.faces}
             # TRIANGLES, so no face is concave: Surface Deform refuses to bind to a concave polygon, and a body made
             # heavier along its normals has them - a heavy sourceBody never bound (2026-11-07). Triangulating adds
             # no vertex, so the key below still matches the body vertex for vertex.
@@ -10494,25 +10951,51 @@ def op_recipe_fit_outfit(params):
                     align, fit["before"]["rms"], fit["after"]["rms"])})
             bbm = evaluated_world(body, True)
             try:
-                same = len(bbm.verts) == len(tmp_me.vertices)
+                same = (len(bbm.verts) == len(tmp_me.vertices)
+                        and {frozenset(v.index for v in f.verts) for f in bbm.faces} == src_faces)
                 target_co = [v.co.copy() for v in bbm.verts] if same else None
             finally:
                 bbm.free()
             how = "the same topology, vertex for vertex"
             if not same:
+                def tall(pts):
+                    zs = [p[2] for p in pts]
+                    return max(zs) - min(zs)
+                a, b = tall([v.co for v in tmp_me.vertices]), tall([body.matrix_world @ v.co for v in body.data.vertices])
+                if not align and abs(a - b) > 0.05 * max(a, b):
+                    # the wrap goes to the NEAREST skin: an adult's sweater went over a child's head (2026-12-28)
+                    unaligned = ("sourceBody stands %.2f m tall and body %.2f m, and a wrap follows the nearest skin: pass align "
+                                 "UNIFORM first. " % (a, b))
                 wrap_me = tmp_me.copy()
                 wrap = bpy.data.objects.new("MifFitWrap", wrap_me)
                 bpy.context.scene.collection.objects.link(wrap)
                 temps.append(wrap)
                 bpy.context.view_layer.update()
                 wp = {"object": wrap.name, "target": body.name, "smoothIterations": 3}
+                by = None
                 if landmarks is not None:
                     wp["landmarks"] = landmarks
-                w = op_wrap_to_target(wp)
+                else:
+                    by = _carry_by_bones(stood, src, arm)
+                    laid = _follow_onto(wrap_me, by or [v.co.copy() for v in tmp_me.vertices], body)
+                    if laid is None:
+                        by = None
+                    for v, p in zip(wrap_me.vertices, laid[0] if laid else [v.co.copy() for v in tmp_me.vertices]):
+                        v.co = p
+                    wrap_me.update()
+                    if laid is not None:
+                        wp = None
+                        if by:
+                            unaligned = ""       # the bones already brought it to body's height
+                if wp is None:
+                    laid_how = "laid onto body as one motion%s, %.0f %% of it on skin that faces the same way" % (
+                        " after its bones" if by else "", 100 * laid[1])
+                else:
+                    w = op_wrap_to_target(wp)
+                    laid_how = "wrapped onto body first, %s m off it at most" % w["after"]["maxDistance"]
                 target_co = [v.co.copy() for v in wrap_me.vertices]
-                how = ("a different topology (%d and %d vertices): sourceBody wrapped onto body first, %s m off it at "
-                       "most" % (len(tmp_me.vertices), len(body.data.vertices),
-                                 (w.get("after") or {}).get("max", w.get("after"))))
+                how = "a different topology (%d and %d vertices, or numbered differently): sourceBody %s" % (
+                    len(tmp_me.vertices), len(body.data.vertices), laid_how)
             tmp.shape_key_add(name="Basis", from_mix=False)
             kb = tmp.shape_key_add(name="MifFit", from_mix=False)
             for i, co in enumerate(target_co):
@@ -10526,8 +11009,8 @@ def op_recipe_fit_outfit(params):
             copy.data.vertices.foreach_set("co", flat)
             copy.data.update()
             steps.append({"step": "shape", "method": "DEFORM",
-                          "detail": "followed '%s' onto '%s' by Surface Deform (%s); the garment moved %s m at most"
-                                    % (src.name, body.name, how, r["keys"][0]["targetMaxDisplacement"])})
+                          "detail": ("followed '%s' onto '%s' by Surface Deform (%s); the garment moved %s m at most. %s"
+                                     % (src.name, body.name, how, r["keys"][0]["targetMaxDisplacement"], unaligned)).rstrip(". ")})
         else:
             wp = {"object": copy.name, "target": body.name, "offset": ease, "smoothIterations": 3}
             if landmarks is not None:
@@ -10768,12 +11251,12 @@ def op_recipe_fit_outfit(params):
                     parts.append("in pose '%s' (frame %d) the strap leaves the body at %s - %d strap vertices more than "
                                  "%g m off it, %s m at most" % (name, f, pl, r["off"], strap_gap, r["maxGap"]))
             refused = MifOpError(
-                "the fit does not hold: %s. %s Raise maxPush or passes for skin under the surface, loosen the "
+                "the fit does not hold: %s. %s %sRaise maxPush or passes for skin under the surface, loosen the "
                 "garment's ease (or fit from its own sourceBody) for an opening, and weight a strap to the bone it "
                 "rides on. Within tolerance %d vertices per pose, patches of %d or more."
                 % ("; ".join(parts), ("The fitted copy '%s' is kept to look at (keepOnRefusal)." % copy.name)
                                     if keep_bad else "The fitted copy was deleted; NOTHING was left behind.",
-                   tolerance, min_patch))
+                   unaligned, tolerance, min_patch))
             refused.payload = {"perPose": per_pose, "straps": strap_rows, "steps": steps,
                                "kept": copy.name if keep_bad else None}
             raise refused

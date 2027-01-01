@@ -67,7 +67,7 @@ NOT_JOURNALED = {
 }
 # Typed listener ops that are not editor writes at all (a PNG on disk; a game client started or stopped).
 NOT_EDITOR_WRITES = {"capture", "session_start", "session_end", "session_join", "session_status", "ping", "log",
-                     "describe_toolsets", "catalog_reload"}
+                     "describe_toolsets", "catalog_reload", "python_api"}
 ROUTE_WHY = {
     "target": "%s changes the object it names, and UEFN answers no before value of it that a write takes back (the "
               "listener reads that something changed, not a value to replay)",

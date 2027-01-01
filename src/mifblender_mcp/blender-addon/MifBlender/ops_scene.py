@@ -6,6 +6,7 @@ import fnmatch
 import io
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -14,6 +15,7 @@ from contextlib import redirect_stdout, redirect_stderr
 
 import bpy
 
+from . import mesh_check
 from .ops_common import (remove_objects, MifOpError, UU_PER_BU, VIS_FLAGS, assign_id_name, children_by_parent,
                          exclude_rows, finite_float,
                          finite_floats, finite_int, get_object, jsonable,
@@ -137,12 +139,11 @@ def op_request_status(params):
 
     The request id store is reqids.py. A request_status frame is answered on the socket thread before it would reach
     this entry (server._handle_client), so it is read while the main thread is still inside the call it asks about;
-    this entry is what describe_op, ping's op list and a batch reach. Changes nothing and records nothing.
+    this entry is what describe_op, ping's op list and a batch reach. Changes nothing and records nothing, but cancel:true
+    stops the run_python script the id names while it runs (reqids.cancel_script; cancelled, cancelNote).
     """
-    reject_unknown(params, {"requestId", "includeResult"}, "request_status",
-                   {"id": "spell it requestId", "rid": "spell it requestId"})
     from . import reqids
-    return reqids.status_for(params.get("requestId"), take_bool(params, "includeResult", default=False))
+    return reqids.answer_status(params)
 
 
 def op_call_log(params):
@@ -1419,7 +1420,8 @@ def op_run_python(params):
             code = handle.read()
     if not isinstance(code, str):
         raise MifOpError("'code' must be a string")
-    teardown = _host_teardown(code)
+    program, reset_note = _without_factory_reset(code)
+    teardown = _host_teardown(program)
     if teardown:
         raise MifOpError("run_python refused, and NOTHING was run: the code calls %s, %s" % (teardown, _TEARDOWN_WHY))
 
@@ -1429,8 +1431,13 @@ def op_run_python(params):
         raise MifOpError("timeoutSeconds is how long the script may run before it is stopped, 0 (no limit) to 86400, "
                          "got %r. NOTHING was run." % (limit,))
     namespace = _new_run_python_namespace() if fresh else _run_python_namespace()
+    if len(code) >= _SCRIPT_KEPT_FROM and not _RERUN_CALL.search(code):
+        _keep_script(code)
+    _LAST_SCRIPT["ns"] = namespace
+    _show_source(_SCRIPT_FILE, code)
     namespace["result"] = None          # a result is this call's alone; every other name carries over
     carried = [] if fresh else _names_from_earlier_calls(code, namespace)
+    own = None if fresh else _OwnNames(program, namespace)
 
     out_buf, err_buf = io.StringIO(), io.StringIO()
     images_before = _image_marks()
@@ -1440,9 +1447,14 @@ def op_run_python(params):
     # to its end whatever the caller's read does; what it starts is the script's to own. Put back after.
     from . import ops_common as _oc                         # noqa: PLC0415
     outer_deadline, _oc.CALL_DEADLINE[0] = _oc.CALL_DEADLINE[0], None
+    from .ops_look import RenderWatch                       # noqa: PLC0415
+    watch = RenderWatch()
+    from .bakewatch import BakeWatch                        # noqa: PLC0415
+    bakes = BakeWatch()
+    del _SCRIPT_LOOKS[:]
     dog = _Watchdog(float(limit))
     try:
-        before_meshes = _mesh_signature()
+        before_meshes = mesh_check.script_marks()
     except Exception:  # noqa: BLE001 - no readback rather than no run
         before_meshes = None
     try:
@@ -1450,13 +1462,17 @@ def op_run_python(params):
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
                 dog.arm()
                 try:
-                    program = compile(code, "<mifblender:run_python>", "exec")
-                    with _NestedCodeGuard():
+                    program = compile(program, "<mifblender:run_python>", "exec")
+                    with _NestedCodeGuard(), watch, bakes:
                         exec(program, namespace)  # noqa: S102
                 finally:
                     dog.disarm()
         except RunPythonTimeout:
             dog.disarm()
+            if dog.cancelled:
+                return {"ok": False, "cancelled": True, "error": "the script was stopped on request (request_status cancel) after %.0f s. "
+                        "Whatever it had changed before that stays changed - check the scene." % (time.monotonic() - dog.since),
+                        "stdout": out_buf.getvalue(), "stderr": err_buf.getvalue(), "namespace": "fresh" if fresh else "shared"}
             return {
                 "ok": False, "timedOut": True, "timeoutSeconds": limit,
                 "error": "run_python stopped the script after %.0f s (timeoutSeconds; 0 is no limit). Whatever it had "
@@ -1476,10 +1492,14 @@ def op_run_python(params):
             "namespace": "fresh" if fresh else "shared",
             "namesFromEarlierCalls": carried or None,
             "warning": _carried_warning(carried),
+            **({"kept": "this script is kept: send only the change, rerun(('old text', 'new text')), and it runs again with it"}
+               if len(code) >= _SCRIPT_KEPT_FROM or "rerun(" in code and _LAST_SCRIPT["code"] else {}),
             **_black_image_report(images_before),
         }
     finally:
         _oc.CALL_DEADLINE[0] = outer_deadline
+        if own is not None:
+            own.settle()
 
     response = {
         "stdout": out_buf.getvalue(),
@@ -1490,97 +1510,16 @@ def op_run_python(params):
         "warning": _carried_warning(carried),
     }
     response.update(_black_image_report(images_before))
+    if reset_note:
+        response["ranInstead"] = reset_note
+    response.update(watch.report())
+    response.update(bakes.report())
+    if _SCRIPT_LOOKS:
+        response["look"] = dict(_SCRIPT_LOOKS[-1], pictures=[p for g in _SCRIPT_LOOKS for p in g.get("pictures", [])][-4:])
     if take_bool(params, "returnLocals", default=False):
         response["names"] = sorted(k for k in namespace if not k.startswith("__") and k not in _RUN_PYTHON_GIVEN)
-    built = _meshes_changed_readback(before_meshes)
-    if built:
-        response["meshesChanged"] = built
+    response.update(mesh_check.script_report(before_meshes))
     return response
-
-
-# WHAT THE CODE LEFT IN EACH MESH IT BUILT, READ BACK (2026-12-09). A cold Haiku worker built a minigun in run_python
-# under a rule that the ammo chute be one piece; the chute came out in two and nothing it read said so, because a typed
-# tool reads its result back and run_python does not. Each mesh object this call created or changed (its vertex or face
-# count, or its mesh datablock, differs from before) now comes back with its loose parts and its edges that do not have
-# exactly two faces. Facts only, and only for what changed: an unchanged scene adds nothing to the reply.
-_READBACK_MAX_OBJECTS = 24
-_READBACK_MAX_VERTS = 200000
-# A BUDGET OVER THE WHOLE READ-BACK, NOT ONLY PER MESH (2026-12-11, audit A-03): 24 meshes under the per-mesh cap could
-# still walk 4.8M vertices in Python after the caller's code had finished. Past either the total vertex budget or the
-# time cap, the meshes left are named with "not counted" and the reason, never silently dropped.
-_READBACK_TOTAL_VERTS = 400000
-_READBACK_SECONDS = 1.0
-
-
-def _mesh_signature():
-    sig = {}
-    for o in bpy.data.objects:
-        if o.type == "MESH" and o.data is not None:
-            sig[o.name] = (o.data.name, len(o.data.vertices), len(o.data.polygons))
-    return sig
-
-
-def _mesh_parts_and_open_edges(me):
-    nv, ne = len(me.vertices), len(me.edges)
-    if nv > _READBACK_MAX_VERTS:
-        return {"faces": len(me.polygons), "parts": None, "note": "over %d vertices, not counted" % _READBACK_MAX_VERTS}
-    ev = [0] * (2 * ne)
-    me.edges.foreach_get("vertices", ev)
-    parent = list(range(nv))
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-    used = set()
-    for k in range(ne):
-        a, b = ev[2 * k], ev[2 * k + 1]
-        used.add(a)
-        used.add(b)
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[ra] = rb
-    faces_per_edge = [0] * ne
-    loop_edges = [0] * len(me.loops)
-    me.loops.foreach_get("edge_index", loop_edges)
-    for e in loop_edges:
-        faces_per_edge[e] += 1
-    return {"faces": len(me.polygons), "parts": len({find(i) for i in used}),
-            "edgesNotOnTwoFaces": sum(1 for c in faces_per_edge if c != 2)}
-
-
-def _meshes_changed_readback(before):
-    if before is None:
-        return None
-    after = _mesh_signature()
-    changed = [n for n, s in after.items() if before.get(n) != s]
-    if not changed:
-        return None
-    out = {}
-    t0 = time.perf_counter()
-    walked = 0
-    for n in changed[:_READBACK_MAX_OBJECTS]:
-        try:
-            me = bpy.data.objects[n].data
-            nv = len(me.vertices)
-            if walked + nv > _READBACK_TOTAL_VERTS and nv <= _READBACK_MAX_VERTS:
-                out[n] = {"faces": len(me.polygons), "parts": None,
-                          "note": "not counted: the read-back's %d-vertex budget for one call is spent"
-                                  % _READBACK_TOTAL_VERTS}
-                continue
-            if time.perf_counter() - t0 > _READBACK_SECONDS:
-                out[n] = {"faces": len(me.polygons), "parts": None,
-                          "note": "not counted: the read-back's %.1f s cap for one call is spent" % _READBACK_SECONDS}
-                continue
-            out[n] = _mesh_parts_and_open_edges(me)
-            if out[n].get("parts") is not None:
-                walked += nv
-        except Exception as exc:  # noqa: BLE001 - a readback never fails the call that ran
-            out[n] = {"error": str(exc)[:200]}
-    if len(changed) > _READBACK_MAX_OBJECTS:
-        out["_more"] = len(changed) - _READBACK_MAX_OBJECTS
-    return out
 
 
 # A SCRIPT THAT BAKED A BLACK IMAGE IS TOLD SO (1.5.6, spec L13620). FOUND 2026-12-08: a run baked its maps with its own
@@ -1694,30 +1633,49 @@ class _Watchdog:
         self.done = threading.Event()
         self.armed = False
         self.fired = False
+        self.cancelled = False
+        self.thread = None
+        self.since = time.monotonic()
 
     def arm(self):
+        import threading
+        from . import reqids                                # noqa: PLC0415
+        self.armed, self.since = True, time.monotonic()
+        self.outer, reqids.SCRIPT_STOP[0] = reqids.SCRIPT_STOP[0], self.cancel
         if self.seconds <= 0:
             return
-        import threading
-        self.armed = True
-        threading.Thread(target=self._run, name="MifBlenderRunPythonWatchdog", daemon=True).start()
+        self.thread = threading.Thread(target=self._run, name="MifBlenderRunPythonWatchdog", daemon=True)
+        self.thread.start()
 
     def _run(self):
-        if self.done.wait(self.seconds):
-            return
+        if not self.done.wait(self.seconds):
+            self._raise()
+
+    def _raise(self, cancelled=False):
         import ctypes
         with self.lock:
-            if self.armed:
-                self.fired = True
-                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.tid), ctypes.py_object(RunPythonTimeout))
+            if not self.armed or self.fired:
+                return False
+            self.fired, self.cancelled = True, cancelled
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.tid), ctypes.py_object(RunPythonTimeout))
+            return True
+
+    def cancel(self):
+        """Called from the socket thread: the script stops at its next bytecode. False when it has just ended."""
+        return self._raise(cancelled=True) or self.cancelled
 
     def disarm(self):
+        from . import reqids                                # noqa: PLC0415
+        if reqids.SCRIPT_STOP[0] == self.cancel:
+            reqids.SCRIPT_STOP[0] = self.outer
         with self.lock:
             was, self.armed = self.armed, False
             self.done.set()
             if was and self.fired:
                 import ctypes
                 ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.tid), None)
+        if self.thread is not None:
+            self.thread.join(0.5)               # gone before the call's next operator (childproc.HOLD_THREADS)
 
 
 # CALLS THAT STOP THE ADD-ON RUNNING THEM. Benchmark round ten (X2, 2026-10-01): an agent began with
@@ -1792,12 +1750,106 @@ class _NestedCodeGuard:
         return False
 
 
-def _host_teardown(code):
-    """The call in `code` that would stop MifBlender, as 'bpy.ops.wm.<name>' - or None. Code that does not parse is
-    left for exec to report."""
+# A BUILD SCRIPT STARTS WITH A FACTORY RESET (2026-12-27): it is the first line people and models write, the whole script
+# was refused for it, and sent again in full with that one line changed. A plain call means "the factory start scene,
+# or an empty one", which read_homefile(use_factory_startup=True) loads with every add-on left on, so that is what runs,
+# and the reply says so. Any other spelling (getattr, a string that is executed, read_factory_userpref) stays refused.
+_RESET_NOTE = ("bpy.ops.wm.read_factory_settings(...) ran as bpy.ops.wm.read_homefile(..., use_factory_startup=True): the "
+               "same start scene, with MifBlender and the other add-ons left on.")
+
+
+def _without_factory_reset(code):
+    """(tree, note) with the plain read_factory_settings calls turned into read_homefile, or (code, None)."""
     import ast
+    if "read_factory_settings" not in code:
+        return code, None
     try:
         tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return code, None
+    found = False
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "read_factory_settings"):
+            continue
+        node.func.attr, found = "read_homefile", True
+        if not any(k.arg in (None, "use_factory_startup") for k in node.keywords):
+            given = ast.keyword(arg="use_factory_startup", value=ast.Constant(value=True))
+            node.keywords.append(ast.fix_missing_locations(ast.copy_location(given, node)))
+    return (tree, _RESET_NOTE) if found else (code, None)
+
+
+class _OwnNames:
+    """What a script that loads a file itself leaves for the next call: the names IT made, as far as they still hold.
+    A load clears the shared namespace, which also took the helpers and values the loading script defined, and the next
+    call failed on them. Kept: what the script bound after the load, and functions, classes, modules and plain values
+    from before it. Dropped: earlier calls' names, and anything from before the load that may point at the old file."""
+
+    def __init__(self, program, namespace):
+        import ast
+        self.namespace, self.at_load = namespace, None
+        self.start = dict(namespace)
+        self.bound = set()
+        try:
+            tree = ast.parse(program) if isinstance(program, str) else program
+        except (SyntaxError, ValueError):
+            return
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                self.bound.add(n.id)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                self.bound.add(n.name)
+            elif isinstance(n, ast.alias):
+                self.bound.add((n.asname or n.name).split(".")[0])
+        _RUNNING_NAMES.append(self)
+
+    def loaded(self):
+        self.at_load = dict(self.namespace)
+
+    def settle(self):
+        global _RUN_PYTHON_NS
+        if self in _RUNNING_NAMES:
+            _RUNNING_NAMES.remove(self)
+        if self.at_load is None:
+            return
+        for name in [k for k in self.namespace if not k.startswith("__") and k not in _RUN_PYTHON_GIVEN + ("result",)]:
+            value = self.namespace[name]
+            mine = name in self.bound or name not in self.start
+            after = name not in self.at_load or self.at_load[name] is not value
+            if not (mine and (after or _holds_after_load(value))):
+                del self.namespace[name]
+        _RUN_PYTHON_NS = self.namespace       # the same dict: the functions kept read their globals from it
+
+
+_RUNNING_NAMES = []
+
+
+def _holds_after_load(value, depth=0):
+    """True for a value that cannot point into the file that was closed."""
+    import types
+    # by its type first: isinstance on a removed scene or object asks it for __class__, and Blender 3.6 answers that
+    # with a ReferenceError (4.2 and later do not), which lost every name the script had made
+    if issubclass(type(value), bpy.types.bpy_struct):
+        return False
+    if value is None or isinstance(value, (str, bytes, int, float, complex, type, types.ModuleType, types.FunctionType,
+                                           types.BuiltinFunctionType)):
+        return True
+    if depth > 4:
+        return False
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return len(value) <= 10000 and all(_holds_after_load(v, depth + 1) for v in value)
+    if isinstance(value, dict):
+        return len(value) <= 10000 and all(_holds_after_load(k, depth + 1) and _holds_after_load(v, depth + 1)
+                                           for k, v in value.items())
+    return type(value).__name__ in ("Vector", "Matrix", "Euler", "Quaternion", "Color") and value.is_wrapped is False
+
+
+def _host_teardown(code):
+    """The call in `code` (text or its parsed tree) that would stop MifBlender, as 'bpy.ops.wm.<name>' - or None. Code
+    that does not parse is left for exec to report."""
+    import ast
+    try:
+        tree = ast.parse(code) if isinstance(code, str) else code
     except (SyntaxError, ValueError):
         return None
     # the add-on's own module name, whether it is installed as 'MifBlender' or as an extension 'bl_ext.<repo>.<name>'
@@ -1829,12 +1881,191 @@ def _host_teardown(code):
 # objects are not the ones an old name would point at; `result` is reset on every call. mathutils' Vector, Matrix,
 # Euler, Quaternion and Color are given alongside bpy, bmesh, math and mathutils.
 _RUN_PYTHON_NS = None
-_RUN_PYTHON_GIVEN = ("bpy", "bmesh", "mathutils", "math", "Vector", "Matrix", "Euler", "Quaternion", "Color")
+_RUN_PYTHON_GIVEN = ("bpy", "bmesh", "mathutils", "math", "Vector", "Matrix", "Euler", "Quaternion", "Color", "mif",
+                     "rerun", "texels", "build_parts", "photo", "label")
+
+# EVERY OP IS A CALL IN THE SCRIPT (2026-12-27). Twenty measured builds shaped and finished in one long script and wrote their
+# own UV packing, baking, checks and export into it, because a tool was a further round trip each. mif('uv_pack', object='X')
+# runs the op where the script stands and gives its reply, so shaping in Python and finishing with a checked op is one call.
+# THE LAST LONG SCRIPT IS KEPT, AND TAKES A CHANGE (2026-12-27). A measured build's 18,000 characters failed on line 195; the
+# next call searched Blender's memory for that text so as not to send it again, and five of eleven builds kept their script as a
+# string or a file from the start for the same reason. rerun(('old', 'new'), ...) runs it again with the change.
+_SCRIPT_KEPT_FROM = 1200
+# IT OUTLIVES A CRASH (2026-12-27): in one of twelve builds Blender itself went down in the first long script, the kept text
+# with it, and 19,000 characters were sent again. The text is written before it runs, one file for each port, so the Blender that
+# answers there next reads it back; a day later it is somebody's old work and is left alone.
+# A LONG rerun CALL IS NOT A SCRIPT, AND MORE THAN ONE SCRIPT IS KEPT (2026-12-27). Seven of nine measured builds met a refusal here:
+# a call of more than 1,200 characters was kept over the script it wanted to change, before it ran, so each text stood in it once more,
+# in quotes; and a later script for a check or an export had pushed out the one the change was for.
+_LAST_SCRIPT = {"code": None, "ns": None, "older": []}
+_SCRIPTS_KEPT = 6
+_RERUN_CALL = re.compile(r"(?m)^[ \t]*(?:\w+[ \t]*=[ \t]*)?rerun\(")
+_KEPT_HOURS = 24.0
+_SCRIPT_FILE, _RERUN_FILE = "<mifblender:run_python>", "<mifblender:rerun>"
+
+
+def _show_source(filename, code):
+    """Tracebacks then print the script's own line beside its number."""
+    import linecache
+    linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
+
+
+def _kept_file():
+    """Where this Blender's last long script lies: by the port it answers on, or None when it serves none."""
+    import tempfile                                          # noqa: PLC0415
+    pkg = sys.modules.get(__name__.rpartition(".")[0])
+    port = getattr(getattr(pkg, "_server", None), "port", None)
+    return os.path.join(tempfile.gettempdir(), "MifBridge", "kept_script", "%d.py" % port) if isinstance(port, int) else None
+
+
+def _keep_script(code, instead_of=None):
+    """Kept in memory and on disk, `instead_of` the script it was made from. A disk that will not take it costs the script nothing."""
+    kept = [c for c in [_LAST_SCRIPT["code"]] + _LAST_SCRIPT["older"] if c and c not in (code, instead_of)]
+    _LAST_SCRIPT["older"] = kept[:_SCRIPTS_KEPT - 1]
+    _LAST_SCRIPT["code"] = code
+    try:
+        path = _kept_file()
+        if path:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8", errors="surrogatepass", newline="") as fh:
+                fh.write(code)
+            os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def _script_from_before():
+    """The script the Blender before this one kept on the same port, when that was today; it is said in the output."""
+    try:
+        path = _kept_file()
+        if not path or time.time() - os.path.getmtime(path) > _KEPT_HOURS * 3600.0:
+            return None
+        with open(path, encoding="utf-8", errors="surrogatepass", newline="") as fh:
+            code = fh.read()
+        print("rerun: this Blender was started since; the script is the one kept at %s"
+              % time.strftime("%H:%M", time.localtime(os.path.getmtime(path))))
+        return code
+    except (OSError, UnicodeError):
+        return None
+
+
+def _changed(code, changes):
+    """(the script with every change made, [what is wrong with a change])."""
+    import difflib                                           # noqa: PLC0415
+    wrong = []
+    for c in changes:
+        n = code.count(c[0])
+        if n == 1 or n and len(c) == 3:
+            code = code.replace(c[0], c[1])
+        elif n:
+            at, lines = -1, []
+            for _ in range(min(n, 4)):
+                at = code.index(c[0], at + 1)
+                lines.append(str(code.count("\n", 0, at) + 1))
+            wrong.append("%.80r is %d times in the kept script, on lines %s. Give more of the line, or ('old', 'new', 'all')." % (
+                c[0], n, ", ".join(lines)))
+        else:
+            first = max(c[0].split("\n"), key=len).strip()
+            rows = {r.strip(): i for i, r in enumerate(code.split("\n"), 1) if r.strip() and len(r) < 400}
+            near = difflib.get_close_matches(first[:400], list(rows)[:3000], 1, 0.6)
+            wrong.append("%.80r is not in the kept script. %s" % (c[0], "Its nearest line is %d: %.160s" % (rows[near[0]], near[0]) if near
+                                                                 else "Give the text as it was sent."))
+    return code, wrong
+
+
+def _rerun(*changes):
+    """rerun(('old', 'new'), ...) in run_python: the last long script again, with these texts changed; rerun() as it was."""
+    code = _LAST_SCRIPT["code"] or _script_from_before()
+    if code is None:
+        raise MifOpError("rerun: no script of %d characters or more has run in this session." % _SCRIPT_KEPT_FROM)
+    if len(changes) == 2 and all(isinstance(c, str) for c in changes):
+        changes = (changes,)
+    for c in changes:
+        if not isinstance(c, (list, tuple)) or len(c) not in (2, 3) or not all(isinstance(t, str) for t in c) or not c[0] or (
+                len(c) == 3 and c[2] != "all"):
+            raise MifOpError("rerun takes pairs of texts, ('old', 'new'), or ('old', 'new', 'all') to change every place; got %.80r. "
+                             "NOTHING was run again." % (c,))
+    faults = best = None
+    for back, script in enumerate([code] + _LAST_SCRIPT["older"]):
+        changed, wrong = _changed(script, changes)
+        if not wrong:
+            if back:
+                print("rerun: the last long script has not all of these texts; this is the one %d before it, %d characters, which "
+                      "begins %.60r" % (back, len(script), script.strip().split("\n")[0]))
+            source, code = script, changed
+            break
+        # the script nearest to it speaks: the fewest faults, and a text there twice before one that is missing
+        nearest = (len(wrong), sum("is not in" in w for w in wrong))
+        if faults is None or nearest < best:
+            faults, best = wrong, nearest
+    else:
+        raise MifOpError("rerun: %s NOTHING was run again." % " ".join(faults[:6]))
+    program, _note = _without_factory_reset(code)
+    teardown = _host_teardown(program)
+    if teardown:
+        raise MifOpError("rerun: the script calls %s, %s" % (teardown, _TEARDOWN_WHY))
+    _keep_script(code, source)
+    _show_source(_RERUN_FILE, code)
+    exec(compile(program, _RERUN_FILE, "exec"), _LAST_SCRIPT["ns"])  # noqa: S102
+
+
+_NOT_IN_SCRIPT = {"run_python": "it is the script itself", "batch": "call the ops one by one", "undo": "the script is one undo step",
+                  "redo": "the script is one undo step", "undo_history": "the script is one undo step"}
+_SCRIPT_LOOKS = []
+
+
+def _script_op(op, **params):
+    """mif(op, **parameters) in run_python: the op's reply as a dict; a refusal is an exception with the op's own words."""
+    from . import server                                    # noqa: PLC0415
+    name = str(op)[3:] if str(op).startswith("bl_") else str(op)
+    table = server._op_table()
+    if name in _NOT_IN_SCRIPT:
+        raise MifOpError("mif(%r) does not run inside a script: %s." % (op, _NOT_IN_SCRIPT[name]))
+    if name not in table:
+        near = server._closest_ops(name, table)
+        raise MifOpError("mif: there is no op %r.%s" % (op, " Closest: %s." % ", ".join(near) if near else ""))
+    # the tools' spelling (uv_layer) and the add-on's (uvLayer) are both understood
+    keys = {k: k.split("_")[0] + "".join(w[:1].upper() + w[1:] for w in k.split("_")[1:]) for k in params}
+    try:
+        out = table[name]({keys[k]: v for k, v in params.items() if v is not None})
+    except MifOpError as exc:
+        raise MifOpError("mif(%r): %s" % (op, exc)) from None
+    out = jsonable(out)
+    if name == "look" and isinstance(out, dict):
+        _SCRIPT_LOOKS.append(out)
+    return out
+
+
+def _texels(objects, size=2048, uv=None):
+    """texels(object, name or list, size=2048, uv=None): each texel's place on the mesh as arrays, and .finish(...) for the maps."""
+    from .texels import texels                             # noqa: PLC0415
+    return texels(objects, size, uv)
+
+
+def _build_parts(name, rows, sharp=35.0, pack=True):
+    """build_parts(name, [dict(kind='turned' | 'swept' | 'box' | 'loft', ...)], sharp=35, pack=True): one closed, unwrapped mesh."""
+    from .partsbuild import build_parts                    # noqa: PLC0415
+    return build_parts(name, rows, sharp, pack)
+
+
+def _photo(file, **options):
+    """photo(file, size=(1280, 960), seconds=20, view='corner', objects=None, samples=None): the finished picture in one line."""
+    from .photo import photo                               # noqa: PLC0415
+    return photo(file, **options)
+
+
+def _label(width, height, items, size=1024, background=(1.0, 1.0, 1.0)):
+    """label(width, height, [dict(text= | line= | arrow= | circle= | box= | shape=, ...)], size=1024, background=): a printed label
+    as one array [rows, columns, r g b opaque] for texels.sample."""
+    from .labelpaint import label                          # noqa: PLC0415
+    return label(width, height, items, size, background)
 
 
 def _new_run_python_namespace():
     """A clean namespace: the pre-imported modules and nothing an earlier call made."""
-    namespace = {"__name__": "mifblender_run_python", "bpy": bpy, "math": math, "result": None}
+    namespace = {"__name__": "mifblender_run_python", "bpy": bpy, "math": math, "mif": _script_op, "rerun": _rerun,
+                 "texels": _texels, "build_parts": _build_parts, "photo": _photo, "label": _label,
+                 "result": None}
     try:
         import bmesh  # noqa: WPS433 - convenience for callers
         namespace["bmesh"] = bmesh
@@ -2069,6 +2300,8 @@ def _carried_warning(carried):
 def _reset_run_python_namespace(*_args):
     global _RUN_PYTHON_NS
     _RUN_PYTHON_NS = None
+    for names in _RUNNING_NAMES:
+        names.loaded()
 
 
 # ops_undo._install_load_handler's shape, and for its reasons: installed at import, because a harness that imports the

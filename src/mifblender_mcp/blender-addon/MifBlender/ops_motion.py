@@ -185,7 +185,7 @@ def op_motion_paths(params):
 
     object; bones [names] for bone paths (else the object's own). action CALCULATE (default) | UPDATE | CLEAR. type
     RANGE (default) | CURRENT_FRAME; range SCENE (default) | KEYS_ALL | KEYS_SELECTED | MANUAL with frameStart and
-    frameEnd (both, inclusive); frameBefore / frameAfter for CURRENT_FRAME; frameStep (the display step, and the step
+    frameEnd (both, inclusive; MANUAL is the default when they are given); frameBefore / frameAfter for CURRENT_FRAME; frameStep (the display step, and the step
     the reply lists points at); maxPoints (default 1000) thins the listed points evenly across the whole path, first and
     last kept, never cut from the start; bakeLocation HEADS |
     TAILS for bones; display {lineThickness 1-6, lines, color, colorPost (4.2+), useCustomColor}; showFrameNumbers and
@@ -210,7 +210,8 @@ def op_motion_paths(params):
                                                                       ", ".join(b.name for b in obj.pose.bones[:20]),
                                                                       _TAIL))
     ptype = _enum(params, "type", ("RANGE", "CURRENT_FRAME"), "RANGE")
-    prange = _enum(params, "range", ("SCENE", "KEYS_ALL", "KEYS_SELECTED", "MANUAL"), "SCENE")
+    prange = _enum(params, "range", ("SCENE", "KEYS_ALL", "KEYS_SELECTED", "MANUAL"),
+                   "MANUAL" if ptype == "RANGE" and (params.get("frameStart"), params.get("frameEnd")) != (None, None) else "SCENE")   # frames given: they are the range
     bake = _enum(params, "bakeLocation", ("HEADS", "TAILS"), None)
     if bake is not None and bones is None:
         raise MifOpError("bakeLocation is for bone paths (bones); an object's path follows its origin. %s" % _TAIL)

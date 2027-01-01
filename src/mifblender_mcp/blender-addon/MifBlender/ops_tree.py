@@ -2182,6 +2182,8 @@ def op_build_tree(params):
             "check": {"call": "mesh_quality", "args": {"object": obj.name, "gameReady": (
                 {"triangleBudget": budget} if budget_given is not None else True)}},
         }
+        if lod_reply and lod_reply.get("gameReady"):
+            out["gameReady"].update(lod_reply["gameReady"])
         if forest:
             out["gameReady"]["textures"]["alphaMipFiles"] = baked[3]
             out["uvMap"]["leaves"] = "four spray tiles in a 2x2 atlas with inset UVs"

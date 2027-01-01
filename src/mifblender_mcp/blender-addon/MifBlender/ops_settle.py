@@ -334,7 +334,11 @@ def op_rigid_body_settle(params):
 # ------------------------------------------------------------------------------------------------------ cloth_settle
 
 CLOTH_SETTLE_PARAMS = ("object", "name", "maxFrames", "settleSpeed", "settleFrames", "maxSpeed", "maxSeconds",
-                       "result", "shapeKey", "keepCloth", "allowSimulation", "writeAtEnd")
+                       "result", "shapeKey", "keepCloth", "allowSimulation", "writeAtEnd", "strainColor")
+
+# where the strain colors are full blue and full red: past 10 percent a woven cloth no longer stretches, it tears or
+# the cut is wrong. The scale of the picture, not a verdict
+STRAIN_FULL_PCT = 10.0
 
 
 def _local_positions(obj, deps):
@@ -344,6 +348,66 @@ def _local_positions(obj, deps):
         return [v.co.copy() for v in me.vertices]
     finally:
         ev.to_mesh_clear()
+
+
+def _rest_lengths(obj, cloth, np):
+    """(edges, rest) of the cloth: every edge a face uses, with the length its springs want, in world units. A loose edge is a sewing
+    edge, whose job is to shrink to nothing, so it is left out."""
+    me, st = obj.data, cloth.settings
+    n = len(me.vertices)
+    co = np.empty(n * 3, np.float64)
+    source, name = me.vertices, None
+    # the cloth's own Rest Shape Key is what its springs are measured from when it is set
+    if getattr(st, "use_dynamic_mesh", False) is False and getattr(st, "rest_shape_key", None) is not None:
+        source, name = st.rest_shape_key.data, st.rest_shape_key.name
+    source.foreach_get("co", co)
+    m = np.array(obj.matrix_world, np.float64)
+    world = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+    used = {k for p in me.polygons for k in p.edge_keys}
+    edges = np.array(sorted(used), np.int64).reshape(-1, 2)
+    rest = np.linalg.norm(world[edges[:, 0]] - world[edges[:, 1]], axis=1) if len(edges) else np.empty(0)
+    # Shrink Factor scales every spring's length, a negative one lengthens it; painted per vertex it differs over the cloth
+    shrink = float(st.shrink_min) if not st.vertex_group_shrink else 0.0
+    keep = rest > 1e-9
+    return edges[keep], rest[keep] * (1.0 - shrink), shrink, name
+
+
+def _strain(pos, edges, rest, np, places=5):
+    """The reply's strain row and the strain per vertex, in percent: an edge at 110 percent of its rest length is 10."""
+    e = 100.0 * (np.linalg.norm(pos[edges[:, 0]] - pos[edges[:, 1]], axis=1) / rest - 1.0)
+    total, count = np.zeros(len(pos)), np.zeros(len(pos))
+    for k in (0, 1):
+        np.add.at(total, edges[:, k], e)
+        np.add.at(count, edges[:, k], 1.0)
+    per = total / np.maximum(count, 1.0)
+    p = np.percentile(e, (5, 50, 95))
+    row = {"unit": "percent of the length it was cut at; above 0 stretched, below 0 pressed together", "edges": int(len(e)),
+           "p5": round(float(p[0]), 2), "p50": round(float(p[1]), 2), "p95": round(float(p[2]), 2),
+           "stretchedOver5Pct": round(float((e > 5.0).mean()), 4), "worst": []}
+    # the worst PLACES: a vertex near one already named is the same place
+    size = float(np.linalg.norm(pos.max(axis=0) - pos.min(axis=0))) or 1.0
+    named = []
+    for v in np.argsort(-np.abs(per)):
+        if abs(per[v]) < 1.0 or len(named) >= places:
+            break
+        if all(np.linalg.norm(pos[v] - pos[o]) > 0.12 * size for o in named):
+            named.append(int(v))
+            row["worst"].append({"vertex": int(v), "pct": round(float(per[v]), 1), "at": rnd(pos[v].tolist(), 4)})
+    return row, per
+
+
+def _strain_colors(me, name, per, np):
+    """Pressed blue, at rest white, stretched red, one color per vertex."""
+    t = np.clip(per / STRAIN_FULL_PCT, -1.0, 1.0)
+    rgba = np.ones((len(per), 4), np.float32)
+    rgba[:, 1] = 1.0 - np.abs(t)
+    rgba[:, 0] = 1.0 - np.maximum(-t, 0.0)
+    rgba[:, 2] = 1.0 - np.maximum(t, 0.0)
+    attr = me.color_attributes.get(name) or me.color_attributes.new(name, "FLOAT_COLOR", "POINT")
+    attr.data.foreach_set("color", rgba.ravel())
+    me.color_attributes.active_color = attr
+    me.update()
+    return attr.name
 
 
 def op_cloth_settle(params):
@@ -366,11 +430,17 @@ def op_cloth_settle(params):
       allowSimulation (bool) step other live simulations too (refused otherwise)
       writeAtEnd (bool)    default false: a cloth still moving at maxFrames is written as it is at that frame (a
                            pinned settle run for a fixed number of frames); a runaway or non-finite cloth never is
+      strainColor (str)    a name: write the strain as a color per vertex under it - blue pressed together, white as cut,
+                           red stretched, full at 10 percent. capture_views with colorType VERTEX shows it; remove it before an export
+    STRAIN comes with every settled shape: how far each edge is off the length it was cut at, because a stretched
+    garment looks finished. p95 over 5 or a worst place over 10 says the cut is too small there, not that it fits.
+    Sewing edges are left out, the cloth's Rest Shape Key and an even Shrink Factor are counted in.
     The modifiers after the cloth are switched off while it steps and put back; a modifier before it that changes the
     vertex count is refused. Refused, nothing changed: no CLOTH modifier, MESH on a mesh with shape keys (use
     SHAPE_KEY), a shapeKey name the mesh has, other live simulations without allowSimulation.
     Reply: settled, stoppedBecause (settled | maxFrames | maxSeconds | maxSpeed | notFinite), settledFrame,
-    framesStepped, lastSpeed, peakSpeed, verticesWritten, maxMoveM, the world box before and after, written.
+    framesStepped, lastSpeed, peakSpeed, verticesWritten, maxMoveM, the world box before and after, written, strain
+    {p5, p50, p95, stretchedOver5Pct (share of the edges), worst [{vertex, pct, at}]}.
     """
     reject_unknown(params, CLOTH_SETTLE_PARAMS, "cloth_settle")
     tail = _CHANGED
@@ -399,6 +469,14 @@ def op_cloth_settle(params):
     if result == "SHAPE_KEY" and keys is not None and keys.key_blocks.get(key_name) is not None:
         raise MifOpError("'%s' already has a shape key '%s' - give another shapeKey. %s" % (obj.name, key_name, tail))
     keep = take_bool(params, "keepCloth", default=False)
+    color = take(params, "strainColor", kind=str)
+    if color is not None:
+        if not color or len(color) > 63 or color.startswith("."):
+            raise MifOpError("strainColor is a name of 1-63 characters not starting with a dot, not %r. %s" % (color, tail))
+        had = obj.data.attributes.get(color)
+        if had is not None and (had.domain, had.data_type) != ("POINT", "FLOAT_COLOR"):
+            raise MifOpError("'%s' already has '%s', %s on %s, and strainColor writes FLOAT_COLOR on POINT - give another "
+                             "name. %s" % (obj.name, color, had.data_type, had.domain, tail))
     write_end = take_bool(params, "writeAtEnd", default=False)
     allow = take_bool(params, "allowSimulation", default=False)
     pc = cloth.point_cache
@@ -410,6 +488,7 @@ def op_cloth_settle(params):
     import numpy as np                              # after the guards, as step_simulation does
     fps = _fps(sc)
     n_base = len(obj.data.vertices)
+    edges, rest, shrink, rest_key = _rest_lengths(obj, cloth, np)      # before the mesh is written over with the drape
     after_cloth = mods[mods.index(cloth) + 1:]
     switched = [m for m in after_cloth if m.show_viewport]
     frame_before = int(sc.frame_current)
@@ -488,6 +567,14 @@ def op_cloth_settle(params):
             obj.modifiers.remove(cloth)
         bpy.context.view_layer.update()
         written = True
+        if len(edges):
+            out["strain"], per = _strain(prev, edges, rest, np)
+            if shrink:
+                out["strain"]["shrinkFactor"] = round(shrink, 4)
+            if rest_key:
+                out["strain"]["restShapeKey"] = rest_key
+            if color is not None:
+                out["strain"]["color"] = _strain_colors(me, color, per, np)
         out.update({"verticesWritten": len(local), "maxMoveM": round(move * _metres(sc), 6), "result": result,
                     "clothKept": keep})
     out["written"] = written

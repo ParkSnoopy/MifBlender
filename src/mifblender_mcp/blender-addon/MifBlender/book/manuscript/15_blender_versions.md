@@ -11,21 +11,19 @@
 
 These are the Blender builds with a recorded test run. Nothing else is claimed. There are two tables, because the last two releases were tested on different systems.
 
-**Linux, MifBlender 1.5.8**
+**Linux, MifBlender 1.5.9**
 
 | Blender build | Status | The record |
 |---|---|---|
-| 3.6.23 | Tested | 609 suites: 606 passed, 3 skipped, none failed |
-| 4.2.23 LTS | Tested | 609 suites: 606 passed, 3 skipped, none failed |
-| 5.0.1 | Tested | 609 suites: 606 passed, 3 skipped, none failed |
-| 5.2.1 LTS | Tested, one check red | 609 suites: 604 passed, 4 skipped, 1 failed |
-| 5.3.0 | Tested | 609 suites: 605 passed, 4 skipped, none failed |
+| 3.6.23 | Tested | 628 suites: 625 passed, 3 skipped, none failed |
+| 4.2.23 LTS | Tested | 628 suites: 625 passed, 3 skipped, none failed |
+| 5.0.1 | Tested | 628 suites: 625 passed, 3 skipped, none failed |
+| 5.2.1 LTS | Tested | 628 suites: 625 passed, 3 skipped, none failed |
+| 5.3.0 | Tested | 628 suites: 625 passed, 3 skipped, none failed |
 
-These records are from 26 December 2026, from a rented Ubuntu machine with a virtual screen and no graphics card, so EEVEE drew in software. As in the table below, the full set ran first. What it found was fixed, and the suites those fixes reach ran again on all five builds, so most results are from before the last fixes. Several suites ran out of time because the machine was busy or slow at drawing; they were run again, the longest with more time allowed, and the table counts the later run.
+These records are from 29 December 2026, from rented Ubuntu machines with a virtual screen, so EEVEE drew in software. As in the table below, the full set ran first. What it found was fixed, and the 131 suites those fixes reach ran again on all five builds, so most results are from before the last fixes.
 
-The one failure on 5.2.1 is the smoke preset of the flipbook atlas: its last cell keeps 3.5 percent of smoke on the border, where the check allows 3. MifBlender 1.5.7 gives the same number on that machine, and the suite passes on Windows. If you make a smoke flipbook on Linux with 5.2.1, look at the edges of the last cell.
-
-On Windows, 1.5.8 had less: every operation was called once on six builds and its answers compared, the suites of the files that changed ran on 5.2.1, and the installed package was tried on 3.6.23 and 5.2.1. The last full run on Windows is the one for 1.5.7.
+On Windows, nothing has been run for 1.5.9. For 1.5.8, every operation was called once on six builds and its answers compared, the suites of the files that changed ran on 5.2.1, and the installed package was tried on 3.6.23 and 5.2.1. The last full run on Windows is the one for 1.5.7.
 
 **Windows, MifBlender 1.5.7**
 
@@ -40,7 +38,7 @@ On Windows, 1.5.8 had less: every operation was called once on six builds and it
 
 These records are from 19 and 20 December 2026, in two steps. First a full sweep ran the same 582 suites on each build at add-on commit 56dbe539f, 3,492 suite runs in all. Then what that sweep and the source checks found was fixed. Three of those fixes are in the add-on, the last at commit 50ba4f6f3, and the suites they reach ran again on the builds they concern. MifBlender 1.5.7 is that commit with its version number changed. The full set wasn't run again after the fixes, so most of the results in the table are from the first step. A few suites failed only because the PC was busy with other work, and passed when they were run again; the table counts the later run. Each row was counted by the suite's exit code. LTS marks Blender's long-term support releases; Blender reports the label as part of its version, and the builds above are written as Blender reported them.
 
-The same two suites skipped on every Windows build, on purpose, and a skip isn't counted as a pass. On Linux it was those two and two more: one that needs a 3D-printing program, and one that needs a Blender window. Of the two, one opens Blender windows on the desktop, so it runs only when a person asks for it, and a sweep never does. The other checks that Python is refused while the add-on's run-Python switch is off. The sweep runs with that switch on, because another suite needs it, so that check skips and says so rather than pass a security gate it didn't test.
+The same two suites skipped on every Windows build, on purpose, and a skip isn't counted as a pass. On Linux three were skipped: one of those two, one that needs a 3D-printing program, and one that needs a Blender window. Of the two on Windows, one opens Blender windows on the desktop, so it runs only when a person asks for it, and a sweep never does. The other checks that Python is refused while the add-on's run-Python switch is off. The sweep runs with that switch on, because another suite needs it, so that check skips and says so rather than pass a security gate it didn't test.
 
 A rigid-body crash was first reported as a 5.3.0 issue: one long session running every MifBlender operation in turn crashed Blender on a frame change in 10 of 13 runs. It turned out to be Blender's own, reproduced in a plain script with no add-on, and it reaches every tested build. MifBlender's typed calls now hold it off; Chapter 11 has the details.
 
@@ -60,7 +58,7 @@ A table like that is only worth what's behind it, so here is how each part works
 
 **One fresh Blender per suite.** The test runner starts a new Blender, with no window and with factory settings, for each suite, and waits for a real answer from the add-on before it runs anything. It starts Blender with factory settings and loads the add-on from the source folder, so a run always tests the source as it stands.
 
-**Each result is stamped.** A result row records the version Blender itself reported, and the exact commit of the add-on it ran against. A row counts toward a release only when its stamp matches the add-on being released. Any change to the add-on's folder, even to a text file in it, makes every row stale until the run is repeated. That's deliberate. Versions 1.5.6, 1.5.7 and 1.5.8 are exceptions made by the author: after the last fixes only the suites those fixes reach were repeated, as the notes under the tables say.
+**Each result is stamped.** A result row records the version Blender itself reported, and the exact commit of the add-on it ran against. A row counts toward a release only when its stamp matches the add-on being released. Any change to the add-on's folder, even to a text file in it, makes every row stale until the run is repeated. That's deliberate. Versions 1.5.6 to 1.5.9 are exceptions made by the author: after the last fixes only the suites those fixes reach were repeated, as the notes under the tables say.
 
 **A pass has to mean something.** Chapter 3's rules were written from this test suite's own failures. Three examples from the Blender side: a check whose own timeout satisfied it, so four "passes" were the test giving up; a suite that chose its branch from one program's settings and then tested another program's; and a set of hand-off checks that were green on six engine versions with no Blender on the port at all.
 

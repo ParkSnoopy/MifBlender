@@ -230,17 +230,59 @@ def _write_roots():
 
 
 def add_work_folders(folders):
-    """List each folder as one MifBlender's tools may save files in. Prints a line for each; 0 when all are listed."""
+    """List each folder as one MifBlender's tools may save files in, made if missing; the first is the work folder.
+    Prints a line for each; 0 when all are listed."""
     rc, wr = 0, _write_roots()
-    for f in folders:
+    for i, f in enumerate(folders):
+        full = os.path.abspath(os.path.expanduser(f))
         try:
-            added, _now = wr.add_folder(f)
-            print("Work folder %s: %s" % (os.path.abspath(os.path.expanduser(f)),
-                                          "added to %s" % wr.roots_file() if added else "already listed"))
+            before = wr.work_folder()
+            added, _now = wr.add_folder(f, make=True, work=i == 0)
+            changed = added or (i == 0 and wr.work_folder() != before)
+            print("Work folder %s: %s" % (full, "added to %s" % wr.roots_file() if changed else "already listed"))
         except (OSError, ValueError) as exc:
             print("Work folder: FAILED %s" % exc)
             rc = 1
     return rc
+
+
+WORK_FOLDER_LATER = "To change it later: mifblender-mcp setup --work-folder <folder>"
+
+
+def choose_work_folder(yes):
+    """The one work folder, asked for once: where the assistant saves when a .blend has no folder of its own yet, or when
+    the place asked for is not allowed. Nothing is asked when one is set.
+
+    A SETUP NOBODY SITS AT NEVER STOPS HERE: with --yes, or no keyboard, the suggested folder is made, used and named in
+    the output. A folder that cannot be used is said and is no failure of the setup - the add-on works without one."""
+    wr = _write_roots()
+    have = wr.work_folder()
+    if have:
+        print("Work folder: %s (set before). %s" % (have, WORK_FOLDER_LATER))
+        return
+    suggested = wr.suggested_work_folder()
+    ask = not yes and sys.stdin.isatty()
+    if ask:
+        print("Your AI may save files beside the open .blend and in one work folder. System, start-up and hidden folders "
+              "and whole drives cannot be chosen.")
+    for left in ((2, 1, 0) if ask else (0,)):
+        reply = ""
+        if ask:
+            try:
+                reply = input("Work folder [%s]: " % suggested).strip().strip('"')
+            except EOFError:
+                ask = False                                      # the keyboard went away: the suggested one, as with --yes
+        try:
+            wr.add_folder(reply or suggested, make=True, work=True)
+        except (OSError, ValueError) as exc:
+            print("Work folder: %s.%s" % (exc, " Try another." if ask and left else
+                                          " None is set, so files are saved beside the open .blend only. Set one with "
+                                          "mifblender-mcp setup --work-folder <folder>"))
+            if ask and left:
+                continue
+            return
+        print("Work folder: %s%s. %s" % (wr.work_folder(), "" if reply else " (the suggested one)", WORK_FOLDER_LATER))
+        return
 
 
 def token_file_path():
@@ -510,7 +552,7 @@ def running_blenders():
                 return None
             return [int(m) for m in re.findall(r'^"blender\.exe","(\d+)"', r.stdout, re.M | re.I)]
         if sys.platform != "darwin" and os.path.isdir("/proc"):
-            return proc_blenders("/proc")
+            return proc_blenders("/proc", os.getuid())
         r = subprocess.run(["pgrep", "-ix", "blender"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         if r.returncode == 1 and not r.stdout.strip():
             return []
@@ -521,15 +563,18 @@ def running_blenders():
         return None
 
 
-def proc_blenders(proc_root):
+def proc_blenders(proc_root, uid=None):
     """Linux: PIDs whose process name (comm) or executable is Blender's - blender, blender-bin (a wrapper's real program),
-    or a Flatpak Blender, whose processes the host sees under their own names. pgrep -ix blender missed the last two."""
+    or a Flatpak Blender, whose processes the host sees under their own names. pgrep -ix blender missed the last two.
+    With `uid`, that user's only: somebody else's Blender on a shared computer saves its own preferences, not these."""
     pids = []
     for entry in os.listdir(proc_root):
         if not entry.isdigit():
             continue
         names = []
         try:
+            if uid is not None and os.stat(os.path.join(proc_root, entry)).st_uid != uid:
+                continue
             with open(os.path.join(proc_root, entry, "comm"), encoding="utf-8", errors="replace") as fh:
                 names.append(fh.read().strip())
         except OSError:
@@ -1180,8 +1225,8 @@ def parse_args(argv):
     ap.add_argument("--upgrade", action="store_true", help="bring the add-on and every client entry to this version")
     ap.add_argument("--uninstall", action="store_true", help="remove the client entries and the add-on")
     ap.add_argument("--work-folder", action="append", metavar="FOLDER",
-                    help="a folder the assistant may save files in, besides the open .blend's folder and the temp folder; "
-                         "repeat for several")
+                    help="the folder the assistant saves files in, besides the open .blend's folder; made if missing. "
+                         "Default: asked once, or MifBlender in your Documents with --yes. Repeat to allow more")
     ap.add_argument("--json", action="store_true", help="print the plan and any questions as JSON, and change nothing")
     return ap.parse_args(argv)
 
@@ -1205,9 +1250,13 @@ def main(argv=None):
     pids = [] if a.no_addon else running_blenders()
 
     if a.json or a.dry_run:
+        wr = _write_roots()
+        chosen = wr.work_folder()
+        work_plan = {"folder": os.path.abspath(os.path.expanduser(a.work_folder[0])) if a.work_folder
+                     else chosen or wr.suggested_work_folder(), "setBefore": bool(chosen), "change": "--work-folder <folder>"}
         plan = {"version": __version__, "clients": clients, "blenders": blenders, "runningBlenders": pids,
                 "uninstall": a.uninstall, "questions": questions, "changed": False,
-                "workFolders": a.work_folder or [], "writeFolders": _write_roots().describe(scratch=[tempfile.gettempdir()]),
+                "workFolder": work_plan, "workFolders": a.work_folder or [], "writeFolders": wr.describe(scratch=[tempfile.gettempdir()]),
                 "clientConfigs": {c: ("claude mcp add (Claude Code's own command)" if c == "claude-code"
                                       else client_config_path(c)) for c in clients}}
         if a.dry_run:
@@ -1238,8 +1287,9 @@ def main(argv=None):
             print("  %-15s %s" % (c, where))
         if not clients:
             print("  AI apps: none")
-        for f in a.work_folder or []:
-            print("  Work folder: %s" % f)
+        if not a.uninstall:
+            for f in a.work_folder or [work_plan["folder"]]:
+                print("  Work folder: %s" % f)
         return 0
 
     if a.check:
@@ -1248,6 +1298,7 @@ def main(argv=None):
             print("No Blender installation was found to verify.")
             return 1
         want, manifest_hash = addon_source_hash(), addon_manifest_hash()
+        print("Work folder: %s" % (_write_roots().work_folder() or "none chosen (--work-folder <folder> sets one)"))
         print("Files may be saved in: the open .blend's folder, %s (add one with --work-folder)" % ", ".join(
             f["path"] for f in _write_roots().describe(scratch=[tempfile.gettempdir()])["folders"]))
         for c in clients:
@@ -1304,17 +1355,12 @@ def main(argv=None):
         return 1
 
     rc = 0
-    work = list(a.work_folder or [])
-    if not a.uninstall and not work and not a.yes and sys.stdin.isatty():
-        try:
-            work = [f for f in [input("A folder your AI may save files in, besides each .blend's own (Enter for none): ")
-                                .strip().strip('"')] if f]
-        except EOFError:
-            work = []
-    if work and not a.uninstall:
-        rc = add_work_folders(work)
+    if a.work_folder and not a.uninstall:
+        rc = add_work_folders(a.work_folder)
         if rc:
             return rc
+    elif not a.uninstall:
+        choose_work_folder(a.yes)
     if a.uninstall:
         for c in clients:
             ok, msg = disconnect_client(c)
